@@ -28,7 +28,7 @@ bash script/train.sh --config-path conf/mai_ladder --config-name dsv4/l12_torch
 步窗/rank/trace 可命令行覆盖，如 `profiling.profile_step_start=10 profiling.profile_step_end=12
 profiling.profile_ranks=[0]`。给别的档/数据版本加 profiling，仿照 `l12_nsys.yaml` 新建 leaf 即可。
 
-nsys 的 `.nsys-rep` 分析见 Megatron-Bridge 的 `nemo-mbridge-perf-nsys-analysis` skill；本模块不含分析器。
+`.nsys-rep` 导出 `.sqlite` 后可直接用下文 `profiler_rsi analyze` 确定性 CLI 分析（详见 `.claude/skills/nsys-trace-diagnosis/SKILL.md`）。
 
 ## 前端：产出索引页（可选）
 
@@ -53,6 +53,7 @@ python -m profiler_rsi.analyze streams <trace.sqlite>        # 每条 CUDA strea
 python -m profiler_rsi.analyze overlap <trace.sqlite>        # 通信/计算 overlap% + GPU 空转(bubble)
 python -m profiler_rsi.analyze overlap <trace.sqlite> --window 20 40   # 只看相对起点 20-40s(避开 warmup)
 python -m profiler_rsi.analyze kernels <trace.sqlite>       # kernel 启动分布:最耗时 / 最多次 / 按类别
+python -m profiler_rsi.analyze attribute <trace.sqlite> --kernel indexFuncLargeIndex  # 按 NVTX(aten+shape)归因指定 kernel
 ```
 
 通信 kernel 按名字识别(deep_ep / nccl),其余 GPU kernel 记为 compute。纯 stdlib sqlite3,无依赖。
@@ -68,10 +69,21 @@ imbalance/straggler 表。
 ## 统一 CLI
 
 ```bash
-profiler_rsi analyze overlap|kernels|streams <trace.sqlite>   # 确定性分析
-profiler_rsi analyze --all <trace|session-dir>                # 跑全套、写缓存 JSON
+profiler_rsi analyze overlap|kernels|streams|attribute <trace.sqlite>   # 确定性分析
+profiler_rsi analyze --all <trace|session-dir>                          # 跑全套、写缓存 JSON
 profiler_rsi view --dir <out_dir> --tracelight-url http://<host>:8737
 profiler_rsi report <chrome_trace.json.gz>
 ```
 `python -m profiler_rsi.{analyze,view,report}` 仍可用。tracelight/traceshot 是外部预编译工具
 (`tools.find_tool` 在 `outputs/tools/` 或 PATH 里找),不 vendor;nsys-ai 不接。
+
+## 性能优化 Skills（`.claude/skills/`）
+
+本仓自维护的训练性能优化 skill 位于 `.claude/skills/`（按分层拆分，与只读上游 `third_party/kda/skills/` 互补不重叠）：
+
+- `perf-tuning-loop`：端到端训练性能调优总控闭环与实验纪律（主入口）。
+- `train-memory-topology`：显存账本、并行拓扑（TP/CP/EP/PP/SP）选型、重算粒度与 CPU Offload 量化决策。
+- `nsys-trace-diagnosis`：基于 `profiler_rsi analyze` 的 nsys `.sqlite` 诊断、NVTX 归因与瓶颈指纹库。
+- `kernel-fusion-playbook`：训练侧 PyTorch/Triton 算子融合、后端选型与四级 Loss Parity 验证门禁。
+- `install-nsys`：nsys 安装与 `profiler_rsi` 采集配置排障。
+- 底层单核微架构分析（只读上游，勿修改）：`third_party/kda/skills/{ncu-report-skill,KernelWiki}`。

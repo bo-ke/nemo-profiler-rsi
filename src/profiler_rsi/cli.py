@@ -1,6 +1,6 @@
 """Unified `profiler_rsi` entry point.
 
-    profiler_rsi analyze {streams,overlap,kernels} <trace.sqlite> [...]
+    profiler_rsi analyze {streams,overlap,kernels,attribute} <trace.sqlite> [...]
     profiler_rsi analyze --all <trace|session-dir>     # run full engine, cache JSON
     profiler_rsi view [--dir ... --host ... --port ...]
     profiler_rsi report <chrome_trace.json[.gz]>

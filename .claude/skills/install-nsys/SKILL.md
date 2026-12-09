@@ -74,6 +74,6 @@ shim 会在 `import torch` 前把被 profile 的 rank re-exec 成
 
 ## 分析 .nsys-rep
 
-本模块只负责**产出** trace,不含分析器。`.nsys-rep` / `.sqlite` 的分析用 Megatron-Bridge 的
-`nemo-mbridge-perf-nsys-analysis` skill;torch 后端的 Chrome trace 用
-`python -m profiler_rsi.report <trace.json.gz>` 出 per-op Top-N。
+`.nsys-rep` 导出 `.sqlite` 后直接用本仓 `profiler_rsi analyze`（`overlap` / `kernels` / `streams` /
+`attribute`）做确定性分析，完整诊断流见 [nsys-trace-diagnosis](../nsys-trace-diagnosis/SKILL.md)；
+torch 后端的 Chrome trace 用 `python -m profiler_rsi.report <trace.json.gz>` 出 per-op Top-N。
