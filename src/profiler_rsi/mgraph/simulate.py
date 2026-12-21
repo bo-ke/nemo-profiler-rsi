@@ -136,7 +136,8 @@ def _replay_internal(
         if not ps:
             sv = r_init_start[v]
         elif v in r_is_body:
-            sv = max(e_star[u] for u in ps if u in e_star)
+            pred_ends = [e_star[u] for u in ps if u in e_star]
+            sv = max(pred_ends) if pred_ends else r_init_start[v]
         else:
             pred_ends = [e_star[u] for u in ps if u in e_star]
             sv = (max(pred_ends) if pred_ends else r_init_start[v]) + r_gap[v]
@@ -267,8 +268,9 @@ def _as_kind_set(kind_or_kinds: str | Iterable[str]) -> set[str]:
 
 def scale_op_kind(kind_or_kinds: str | Iterable[str], factor: float) -> TransformFn:
     """Scale durations (and comm bodies) of all OperationIR nodes matching ``kind_or_kinds`` by ``factor``."""
-    if factor < 0.0:
-        raise ValueError(f"scale factor must be >= 0, got {factor}")
+    if isinstance(factor, bool) or not isinstance(factor, (int, float)) or not math.isfinite(factor) or factor < 0.0:
+        raise ValueError(f"scale factor must be finite and >= 0, got {factor!r}")
+    scale_f = float(factor)
     targets = _as_kind_set(kind_or_kinds)
 
     def _transform(inst: ExecutionInstance) -> ExecutionInstance:
@@ -277,9 +279,9 @@ def scale_op_kind(kind_or_kinds: str | Iterable[str], factor: float) -> Transfor
             if not n.is_valid:
                 continue
             if n.kind in targets or n.op in targets:
-                n.duration_us = (n.duration_us or 0.0) * factor
+                n.duration_us = (n.duration_us or 0.0) * scale_f
                 if n.comm_body_us is not None:
-                    n.comm_body_us = n.comm_body_us * factor
+                    n.comm_body_us = n.comm_body_us * scale_f
         return out
 
     return _transform
@@ -322,23 +324,33 @@ def hide_comm_or_memcpy(kind_or_kinds: str | Iterable[str], *, overlap_ratio: fl
     ``overlap_ratio=1.0`` models completely hiding the exposed portion of matching nodes
     (e.g. moving synchronous H2D/D2H master offload onto overlapped copy streams).
     """
-    if not (0.0 <= overlap_ratio <= 1.0):
-        raise ValueError(f"overlap_ratio must be in [0, 1], got {overlap_ratio}")
+    if (
+        isinstance(overlap_ratio, bool)
+        or not isinstance(overlap_ratio, (int, float))
+        or not math.isfinite(overlap_ratio)
+        or not (0.0 <= overlap_ratio <= 1.0)
+    ):
+        raise ValueError(f"overlap_ratio must be finite and in [0, 1], got {overlap_ratio!r}")
+    ratio = float(overlap_ratio)
     targets = _as_kind_set(kind_or_kinds)
 
     def _transform(inst: ExecutionInstance) -> ExecutionInstance:
         out = inst.clone()
-        split_collective_rendezvous(out)
+        if any(
+            n.is_valid and n.comm_semantics.carries_comm() and (n.comm_body_us is None or n.rendezvous_us is None)
+            for n in out.nodes.values()
+        ):
+            split_collective_rendezvous(out)
         for n in out.nodes.values():
             if not n.is_valid:
                 continue
             if n.kind not in targets and n.op not in targets:
                 continue
             if n.comm_semantics.is_standalone_collective() and n.comm_body_us is not None:
-                n.comm_body_us = n.comm_body_us * (1.0 - overlap_ratio)
+                n.comm_body_us = n.comm_body_us * (1.0 - ratio)
                 n.duration_us = (n.barrier_wait_us or 0.0) + n.comm_body_us
             else:
-                n.duration_us = (n.duration_us or 0.0) * (1.0 - overlap_ratio)
+                n.duration_us = (n.duration_us or 0.0) * (1.0 - ratio)
         return out
 
     return _transform
@@ -369,6 +381,11 @@ def scale_kernel_pattern(pattern: str, factor: float) -> TransformFn:
         out = inst.clone()
         if not out.kernels or not out.nodes:
             return out
+        if any(
+            n.is_valid and n.comm_semantics.is_standalone_collective() and n.comm_body_us is None
+            for n in out.nodes.values()
+        ):
+            split_collective_rendezvous(out)
 
         matched_by_op: dict[str, list[tuple[float, float]]] = defaultdict(list)
         seen_op_kid: set[tuple[str, int]] = set()

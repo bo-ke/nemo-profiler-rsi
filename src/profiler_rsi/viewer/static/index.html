@@ -5,6 +5,9 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>profiler_rsi</title>
 <meta name="theme-color" content="#0d7a5f">
+<script>
+(function(){try{var t=localStorage.getItem('profiler_rsi_theme');if(t==='dark'||t==='light'){document.documentElement.dataset.theme=t;var m=document.querySelector('meta[name="theme-color"]');if(m)m.content=t==='dark'?'#0c0d0f':'#0d7a5f';}}catch(_){}})();
+</script>
 <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Cg fill='none' stroke='%230d7a5f' stroke-width='1.5'%3E%3Ccircle cx='8' cy='8' r='5.2'/%3E%3Cpath d='M8 .8v3.4M8 11.8v3.4M.8 8h3.4M11.8 8h3.4'/%3E%3C/g%3E%3C/svg%3E">
 <link rel="stylesheet" href="/static/base.css">
 <link rel="stylesheet" href="/static/profiler.css">
@@ -19,8 +22,8 @@
      <path d="M8 .8v3.4M8 11.8v3.4M.8 8h3.4M11.8 8h3.4"/></g></svg>
   <h1>profiler_rsi</h1>
   <nav class="topnav">
-    <a href="#/" id="nav-lib" class="ghost">实验库</a>
-    <a href="#/mgraph" id="nav-mgraph" class="ghost">MGraph 诊断</a>
+    <a href="#/" id="nav-lib">实验库</a>
+    <a href="#/compare" id="nav-cmp">跨实验对比</a>
   </nav>
   <span class="meta dim trunc" id="rootmeta" style="max-width:44ch">loading…</span>
   <span class="sep"></span>
@@ -30,7 +33,7 @@
 </header>
 <div class="telemetry" id="telemetry"></div>
 <main><div id="view"></div></main>
-<div class="tip" id="tip"></div>
+<div class="tip" id="tip" hidden></div>
 <div id="toast"></div>
 <dialog id="modal"></dialog>
 </body>

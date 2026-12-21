@@ -13,11 +13,47 @@ import json
 import sys
 from collections import defaultdict
 
+from profiler_rsi import taxonomy
+
 
 def load_trace(path: str) -> dict:
     opener = gzip.open if path.endswith(".gz") else open
-    with opener(path, "rt") as f:
+    with opener(path, "rt", encoding="utf-8", errors="replace") as f:
         return json.load(f)
+
+
+def summarize_by_category(trace: dict) -> list[dict]:
+    """Aggregate GPU kernel events by canonical ``taxonomy`` L1 categories."""
+    events = trace.get("traceEvents", []) if isinstance(trace, dict) else trace
+    agg_dur: dict[str, float] = {k: 0.0 for k in taxonomy.L1_KEYS}
+    agg_cnt: dict[str, int] = {k: 0 for k in taxonomy.L1_KEYS}
+    total = 0.0
+    for ev in events:
+        if ev.get("ph") != "X" or "dur" not in ev:
+            continue
+        cat = str(ev.get("cat", "")).lower()
+        if cat not in ("kernel", "gpu_memcpy", "gpu_memset"):
+            continue
+        dur = float(ev["dur"])
+        if dur <= 0.0:
+            continue
+        _mcat, l1, _ic, _im, _mdir = taxonomy.classify_kernel_detailed(str(ev.get("name", "")), cat)
+        agg_dur[l1] += dur
+        agg_cnt[l1] += 1
+        total += dur
+    denom = total or 1.0
+    return [
+        {
+            "key": c["key"],
+            "label_en": c["label_en"],
+            "label_zh": c["label_zh"],
+            "total_ms": round(agg_dur[c["key"]] / 1e3, 3),
+            "pct": round(100.0 * agg_dur[c["key"]] / denom, 2),
+            "count": agg_cnt[c["key"]],
+        }
+        for c in taxonomy.L1_CATEGORIES
+        if agg_cnt[c["key"]] > 0
+    ]
 
 
 def summarize(trace: dict, cat_filter: str | None = None) -> list[tuple[str, float, int]]:

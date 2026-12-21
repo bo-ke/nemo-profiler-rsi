@@ -1,23 +1,51 @@
-"""profiler_rsi: config-driven profiling for nemo_erniebot training.
+"""profiler_rsi: unified profiling capture, MGraph analysis & visualization workbench.
 
-The in-loop machinery (PyTorch profiler / NVTX / nsys start-stop window / memory
-snapshot) is Megatron-Bridge's, driven by ``config.profiling``. This package owns
-only the launch layer: a before-torch nsys self-reexec shim, a workspace-only
-output-path policy, an extended config dataclass, and a torch-trace summary CLI.
+Top-level exports are resolved lazily via ``__getattr__`` so importing ``profiler_rsi``
+from the pre-torch shim never pulls in ``torch`` or ``megatron.bridge``.
 """
 
-__all__ = ["maybe_reexec", "RsiProfilingConfig"]
+__all__ = [
+    "maybe_reexec",
+    "RsiProfilingConfig",
+    "write_run_meta",
+    "read_run_meta",
+    "rsi_phase",
+    "rsi_module",
+    "rsi_comm",
+    "rsi_clock_anchor",
+    "set_nvtx_contract_enabled",
+    "is_nvtx_contract_enabled",
+    "EventTracker",
+    "StepTracker",
+]
+
+_LAUNCH_EXPORTS = frozenset(
+    {
+        "maybe_reexec",
+        "write_run_meta",
+        "read_run_meta",
+        "rsi_phase",
+        "rsi_module",
+        "rsi_comm",
+        "rsi_clock_anchor",
+        "set_nvtx_contract_enabled",
+        "is_nvtx_contract_enabled",
+    }
+)
 
 
 def __getattr__(name):
-    # Lazy so that importing the top-level package (e.g. from the pre-torch shim)
-    # does not drag in Megatron-Bridge via config.py.
-    if name == "maybe_reexec":
-        from profiler_rsi.launch import maybe_reexec
+    # Lazy so importing the top-level package stays torch-free and Megatron-Bridge-free.
+    if name in _LAUNCH_EXPORTS:
+        from profiler_rsi import launch
 
-        return maybe_reexec
+        return getattr(launch, name)
     if name == "RsiProfilingConfig":
         from profiler_rsi.config import RsiProfilingConfig
 
         return RsiProfilingConfig
+    if name in ("EventTracker", "StepTracker"):
+        from profiler_rsi.mgraph import tracker
+
+        return getattr(tracker, name)
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")

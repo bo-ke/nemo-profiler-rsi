@@ -157,11 +157,12 @@ kbd { font: 11px var(--mono); background: var(--surface);
 .card + .card { margin-top: 13px; }
 /* A card that folds. Closed it must still say what is inside it, so the
    summary carries a digest that the open state hides. */
-.fold > summary { cursor: pointer; list-style: none; }
+.fold > summary { cursor: pointer; list-style: none; user-select: none; }
 .fold > summary::-webkit-details-marker { display: none; }
+.fold > summary:hover h2 { color: var(--ink); }
 .fold > summary h2::before { content: "\25b8  "; }
 .fold[open] > summary h2::before { content: "\25be  "; }
-.fold[open] > summary #f-sum { display: none; }
+.fold[open] > summary #f-sum, .fold[open] > summary .f-sum { display: none; }
 .fold:not([open]) > summary { margin-bottom: 0; }
 
 /* ── stat tiles ──────────────────────────────────────────────── */

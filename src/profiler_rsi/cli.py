@@ -1,7 +1,8 @@
 """Unified `profiler_rsi` entry point.
 
+    profiler_rsi ingest <trace|dir> [--summary-only] [--force] [--cache-dir DIR]
     profiler_rsi analyze {streams,overlap,kernels,attribute} <trace.sqlite> [...]
-    profiler_rsi analyze --all <trace|session-dir>     # run full engine, cache JSON
+    profiler_rsi analyze --all <trace|session-dir>     # aliases unified ingest
     profiler_rsi mgraph {analyze,diagnose,simulate,compare,report,export-trace} <trace|dir> [...]
     profiler_rsi view [--dir ... --host ... --port ...]
     profiler_rsi report <chrome_trace.json[.gz]>
@@ -15,19 +16,51 @@ import sys
 def main(argv=None):
     argv = list(sys.argv[1:] if argv is None else argv)
     if not argv:
-        print("usage: profiler_rsi {analyze|mgraph|view|report} ...", file=sys.stderr)
+        print("usage: profiler_rsi {ingest|analyze|mgraph|view|report} ...", file=sys.stderr)
         return 2
+    if argv[0] in ("-h", "--help"):
+        print(
+            "usage: profiler_rsi {ingest|analyze|mgraph|view|report} ...\n"
+            "  ingest   Build unified .rsi/ cache (summary.json + timeline.sqlite R-Tree index)\n"
+            "  analyze  Deterministic nsys SQLite analysis or --all unified ingest\n"
+            "  mgraph   MGraph dependency-graph analyze/diagnose/simulate/compare/report/export-trace\n"
+            "  view     Launch unified interactive workbench SPA server\n"
+            "  report   Summarize PyTorch Chrome trace per-op Top-N"
+        )
+        return 0
     cmd, rest = argv[0], argv[1:]
 
+    if cmd == "ingest":
+        from profiler_rsi.mgraph import cli as mgraph_cli
+        return mgraph_cli.main(["ingest", *rest])
     if cmd == "analyze":
         if "--all" in rest:
             from profiler_rsi.cache import analyze_all
-            traces = [a for a in rest if not a.startswith("-")]
+            summary_only = "--summary-only" in rest
+            cache_dir = None
+            traces = []
+            i = 0
+            while i < len(rest):
+                tok = rest[i]
+                if tok in ("--all", "--summary-only"):
+                    i += 1
+                    continue
+                if tok == "--cache-dir" and i + 1 < len(rest):
+                    cache_dir = rest[i + 1]
+                    i += 2
+                    continue
+                if tok.startswith("--cache-dir="):
+                    cache_dir = tok.split("=", 1)[1]
+                    i += 1
+                    continue
+                if not tok.startswith("-"):
+                    traces.append(tok)
+                i += 1
             if not traces:
-                print("usage: profiler_rsi analyze --all <trace|dir>", file=sys.stderr)
+                print("usage: profiler_rsi analyze --all <trace|dir> [--summary-only] [--cache-dir DIR]", file=sys.stderr)
                 return 2
             for t in traces:
-                analyze_all(t, force=True)
+                analyze_all(t, force=True, summary_only=summary_only, cache_root=cache_dir)
                 print(f"analyzed: {t}")
             return 0
         from profiler_rsi import analyze

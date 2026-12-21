@@ -26,6 +26,7 @@ import re
 import sqlite3
 from typing import Any, Iterable
 
+from profiler_rsi import taxonomy
 from profiler_rsi.mgraph.ir import (
     CommSemantics,
     CompiledGraph,
@@ -38,42 +39,12 @@ from profiler_rsi.mgraph.ir import (
     TopologySpec,
 )
 
-# ---------- Kernel classification (shared across Chrome trace & nsys SQLite) ----------
+# ---------- Kernel classification (shared across Chrome trace & nsys SQLite via taxonomy) ----------
 
 def classify_kernel(name: str, cat: str = "") -> tuple[str, bool, bool, str | None]:
     """Return ``(category, is_comm, is_memcpy, memcpy_dir)`` for a GPU activity."""
-    low = name.lower()
-    cat_low = cat.lower()
-
-    if "memcpy" in low or cat_low == "gpu_memcpy":
-        if "htod" in low or "h2d" in low or "host to device" in low or "pinned -> device" in low:
-            return "Memcpy_HtoD", False, True, "HtoD"
-        if "dtoh" in low or "d2h" in low or "device to host" in low or "device -> pinned" in low:
-            return "Memcpy_DtoH", False, True, "DtoH"
-        if "dtod" in low or "d2d" in low or "device to device" in low:
-            return "Memcpy_DtoD", False, True, "DtoD"
-        return "Memcpy", False, True, "Other"
-
-    if "memset" in low or cat_low == "gpu_memset":
-        return "Memset", False, True, None
-
-    if any(k in low for k in ("nccl", "deep_ep", "alltoall", "allreduce", "allgather", "reducescatter", "nvshmem")):
-        return "Comm", True, False, None
-    if any(k in low for k in ("qsa", "gqak", "_gqa_", "gqa_", "indexer", "radix", "flash", "fmha", "sdpa", "attention", "attn", "sparse")):
-        return "QSA/Attn", False, False, None
-    if any(k in low for k in ("gated_delta", "chunk_h", "chunk_o", "chunk_dhu", "chunk_dqkwg", "chunk_bwd", "gdn", "fla_", "wy_repr", "l2norm", "solve_tril")):
-        return "GDN/FLA", False, False, None
-    if any(k in low for k in ("sonic", "moe", "permute", "unpermute", "scatter", "gather", "router", "topk")):
-        return "MoE", False, False, None
-    if any(k in low for k in ("cross_entropy", "xentropy")):
-        return "CrossEntropy", False, False, None
-    if any(k in low for k in ("layernorm", "rmsnorm", "rms_norm", "layer_norm", "norm")):
-        return "Norm", False, False, None
-    if any(k in low for k in ("gemm", "nvjet", "cutlass", "cublas", "xmma", "wgrad", "dgrad", "fprop", "fp8", "cast_transpose", "quantize")):
-        return "GEMM/FP8", False, False, None
-    if any(k in low for k in ("elementwise", "vectorized", "copy", "cat", "fill", "triton_poi", "triton_red", "triton_per")):
-        return "Elementwise/Mem", False, False, None
-    return "Other", False, False, None
+    mcat, _l1, is_comm, is_memcpy, mdir = taxonomy.classify_kernel_detailed(name, cat)
+    return mcat, is_comm, is_memcpy, mdir
 
 
 # ---------- Cross-rank shared-clock alignment (Section 2.2.1) ----------
@@ -663,7 +634,7 @@ def _parse_chrome_trace_raw(
                         _record_unique_dev(sync_act_ctx_by_corr, corr_int, ctx)
         elif cat in ("user_annotation", "cpu_op"):
             low = name.lower()
-            if cat == "cpu_op" and dur >= 50.0:
+            if dur >= 50.0:
                 pid = ev.get("pid")
                 tid = ev.get("tid")
                 tkey_str = f"{pid}:{tid}" if (pid is not None or tid is not None) else None
@@ -693,6 +664,8 @@ def _parse_chrome_trace_raw(
                             prev = rpc_by_ext[ext_id]
                             if prev is None or (prev["pg_ranks"], prev["pg_domain"]) != (pg_ranks, pg_domain):
                                 rpc_by_ext[ext_id] = None
+                    elif ext_id in rpc_by_ext:
+                        rpc_by_ext[ext_id] = None
             for tag in _INTERESTING_PHASES:
                 if tag in low and dur >= 500.0:
                     phase_ranges.append((ts, ts + dur, tag))
@@ -874,6 +847,7 @@ def load_chrome_trace(
             inst.metadata["primary_launch_tid_by_rank"] = {rank: parsed["primary_launch_tid"]}
     inst.metadata["trace_path"] = parsed["path"]
     inst.metadata["source_kind"] = "chrome_trace"
+    inst.metadata["trace_kind"] = "torch_chrome"
     inst.metadata["rank_trace_paths"] = {rank: parsed["path"]}
     t0_val = float(inst.metadata.get("trace_t0_us", 0.0))
     inst.metadata["rank_ts_offset_us"] = {rank: -t0_val}
@@ -952,7 +926,7 @@ def load_chrome_traces(
         min_base_ns = min(int(x["base_ns"]) for x in parsed_list)
         clock_alignment_mode = "base_time_ns"
         for item in parsed_list:
-            shift_us = (int(item["base_ns"]) - min_base_ns) * 1e-3
+            shift_us = (int(item["base_ns"]) - min_base_ns) / 1000.0
             item["clock_shift_us"] = shift_us
             if shift_us != 0.0:
                 for k in item["raw_kernels"]:
@@ -1183,6 +1157,8 @@ def load_chrome_traces(
             for op_nodes in per_rank_comm_by_op[r].values():
                 _keep_local(op_nodes)
 
+    if not all_kernels:
+        flags["empty_trace"] = True
     inst = ExecutionInstance(
         topology=topo,
         units=units,
@@ -1193,6 +1169,7 @@ def load_chrome_traces(
         flags=flags,
         metadata={
             "source_kind": "chrome_trace_multi_rank",
+            "trace_kind": "torch_chrome",
             "trace_paths": [str(x["path"]) for x in parsed_list],
             "rank_trace_paths": rank_trace_paths,
             "rank_ts_offset_us": rank_ts_offset_us,
@@ -1212,52 +1189,129 @@ def load_chrome_traces(
     return inst
 
 
-# ---------- Loader 2: Nsight Systems SQLite (.sqlite) ----------
+# ---------- Loader 2: Nsight Systems SQLite / .nsys-rep (single-rank & multi-rank) ----------
 
-def load_nsys_sqlite(
+_RSI_CLOCK_ANCHOR_RE = re.compile(r"^rsi:clock_anchor(?:[:=](?:wall_ns=)?)(\d+)(?::|$)", re.IGNORECASE)
+
+
+def _parse_rsi_comm_nvtx(text: str) -> dict[str, Any] | None:
+    """Parse structured ``rsi:comm:pg=<desc>:op=<op>[:ranks=0,1][:bytes=...]`` NVTX marker."""
+    s = text.strip()
+    if not s.lower().startswith("rsi:comm:"):
+        return None
+    kv: dict[str, str] = {}
+    for part in s[len("rsi:comm:") :].split(":"):
+        if "=" in part:
+            k, v = part.split("=", 1)
+            kv[k.strip().lower()] = v.strip()
+    pg_dom = kv.get("pg", "")
+    op_nm = kv.get("op", "").lower()
+    raw_ranks = kv.get("ranks", "")
+    if not raw_ranks:
+        return None
+    if not raw_ranks.startswith("["):
+        raw_ranks = f"[{raw_ranks}]"
+    pg_ranks = _parse_pg_ranks(raw_ranks)
+    if pg_ranks is None:
+        return None
+    return {
+        "pg_ranks": pg_ranks,
+        "pg_name": pg_dom,
+        "pg_desc": pg_dom,
+        "pg_domain": pg_dom,
+        "collective_name": op_nm,
+    }
+
+
+def _resolve_nsys_sqlite_path(path: str | Path) -> tuple[Path, Path]:
+    """Return ``(orig_path, sqlite_path)``, converting ``.nsys-rep`` via ``tools.ensure_sqlite``."""
+    p = Path(path)
+    if p.suffix == ".nsys-rep":
+        from profiler_rsi import tools
+
+        return p, tools.ensure_sqlite(p)
+    return p, p
+
+
+def _parse_nsys_sqlite_raw(
     path: str | Path,
     *,
-    topology: TopologySpec | None = None,
-    rank: int = 0,
-    host: str = "localhost",
+    rank_override: int | None = None,
+    host_override: str | None = None,
     window_s: tuple[float, float] | None = None,
-    merge_gap_us: float = 50.0,
-) -> ExecutionInstance:
-    """Load an nsys ``.sqlite`` export into an ExecutionInstance (pure stdlib sqlite3)."""
-    p = Path(path)
+) -> dict[str, Any]:
+    """Parse one nsys ``.sqlite`` (or ``.nsys-rep``) into raw kernels, NVTX scopes, syncs & clock anchors."""
+    orig_p, sq_p = _resolve_nsys_sqlite_path(path)
+    inferred_rank = _infer_rank_from_trace(None, orig_p)
+    rank = rank_override if rank_override is not None else inferred_rank
+    eff_rank = rank if rank is not None else 0
+    host = host_override or "localhost"
+
     raw_kernels: list[KernelEvent] = []
     phase_ranges: list[tuple[float, float, str]] = []
+    raw_cpu_ops: list[tuple[float, float, str, str, str | None]] = []
     raw_sync_entries: list[tuple[int, float, float, int | None, int | None, int | None]] = []
+    raw_stream_sync_entries: list[tuple[int, float, float, int | None, int | None, int | None, str]] = []
     runtime_launches: list[tuple[int, int, int]] = []
     thread_switches: dict[int, list[int]] = defaultdict(list)
     context_to_dev: dict[int, int | None] = {}
     corr_to_dev: dict[int, int | None] = {}
     sync_corr_to_dev: dict[int, int | None] = {}
     trace_all_devs: set[int | None] = set()
+    clock_anchors_ns: list[tuple[int, int]] = []  # (local_nvtx_ns, wall_ns)
+    nvtx_comm_spans: dict[str | None, list[tuple[float, float, dict[str, Any]]]] = defaultdict(list)
 
-    with closing(sqlite3.connect(str(p))) as con:
+    if window_s is not None and float(window_s[1]) <= float(window_s[0]):
+        return {
+            "path": str(orig_p),
+            "sqlite_path": str(sq_p),
+            "rank": rank,
+            "host": host,
+            "empty_window": True,
+            "raw_kernels": [],
+            "phase_ranges": [],
+            "raw_cpu_ops": [],
+            "resolved_syncs": [],
+            "resolved_stream_syncs": [],
+            "primary_launch_tid": None,
+            "kernel_devs": set(),
+            "kernel_pg_meta": {},
+            "clock_anchors_ns": [],
+        }
+
+    with closing(sqlite3.connect(str(sq_p))) as con:
         cur = con.cursor()
         tables = {r[0] for r in cur.execute("SELECT name FROM sqlite_master WHERE type='table'")}
         if "CUPTI_ACTIVITY_KIND_KERNEL" not in tables or "StringIds" not in tables:
-            return ExecutionInstance(
-                topology=topology or TopologySpec(world_size=1),
-                flags={"empty_trace": True, "single_rank_no_rendezvous": True},
-                metadata={"trace_path": str(p), "source_kind": "nsys_sqlite"},
-            )
+            return {
+                "path": str(orig_p),
+                "sqlite_path": str(sq_p),
+                "rank": rank,
+                "host": host,
+                "empty_window": False,
+                "raw_kernels": [],
+                "phase_ranges": [],
+                "raw_cpu_ops": [],
+                "resolved_syncs": [],
+                "resolved_stream_syncs": [],
+                "primary_launch_tid": None,
+                "kernel_devs": set(),
+                "kernel_pg_meta": {},
+                "clock_anchors_ns": [],
+            }
 
         strings = dict(cur.execute("SELECT id, value FROM StringIds").fetchall())
         win_ns: tuple[int, int] | None = None
         if window_s is not None:
+            w_lo_s, w_hi_s = float(window_s[0]), float(window_s[1])
             base = cur.execute("SELECT MIN(start) FROM CUPTI_ACTIVITY_KIND_KERNEL").fetchone()[0]
             if base is not None:
-                win_ns = (base + int(window_s[0] * 1e9), base + int(window_s[1] * 1e9))
+                win_ns = (base + int(round(w_lo_s * 1e9)), base + int(round(w_hi_s * 1e9)))
 
         def _cols(tbl: str) -> set[str]:
             return {r[1] for r in cur.execute(f"PRAGMA table_info({tbl})")}
 
-        # Build full-trace device mappings (contextId -> deviceId, correlationId -> deviceId)
-        # across KERNEL, MEMCPY, and MEMSET before window filtering so thread-scoped inference
-        # and multi-GPU detection are never blind to activity outside window_s.
+        # Full-trace device mappings before window filtering so multi-GPU detection never aliases.
         for tbl in ("CUPTI_ACTIVITY_KIND_KERNEL", "CUPTI_ACTIVITY_KIND_MEMCPY", "CUPTI_ACTIVITY_KIND_MEMSET"):
             if tbl not in tables:
                 continue
@@ -1298,7 +1352,7 @@ def load_nsys_sqlite(
                     if cid is None:
                         continue
                     pos = 1
-                    dev: int | None = None
+                    dev = None
                     if has_sdev:
                         dev = _parse_optional_int(row[pos])
                         pos += 1
@@ -1308,7 +1362,7 @@ def load_nsys_sqlite(
                             dev = context_to_dev.get(ctx)
                     _record_unique_dev(sync_corr_to_dev, cid, dev)
 
-        runtime_by_corr: dict[int, tuple[float, float]] = {}
+        runtime_by_corr: dict[int, tuple[float, float, str | None]] = {}
         if "CUPTI_ACTIVITY_KIND_RUNTIME" in tables:
             rt_cols = _cols("CUPTI_ACTIVITY_KIND_RUNTIME")
             has_name = "nameId" in rt_cols
@@ -1334,7 +1388,9 @@ def load_nsys_sqlite(
                     pos += 1
                 explicit_dev = _parse_optional_int(row[pos]) if has_rdev else None
 
-                nm_low = strings.get(nm_id, "").lower() if nm_id is not None else ""
+                nm_raw = strings.get(nm_id, "") if nm_id is not None else ""
+                nm_low = nm_raw.lower()
+                gtid_str = str(gtid) if gtid is not None else None
                 if gtid is not None and nm_low and any(api in nm_low for api in _DEVICE_SWITCH_APIS):
                     thread_switches[gtid].append(int(s))
                 if e is None or e <= s:
@@ -1342,19 +1398,78 @@ def load_nsys_sqlite(
 
                 cid = _parse_optional_int(cid_raw)
                 s_us, d_us = s / 1e3, (e - s) / 1e3
+                if d_us >= 50.0 and nm_raw:
+                    raw_cpu_ops.append((s_us, e / 1e3, nm_raw, "cuda_runtime", gtid_str))
                 if cid is not None:
-                    runtime_by_corr[cid] = (s_us, d_us)
+                    runtime_by_corr[cid] = (s_us, d_us, gtid_str)
                     if gtid is not None and "peer" not in nm_low:
                         runtime_launches.append((gtid, int(s), cid))
                 if nm_low and "cudadevicesynchronize" in nm_low:
-                        if win_ns is not None:
-                            if e > win_ns[0] and s < win_ns[1]:
-                                cs = max(s, win_ns[0])
-                                ce = min(e, win_ns[1])
-                                if ce > cs:
-                                    raw_sync_entries.append((int(s), cs / 1e3, (ce - cs) / 1e3, gtid, cid, explicit_dev))
-                        else:
-                            raw_sync_entries.append((int(s), s_us, d_us, gtid, cid, explicit_dev))
+                    if win_ns is not None:
+                        if e > win_ns[0] and s < win_ns[1]:
+                            cs = max(s, win_ns[0])
+                            ce = min(e, win_ns[1])
+                            if ce > cs:
+                                raw_sync_entries.append((int(s), cs / 1e3, (ce - cs) / 1e3, gtid, cid, explicit_dev))
+                    else:
+                        raw_sync_entries.append((int(s), s_us, d_us, gtid, cid, explicit_dev))
+                elif nm_low and (
+                    "streamsynchronize" in nm_low
+                    or "eventsynchronize" in nm_low
+                    or nm_low in ("cudamemcpy", "cudamemcpy2d", "cumemcpydtoh", "cumemcpyhtod")
+                ):
+                    if win_ns is not None:
+                        if e > win_ns[0] and s < win_ns[1]:
+                            cs = max(s, win_ns[0])
+                            ce = min(e, win_ns[1])
+                            if ce > cs:
+                                raw_stream_sync_entries.append(
+                                    (int(s), cs / 1e3, (ce - cs) / 1e3, gtid, cid, explicit_dev, nm_raw)
+                                )
+                    else:
+                        raw_stream_sync_entries.append((int(s), s_us, d_us, gtid, cid, explicit_dev, nm_raw))
+
+        launch_tid_counts: dict[str, int] = defaultdict(int)
+
+        def _append_gpu_event(
+            s_ns: int,
+            e_ns: int,
+            sid: Any,
+            cid_raw: Any,
+            name: str,
+            cat_hint: str,
+            dev: int | None,
+        ) -> None:
+            if win_ns is not None:
+                s_ns = max(s_ns, win_ns[0])
+                e_ns = min(e_ns, win_ns[1])
+                if e_ns <= s_ns:
+                    return
+            kcat, is_comm, is_memcpy, mdir = classify_kernel(name, cat_hint)
+            cid_i = _parse_optional_int(cid_raw)
+            hts, hdur, htid = runtime_by_corr.get(cid_i, (None, None, None)) if cid_i is not None else (None, None, None)
+            if htid is not None:
+                launch_tid_counts[htid] += 1
+            raw_kernels.append(
+                KernelEvent(
+                    kernel_id=len(raw_kernels),
+                    rank=eff_rank,
+                    name=name,
+                    category=kcat,
+                    stream=str(sid),
+                    start_us=s_ns / 1e3,
+                    end_us=e_ns / 1e3,
+                    duration_us=(e_ns - s_ns) / 1e3,
+                    correlation_id=cid_i,
+                    host_launch_us=hts,
+                    host_dur_us=hdur,
+                    host_tid=htid,
+                    is_comm=is_comm,
+                    is_memcpy=is_memcpy,
+                    memcpy_dir=mdir,
+                    device_id=dev,
+                )
+            )
 
         kcols = _cols("CUPTI_ACTIVITY_KIND_KERNEL")
         k_has_dev = "deviceId" in kcols
@@ -1373,28 +1488,7 @@ def load_nsys_sqlite(
                 continue
             dev = _parse_optional_int(row[5]) if k_has_dev else None
             name = strings.get(nm_id, str(nm_id))
-            kcat, is_comm, is_memcpy, mdir = classify_kernel(name, "kernel")
-            cid_i = _parse_optional_int(cid)
-            hts, hdur = runtime_by_corr.get(cid_i, (None, None)) if cid_i is not None else (None, None)
-            raw_kernels.append(
-                KernelEvent(
-                    kernel_id=len(raw_kernels),
-                    rank=rank,
-                    name=name,
-                    category=kcat,
-                    stream=str(sid),
-                    start_us=s / 1e3,
-                    end_us=e / 1e3,
-                    duration_us=(e - s) / 1e3,
-                    correlation_id=cid_i,
-                    host_launch_us=hts,
-                    host_dur_us=hdur,
-                    is_comm=is_comm,
-                    is_memcpy=is_memcpy,
-                    memcpy_dir=mdir,
-                    device_id=dev,
-                )
-            )
+            _append_gpu_event(int(s), int(e), sid, cid, name, "kernel", dev)
 
         if "CUPTI_ACTIVITY_KIND_MEMCPY" in tables:
             mcols = _cols("CUPTI_ACTIVITY_KIND_MEMCPY")
@@ -1408,7 +1502,6 @@ def load_nsys_sqlite(
             if win_ns is not None:
                 mq += " WHERE end > ? AND start < ?"
                 m_args = win_ns
-            # CUPTI copyKind: 1=HtoD, 2=DtoH, 8=DtoD, 10=PtoP
             kind_map = {1: "Memcpy HtoD", 2: "Memcpy DtoH", 8: "Memcpy DtoD", 10: "Memcpy PtoP"}
             for row in cur.execute(mq, m_args):
                 s, e, sid, cid, ckind = row[0], row[1], row[2], row[3], row[4]
@@ -1416,53 +1509,108 @@ def load_nsys_sqlite(
                     continue
                 dev = _parse_optional_int(row[5]) if m_has_dev else None
                 name = kind_map.get(ckind, f"Memcpy kind={ckind}")
-                kcat, is_comm, is_memcpy, mdir = classify_kernel(name, "gpu_memcpy")
-                cid_i = _parse_optional_int(cid)
-                hts, hdur = runtime_by_corr.get(cid_i, (None, None)) if cid_i is not None else (None, None)
-                raw_kernels.append(
-                    KernelEvent(
-                        kernel_id=len(raw_kernels),
-                        rank=rank,
-                        name=name,
-                        category=kcat,
-                        stream=str(sid),
-                        start_us=s / 1e3,
-                        end_us=e / 1e3,
-                        duration_us=(e - s) / 1e3,
-                        correlation_id=cid_i,
-                        host_launch_us=hts,
-                        host_dur_us=hdur,
-                        is_comm=is_comm,
-                        is_memcpy=is_memcpy,
-                        memcpy_dir=mdir,
-                        device_id=dev,
-                    )
-                )
+                _append_gpu_event(int(s), int(e), sid, cid, name, "gpu_memcpy", dev)
+
+        if "CUPTI_ACTIVITY_KIND_MEMSET" in tables:
+            mscols = _cols("CUPTI_ACTIVITY_KIND_MEMSET")
+            ms_has_dev = "deviceId" in mscols
+            ms_has_stream = "streamId" in mscols
+            ms_has_corr = "correlationId" in mscols
+            msel = ["start", "end"]
+            if ms_has_stream:
+                msel.append("streamId")
+            if ms_has_corr:
+                msel.append("correlationId")
+            if ms_has_dev:
+                msel.append("deviceId")
+            msq = f"SELECT {', '.join(msel)} FROM CUPTI_ACTIVITY_KIND_MEMSET"
+            ms_args: tuple[Any, ...] = ()
+            if win_ns is not None:
+                msq += " WHERE end > ? AND start < ?"
+                ms_args = win_ns
+            for row in cur.execute(msq, ms_args):
+                s, e = row[0], row[1]
+                if s is None or e is None or e <= s:
+                    continue
+                pos = 2
+                sid = row[pos] if ms_has_stream else 0
+                if ms_has_stream:
+                    pos += 1
+                cid = row[pos] if ms_has_corr else None
+                if ms_has_corr:
+                    pos += 1
+                dev = _parse_optional_int(row[pos]) if ms_has_dev else None
+                _append_gpu_event(int(s), int(e), sid, cid, "Memset (Device)", "gpu_memset", dev)
 
         if "NVTX_EVENTS" in tables:
-            for s, e, txt, tid_id in cur.execute(
-                "SELECT start, end, text, textId FROM NVTX_EVENTS "
-                "WHERE eventType=59 AND start IS NOT NULL AND end IS NOT NULL AND end > start"
-            ):
-                nm = txt if txt is not None else strings.get(tid_id, "")
+            ncols = _cols("NVTX_EVENTS")
+            has_ngtid = "globalTid" in ncols
+            has_ntext = "text" in ncols
+            has_ntid = "textId" in ncols
+            nsel = ["eventType", "start", "end"]
+            if has_ntext:
+                nsel.append("text")
+            if has_ntid:
+                nsel.append("textId")
+            if has_ngtid:
+                nsel.append("globalTid")
+            for row in cur.execute(f"SELECT {', '.join(nsel)} FROM NVTX_EVENTS WHERE start IS NOT NULL"):
+                ev_type, s, e = row[0], row[1], row[2]
+                pos = 3
+                txt = row[pos] if has_ntext else None
+                if has_ntext:
+                    pos += 1
+                tid_id = row[pos] if has_ntid else None
+                if has_ntid:
+                    pos += 1
+                ngtid = _parse_optional_int(row[pos]) if has_ngtid else None
+                nm = str(txt) if txt is not None else str(strings.get(tid_id, ""))
+                if not nm:
+                    continue
+                # Check structured rsi:clock_anchor mark or range (eventType 34=mark, 59=push/pop, 60=start/end)
+                m_anc = _RSI_CLOCK_ANCHOR_RE.match(nm.strip())
+                if m_anc:
+                    clock_anchors_ns.append((int(s), int(m_anc.group(1))))
+                    continue
+                if ev_type not in (59, 60) or e is None or e <= s:
+                    continue
+                s_us, e_us = s / 1e3, e / 1e3
+                dur_us = e_us - s_us
                 low = nm.lower()
-                for tag in _INTERESTING_PHASES:
-                    if tag in low and (e - s) >= 500_000:
-                        phase_ranges.append((s / 1e3, e / 1e3, tag))
-                        break
+                ngtid_str = str(ngtid) if ngtid is not None else None
+                # Structured rsi:* NVTX contract
+                if low.startswith("rsi:phase="):
+                    phase_val = low.split("=", 1)[1].split(":", 1)[0].strip()
+                    phase_ranges.append((s_us, e_us, f"rsi:phase={phase_val}"))
+                    raw_cpu_ops.append((s_us, e_us, nm, "user_annotation", ngtid_str))
+                    continue
+                if low.startswith("rsi:mod="):
+                    raw_cpu_ops.append((s_us, e_us, nm, "user_annotation", ngtid_str))
+                    continue
+                if low.startswith("rsi:comm:"):
+                    pg_entry = _parse_rsi_comm_nvtx(nm)
+                    if pg_entry is not None:
+                        nvtx_comm_spans[ngtid_str].append((s_us, e_us, pg_entry))
+                    raw_cpu_ops.append((s_us, e_us, nm, "user_annotation", ngtid_str))
+                    continue
+                # General NVTX ranges -> cpu_op_spans_by_rank + phase_ranges_by_rank
+                if dur_us >= 50.0:
+                    raw_cpu_ops.append((s_us, e_us, nm, "user_annotation", ngtid_str))
+                if dur_us >= 500.0:
+                    for tag in _INTERESTING_PHASES:
+                        if tag in low:
+                            phase_ranges.append((s_us, e_us, tag))
+                            break
 
-    inst = _build_operation_ir_from_kernels(
-        raw_kernels,
-        rank=rank,
-        host=host,
-        topology=topology,
-        phase_ranges=phase_ranges,
-        merge_gap_us=merge_gap_us,
+    primary_launch_tid = (
+        max(launch_tid_counts.items(), key=lambda kv: kv[1])[0] if launch_tid_counts else None
     )
+
+    # Resolve device_ids for device syncs & stream syncs
     all_devs: set[int | None] = set(trace_all_devs) | {k.device_id for k in raw_kernels}
-    if all_devs:
-        inst.metadata["rank_device_ids"] = {rank: _sort_device_ids(all_devs)}
-    if raw_kernels and raw_sync_entries:
+    resolved_syncs: list[tuple[float, float, int | None]] = []
+    resolved_stream_syncs: list[tuple[float, float, int | None, str, str | None]] = []
+    if raw_kernels and (raw_sync_entries or raw_stream_sync_entries):
         launches_by_gtid_raw: dict[int, list[tuple[float, int, int]]] = defaultdict(list)
         for gtid, s_ns, cid in runtime_launches:
             dev = corr_to_dev.get(cid)
@@ -1475,16 +1623,16 @@ def load_nsys_sqlite(
         switches_by_gtid: dict[int, list[float]] = {
             gtid: [float(x) for x in sorted(ts_list)] for gtid, ts_list in thread_switches.items()
         }
-
         single_rank_dev = next(iter(all_devs)) if len(all_devs) == 1 else None
-        t0 = min(k.start_us for k in raw_kernels)
-        sync_out = []
-        for orig_s_ns, ts_us, dur_us, gtid, cid, explicit_dev in sorted(
-            raw_sync_entries, key=lambda x: (x[1], x[2])
-        ):
+
+        def _resolve_nsys_sync_dev(
+            orig_s_ns: int, gtid: int | None, cid: int | None, explicit_dev: int | None
+        ) -> int | None:
             dev = explicit_dev
             if dev is None and cid is not None:
                 dev = sync_corr_to_dev.get(cid)
+                if dev is None:
+                    dev = corr_to_dev.get(cid)
             if dev is None and gtid is not None and gtid in launches_by_gtid:
                 l_ts_list, l_dev_list = launches_by_gtid[gtid]
                 dev = _infer_thread_device(
@@ -1492,21 +1640,510 @@ def load_nsys_sqlite(
                 )
             if dev is None and len(all_devs) == 1:
                 dev = single_rank_dev
-            sync_out.append(
+            return dev
+
+        for orig_s_ns, ts_us, dur_us, gtid, cid, explicit_dev in sorted(
+            raw_sync_entries, key=lambda x: (x[1], x[2])
+        ):
+            resolved_syncs.append((ts_us, dur_us, _resolve_nsys_sync_dev(orig_s_ns, gtid, cid, explicit_dev)))
+        for orig_s_ns, ts_us, dur_us, gtid, cid, explicit_dev, api_name in sorted(
+            raw_stream_sync_entries, key=lambda x: (x[1], x[2])
+        ):
+            gtid_str = str(gtid) if gtid is not None else None
+            resolved_stream_syncs.append(
+                (ts_us, dur_us, _resolve_nsys_sync_dev(orig_s_ns, gtid, cid, explicit_dev), api_name, gtid_str)
+            )
+
+    # Associate rsi:comm NVTX PG metadata with comm kernels launched inside those ranges
+    kernel_pg_meta: dict[int, dict[str, Any]] = {}
+    if nvtx_comm_spans and raw_kernels:
+        all_comm_spans = [
+            item for slist in nvtx_comm_spans.values() for item in slist
+        ]
+        for k_spans in nvtx_comm_spans.values():
+            k_spans.sort(key=lambda x: (x[0], -(x[1] - x[0])))
+        all_comm_spans.sort(key=lambda x: (x[0], -(x[1] - x[0])))
+        for k in raw_kernels:
+            if not k.is_comm:
+                continue
+            q_ts = k.host_launch_us if k.host_launch_us is not None else k.start_us
+            cands = nvtx_comm_spans.get(k.host_tid) if k.host_tid is not None else None
+            if not cands:
+                cands = all_comm_spans
+            best: tuple[float, dict[str, Any]] | None = None
+            for cs, ce, meta in cands:
+                if cs > q_ts:
+                    break
+                if cs <= q_ts <= ce:
+                    dur = ce - cs
+                    if best is None or dur < best[0]:
+                        best = (dur, meta)
+            if best is not None:
+                kernel_pg_meta[k.kernel_id] = best[1]
+
+    return {
+        "path": str(orig_p),
+        "sqlite_path": str(sq_p),
+        "rank": rank,
+        "host": host,
+        "empty_window": False,
+        "raw_kernels": raw_kernels,
+        "phase_ranges": phase_ranges,
+        "raw_cpu_ops": raw_cpu_ops,
+        "resolved_syncs": resolved_syncs,
+        "resolved_stream_syncs": resolved_stream_syncs,
+        "primary_launch_tid": primary_launch_tid,
+        "kernel_devs": all_devs,
+        "kernel_pg_meta": kernel_pg_meta,
+        "clock_anchors_ns": clock_anchors_ns,
+    }
+
+
+def load_nsys_sqlite(
+    path: str | Path,
+    *,
+    topology: TopologySpec | None = None,
+    rank: int = 0,
+    host: str = "localhost",
+    window_s: tuple[float, float] | None = None,
+    merge_gap_us: float = 50.0,
+) -> ExecutionInstance:
+    """Load an nsys ``.sqlite`` (or ``.nsys-rep``) into an ExecutionInstance (pure stdlib sqlite3)."""
+    parsed = _parse_nsys_sqlite_raw(path, rank_override=rank, host_override=host, window_s=window_s)
+    raw_kernels: list[KernelEvent] = parsed["raw_kernels"]
+    inst = _build_operation_ir_from_kernels(
+        raw_kernels,
+        rank=rank,
+        host=host,
+        topology=topology,
+        phase_ranges=parsed["phase_ranges"],
+        merge_gap_us=merge_gap_us,
+        kernel_pg_meta=parsed["kernel_pg_meta"],
+    )
+    all_devs: set[int | None] = parsed["kernel_devs"]
+    if all_devs:
+        inst.metadata["rank_device_ids"] = {rank: _sort_device_ids(all_devs)}
+    if raw_kernels:
+        t0 = min(k.start_us for k in raw_kernels)
+        if parsed["resolved_syncs"]:
+            inst.metadata["device_sync_events_us"] = [
                 {
                     "rank": rank,
                     "device_id": dev,
-                    "start_us": ts_us - t0,
-                    "end_us": (ts_us + dur_us) - t0,
-                    "dur_us": dur_us,
+                    "start_us": ts - t0,
+                    "end_us": (ts + dur) - t0,
+                    "dur_us": dur,
                 }
-            )
-        inst.metadata["device_sync_events_us"] = sync_out
-    inst.metadata["trace_path"] = str(p)
+                for ts, dur, dev in parsed["resolved_syncs"]
+            ]
+        if parsed["resolved_stream_syncs"]:
+            inst.metadata["stream_sync_events_us"] = [
+                {
+                    "rank": rank,
+                    "device_id": dev,
+                    "start_us": ts - t0,
+                    "end_us": (ts + dur) - t0,
+                    "dur_us": dur,
+                    "api": api_name,
+                    "host_tid": tkey_str,
+                }
+                for ts, dur, dev, api_name, tkey_str in parsed["resolved_stream_syncs"]
+            ]
+        if parsed["raw_cpu_ops"]:
+            inst.metadata["cpu_op_spans_by_rank"] = {
+                rank: [(s - t0, e - t0, nm, c, tk) for s, e, nm, c, tk in parsed["raw_cpu_ops"]]
+            }
+        if parsed["primary_launch_tid"] is not None:
+            inst.metadata["primary_launch_tid_by_rank"] = {rank: parsed["primary_launch_tid"]}
+    inst.metadata["trace_path"] = parsed["path"]
+    inst.metadata["sqlite_path"] = parsed["sqlite_path"]
     inst.metadata["source_kind"] = "nsys_sqlite"
+    inst.metadata["trace_kind"] = "nsys"
+    inst.metadata["rank_trace_paths"] = {rank: parsed["path"]}
+    t0_val = float(inst.metadata.get("trace_t0_us", 0.0))
+    inst.metadata["rank_ts_offset_us"] = {rank: -t0_val}
+    if parsed["phase_ranges"] and raw_kernels:
+        inst.metadata["phase_ranges_by_rank"] = {
+            rank: [(s - t0_val, e - t0_val, nm) for s, e, nm in parsed["phase_ranges"]]
+        }
+    if parsed["clock_anchors_ns"]:
+        inst.metadata["clock_anchors_ns"] = {rank: parsed["clock_anchors_ns"]}
     if window_s is not None:
         inst.metadata["window_s_applied"] = [float(window_s[0]), float(window_s[1])]
     return inst
+
+
+def load_nsys_sqlites(
+    paths: str | Path | Iterable[str | Path],
+    *,
+    topology: TopologySpec | None = None,
+    window_s: tuple[float, float] | None = None,
+    merge_gap_us: float = 50.0,
+) -> ExecutionInstance:
+    """Load multi-rank nsys ``.sqlite`` / ``.nsys-rep`` traces with optional ``rsi:clock_anchor`` alignment."""
+    if isinstance(paths, (str, Path)):
+        p = Path(paths)
+        if p.is_dir():
+            # Prefer .nsys-rep when sibling .sqlite also exists (deduplicate by stem)
+            by_stem: dict[str, Path] = {}
+            for fp in sorted(p.glob("*.sqlite")):
+                if fp.name.startswith(".") or fp.name == "timeline.sqlite":
+                    continue
+                by_stem[fp.stem] = fp
+            for fp in sorted(p.glob("*.nsys-rep")):
+                if fp.name.startswith("."):
+                    continue
+                by_stem[fp.stem] = fp
+            file_list = [by_stem[k] for k in sorted(by_stem)]
+        else:
+            file_list = [p]
+    else:
+        file_list = [Path(x) for x in paths]
+
+    if not file_list:
+        return ExecutionInstance(
+            topology=topology or TopologySpec(world_size=1),
+            flags={"empty_trace": True, "single_rank_no_rendezvous": True},
+            metadata={"source_kind": "nsys_sqlite_multi_rank", "trace_kind": "nsys"},
+        )
+    if len(file_list) == 1:
+        r0 = _infer_rank_from_trace(None, file_list[0])
+        return load_nsys_sqlite(
+            file_list[0],
+            topology=topology,
+            rank=r0 if r0 is not None else 0,
+            window_s=window_s,
+            merge_gap_us=merge_gap_us,
+        )
+
+    parsed_list = [_parse_nsys_sqlite_raw(fp, window_s=window_s) for fp in file_list]
+    explicit_ranks = [x["rank"] for x in parsed_list if x["rank"] is not None]
+    if explicit_ranks and len(explicit_ranks) != len(parsed_list):
+        missing = [x["path"] for x in parsed_list if x["rank"] is None]
+        raise ValueError(f"Some nsys traces lack filename rank: {missing}")
+
+    seen_ranks: dict[int, str] = {}
+    for idx, item in enumerate(parsed_list):
+        r = item["rank"] if item["rank"] is not None else idx
+        if r in seen_ranks:
+            raise ValueError(f"Duplicate rank {r} across nsys traces: {seen_ranks[r]!r} and {item['path']!r}")
+        seen_ranks[r] = item["path"]
+        item["rank"] = r
+        for k in item["raw_kernels"]:
+            k.rank = r
+
+    parsed_list.sort(key=lambda x: int(x["rank"]))
+    ranks = [int(x["rank"]) for x in parsed_list]
+    hosts = {int(x["rank"]): str(x["host"]) for x in parsed_list}
+    world_size = max(len(ranks), max(ranks) + 1)
+    topo = topology or TopologySpec(world_size=world_size, dp=world_size, rank_to_host=hosts)
+
+    all_have_anchor = all(bool(x["clock_anchors_ns"]) for x in parsed_list)
+    if all_have_anchor:
+        # Exact int64 wall-clock offset: wall_ns(t_local) = t_local + (wall_anc - local_anc)
+        offsets_ns = {int(x["rank"]): int(x["clock_anchors_ns"][0][1]) - int(x["clock_anchors_ns"][0][0]) for x in parsed_list}
+        min_off_ns = min(offsets_ns.values())
+        clock_alignment_mode = "rsi_clock_anchor"
+        for item in parsed_list:
+            r = int(item["rank"])
+            shift_us = (offsets_ns[r] - min_off_ns) / 1000.0
+            item["clock_shift_us"] = shift_us
+            if shift_us != 0.0:
+                for k in item["raw_kernels"]:
+                    k.start_us += shift_us
+                    k.end_us += shift_us
+                    if k.host_launch_us is not None:
+                        k.host_launch_us += shift_us
+                item["phase_ranges"] = [(s + shift_us, e + shift_us, nm) for s, e, nm in item["phase_ranges"]]
+                item["resolved_syncs"] = [(ts + shift_us, dur, dev) for ts, dur, dev in item["resolved_syncs"]]
+                item["resolved_stream_syncs"] = [
+                    (ts + shift_us, dur, dev, api_name, tkey_str)
+                    for ts, dur, dev, api_name, tkey_str in item["resolved_stream_syncs"]
+                ]
+                item["raw_cpu_ops"] = [
+                    (s + shift_us, e + shift_us, nm, c, tk) for s, e, nm, c, tk in item["raw_cpu_ops"]
+                ]
+        all_starts = [k.start_us for item in parsed_list for k in item["raw_kernels"]]
+        global_t0: float | None = min(all_starts) if all_starts else 0.0
+    else:
+        clock_alignment_mode = "unaligned"
+        global_t0 = None
+
+    units: list[PipelineUnit] = []
+    nodes: dict[str, OpNode] = {}
+    edges: list[Edge] = []
+    collectives: dict[str, list[str]] = {}
+    all_kernels: list[KernelEvent] = []
+    rank_device_ids: dict[int, list[int | None]] = {}
+    all_syncs: list[dict[str, Any]] = []
+    all_stream_syncs: list[dict[str, Any]] = []
+    cpu_op_spans_by_rank: dict[int, list[tuple[float, float, str, str, str | None]]] = {}
+    primary_launch_tid_by_rank: dict[int, str] = {}
+    per_rank_comm_by_op: dict[int, dict[str, list[OpNode]]] = {r: defaultdict(list) for r in ranks}
+    rank_trace_paths: dict[int, str] = {}
+    rank_ts_offset_us: dict[int, float] = {}
+    phase_ranges_by_rank: dict[int, list[tuple[float, float, str]]] = {}
+
+    for item in parsed_list:
+        r = int(item["rank"])
+        raw_kernels = item["raw_kernels"]
+        if not raw_kernels:
+            continue
+        t0_r = global_t0 if global_t0 is not None else min(k.start_us for k in raw_kernels)
+        rank_trace_paths[r] = str(item["path"])
+        rank_ts_offset_us[r] = float(item.get("clock_shift_us", 0.0)) - float(t0_r)
+        if item["phase_ranges"]:
+            phase_ranges_by_rank[r] = [(s - t0_r, e - t0_r, nm) for s, e, nm in item["phase_ranges"]]
+        sub = _build_operation_ir_from_kernels(
+            raw_kernels,
+            rank=r,
+            host=hosts[r],
+            topology=topo,
+            phase_ranges=item["phase_ranges"],
+            merge_gap_us=merge_gap_us,
+            merge_comm=False,
+            t0_override=t0_r,
+            kernel_id_offset=len(all_kernels),
+            kernel_pg_meta=item["kernel_pg_meta"],
+        )
+        units.extend(sub.units)
+        nodes.update(sub.nodes)
+        edges.extend(sub.edges)
+        all_kernels.extend(sub.kernels)
+        if item["kernel_devs"]:
+            rank_device_ids[r] = _sort_device_ids(item["kernel_devs"])
+        for ts, dur, dev in item["resolved_syncs"]:
+            all_syncs.append({"rank": r, "device_id": dev, "start_us": ts - t0_r, "end_us": (ts + dur) - t0_r, "dur_us": dur})
+        for ts, dur, dev, api_name, tkey_str in item["resolved_stream_syncs"]:
+            all_stream_syncs.append(
+                {
+                    "rank": r,
+                    "device_id": dev,
+                    "start_us": ts - t0_r,
+                    "end_us": (ts + dur) - t0_r,
+                    "dur_us": dur,
+                    "api": api_name,
+                    "host_tid": tkey_str,
+                }
+            )
+        if item["raw_cpu_ops"]:
+            cpu_op_spans_by_rank[r] = [(s - t0_r, e - t0_r, nm, c, tk) for s, e, nm, c, tk in item["raw_cpu_ops"]]
+        if item["primary_launch_tid"] is not None:
+            primary_launch_tid_by_rank[r] = item["primary_launch_tid"]
+        comm_nodes = sorted(
+            (n for n in sub.nodes.values() if n.comm_semantics.carries_comm()),
+            key=lambda n: (n.start_us or 0.0, n.kernel_ids[0] if n.kernel_ids else 0),
+        )
+        for cn in comm_nodes:
+            nccl_op = str(cn.meta.get("nccl_op", "OtherComm"))
+            per_rank_comm_by_op[r][nccl_op].append(cn)
+
+    flags: dict[str, Any] = {}
+    unmatched_collective_ops: dict[str, dict[int, int]] = {}
+    incomplete_pg_groups: dict[str, dict[str, Any]] = {}
+    matched_collective_counts: dict[str, int] = {}
+    pg_matching_mode = "none"
+
+    def _keep_local(cn_list: Iterable[OpNode]) -> None:
+        for cn in cn_list:
+            if cn.collective_id is not None:
+                collectives[cn.collective_id] = [cn.node_id]
+
+    if clock_alignment_mode == "rsi_clock_anchor" and len(ranks) > 1:
+        has_any_pg = any(
+            cn.meta.get("pg_ranks") is not None
+            for r in ranks
+            for op_nodes in per_rank_comm_by_op[r].values()
+            for cn in op_nodes
+        )
+        if has_any_pg:
+            pg_matching_mode = "process_group"
+            loaded_ranks_set = set(ranks)
+            pg_buckets: dict[tuple[tuple[int, ...], str, str], dict[int, list[OpNode]]] = defaultdict(lambda: defaultdict(list))
+            unannotated_by_op: dict[str, dict[int, list[OpNode]]] = defaultdict(lambda: defaultdict(list))
+            for r in ranks:
+                for nccl_op, op_nodes in per_rank_comm_by_op[r].items():
+                    for cn in op_nodes:
+                        raw_pgr = cn.meta.get("pg_ranks")
+                        if raw_pgr:
+                            pg_buckets[(tuple(int(x) for x in raw_pgr), str(cn.meta.get("pg_domain") or ""), nccl_op)][r].append(cn)
+                        else:
+                            unannotated_by_op[nccl_op][r].append(cn)
+            for nccl_op, by_r in sorted(unannotated_by_op.items()):
+                unmatched_collective_ops[f"unannotated:{nccl_op}"] = {r: len(by_r.get(r, ())) for r in ranks}
+                for cn_list in by_r.values():
+                    _keep_local(cn_list)
+            for (pgr_t, pg_dom, nccl_op), by_r in sorted(pg_buckets.items()):
+                ranks_str = ",".join(str(x) for x in pgr_t)
+                pg_label = f"{pg_dom}[{ranks_str}]" if pg_dom else f"pg[{ranks_str}]"
+                bucket_key = f"{pg_label}:{nccl_op}"
+                if len(pgr_t) <= 1:
+                    for cn_list in by_r.values():
+                        _keep_local(cn_list)
+                    continue
+                member_set = set(pgr_t)
+                if not member_set.issubset(loaded_ranks_set):
+                    incomplete_pg_groups[pg_label] = {
+                        "expected_ranks": list(pgr_t),
+                        "missing_ranks": sorted(member_set - loaded_ranks_set),
+                    }
+                    for cn_list in by_r.values():
+                        _keep_local(cn_list)
+                    continue
+                stray_ranks = [r for r in by_r if r not in member_set]
+                counts = {r: len(by_r.get(r, ())) for r in pgr_t}
+                unique_counts = set(counts.values())
+                if not stray_ranks and len(unique_counts) == 1 and next(iter(unique_counts)) > 0:
+                    n_calls = next(iter(unique_counts))
+                    matched_collective_counts[bucket_key] = n_calls
+                    for seq_idx in range(n_calls):
+                        cid = f"nccl:{pg_label}:{nccl_op}:{seq_idx}"
+                        member_ids: list[str] = []
+                        for r in pgr_t:
+                            cn = by_r[r][seq_idx]
+                            cn.collective_id = cid
+                            cn.comm_semantics = CommSemantics.STANDALONE_BARRIER
+                            cn.comm_scope = pg_dom or pg_label
+                            cn.op = f"nccl:{nccl_op}"
+                            cn.layer = seq_idx
+                            cn.meta["collective_seq"] = seq_idx
+                            member_ids.append(cn.node_id)
+                        collectives[cid] = member_ids
+                else:
+                    for sr in stray_ranks:
+                        counts[sr] = len(by_r[sr])
+                    unmatched_collective_ops[bucket_key] = counts
+                    for cn_list in by_r.values():
+                        _keep_local(cn_list)
+        else:
+            pg_matching_mode = "world_fallback"
+            all_ops = sorted({op for r in ranks for op in per_rank_comm_by_op[r]})
+            for nccl_op in all_ops:
+                counts = {r: len(per_rank_comm_by_op[r].get(nccl_op, [])) for r in ranks}
+                unique_counts = set(counts.values())
+                if len(unique_counts) == 1 and next(iter(unique_counts)) > 0:
+                    n_calls = next(iter(unique_counts))
+                    matched_collective_counts[nccl_op] = n_calls
+                    for seq_idx in range(n_calls):
+                        cid = f"nccl:{nccl_op}:{seq_idx}"
+                        member_ids = []
+                        for r in ranks:
+                            cn = per_rank_comm_by_op[r][nccl_op][seq_idx]
+                            cn.collective_id = cid
+                            cn.comm_semantics = CommSemantics.STANDALONE_BARRIER
+                            cn.comm_scope = "world"
+                            cn.op = f"nccl:{nccl_op}"
+                            cn.layer = seq_idx
+                            cn.meta["collective_seq"] = seq_idx
+                            member_ids.append(cn.node_id)
+                        collectives[cid] = member_ids
+                else:
+                    unmatched_collective_ops[nccl_op] = counts
+                    for r in ranks:
+                        _keep_local(per_rank_comm_by_op[r].get(nccl_op, []))
+        if incomplete_pg_groups:
+            flags["partial_collective_matching"] = True
+            flags["incomplete_pg_groups"] = incomplete_pg_groups
+        if unmatched_collective_ops:
+            flags["partial_collective_matching"] = True
+            flags["unmatched_collective_ops"] = unmatched_collective_ops
+    else:
+        if len(ranks) > 1:
+            flags["clock_unaligned_no_rendezvous"] = True
+        for r in ranks:
+            for op_nodes in per_rank_comm_by_op[r].values():
+                _keep_local(op_nodes)
+
+    if not all_kernels:
+        flags["empty_trace"] = True
+
+    inst = ExecutionInstance(
+        topology=topo,
+        units=units,
+        nodes=nodes,
+        edges=edges,
+        collectives=collectives,
+        kernels=all_kernels,
+        flags=flags,
+        metadata={
+            "source_kind": "nsys_sqlite_multi_rank",
+            "trace_kind": "nsys",
+            "trace_paths": [str(x["path"]) for x in parsed_list],
+            "rank_trace_paths": rank_trace_paths,
+            "rank_ts_offset_us": rank_ts_offset_us,
+            "clock_alignment_mode": clock_alignment_mode,
+            "pg_matching_mode": pg_matching_mode,
+            "matched_collective_counts": matched_collective_counts,
+            "rank_device_ids": rank_device_ids,
+            "device_sync_events_us": all_syncs,
+            "stream_sync_events_us": all_stream_syncs,
+            "cpu_op_spans_by_rank": cpu_op_spans_by_rank,
+            "phase_ranges_by_rank": phase_ranges_by_rank,
+            "primary_launch_tid_by_rank": primary_launch_tid_by_rank,
+        },
+    )
+    if window_s is not None:
+        inst.metadata["window_s_applied"] = [float(window_s[0]), float(window_s[1])]
+    split_collective_rendezvous(inst)
+    inst.compute_ready_and_gaps()
+    return inst
+
+
+def _is_raw_chrome_file(p: Path) -> bool:
+    nm = p.name
+    if nm.startswith(".") or nm == "run_meta.json":
+        return False
+    if nm.endswith(".mgraph.json") or nm.endswith(".rsi-analysis.json"):
+        return False
+    if ".mgraph-overlay" in nm:
+        return False
+    return nm.endswith(".json") or nm.endswith(".json.gz")
+
+
+def load_auto(
+    path: str | Path,
+    *,
+    topology: TopologySpec | None = None,
+    window_s: tuple[float, float] | None = None,
+    merge_gap_us: float = 50.0,
+) -> ExecutionInstance:
+    """Auto-detect trace format (`.nsys-rep`, `.sqlite`, Chrome `.json[.gz]`, `.jsonl`, or multi-rank dir)."""
+    p = Path(path)
+    if p.is_dir():
+        jsonls = sorted(f for f in p.glob("*.jsonl") if not f.name.startswith("."))
+        if jsonls:
+            return load_event_tracker_jsonl(jsonls, topology=topology)
+        nsys_reps = sorted(f for f in p.glob("*.nsys-rep") if not f.name.startswith("."))
+        sqlites = sorted(
+            f for f in p.glob("*.sqlite") if not f.name.startswith(".") and f.name != "timeline.sqlite"
+        )
+        if nsys_reps or sqlites:
+            return load_nsys_sqlites(p, topology=topology, window_s=window_s, merge_gap_us=merge_gap_us)
+        chromes = sorted(f for f in p.iterdir() if f.is_file() and _is_raw_chrome_file(f))
+        if chromes:
+            return load_chrome_traces(chromes, topology=topology, merge_gap_us=merge_gap_us)
+        raise FileNotFoundError(f"No supported trace files found in directory: {p}")
+
+    if p.suffix == ".nsys-rep" or p.suffix == ".sqlite":
+        r0 = _infer_rank_from_trace(None, p)
+        return load_nsys_sqlite(
+            p,
+            topology=topology,
+            rank=r0 if r0 is not None else 0,
+            window_s=window_s,
+            merge_gap_us=merge_gap_us,
+        )
+    if p.suffix == ".jsonl":
+        return load_event_tracker_jsonl(p, topology=topology)
+    if _is_raw_chrome_file(p):
+        r0 = _infer_rank_from_trace(None, p)
+        return load_chrome_trace(
+            p,
+            topology=topology,
+            rank=r0 if r0 is not None else 0,
+            merge_gap_us=merge_gap_us,
+        )
+    raise ValueError(f"Unsupported trace file format: {p}")
 
 
 # ---------- Loader 3: MGraph EventTracker JSONL (single-rank or multi-rank) ----------
@@ -1702,5 +2339,6 @@ def load_event_tracker_jsonl(
     split_collective_rendezvous(inst)
     inst.compute_ready_and_gaps()
     inst.metadata["source_kind"] = "event_tracker_jsonl"
+    inst.metadata["trace_kind"] = "mgraph_tracker"
     inst.metadata["clock_calibration"] = {r: {"shift_us": sh, "kappa": kp} for r, (sh, kp) in cal.items()}
     return inst

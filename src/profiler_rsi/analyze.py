@@ -19,11 +19,23 @@ import argparse
 from collections import defaultdict
 from contextlib import closing
 import heapq
+from pathlib import Path
 import re
 import sqlite3
 import sys
 
+from profiler_rsi import taxonomy
+
 COMM_SUBSTRINGS = ("deep_ep", "nccl")
+
+
+def _resolve_sqlite(path: str) -> str:
+    p = Path(path)
+    if p.suffix == ".nsys-rep":
+        from profiler_rsi import tools
+
+        return str(tools.ensure_sqlite(p))
+    return str(p)
 
 
 def _name(cur, cache, sid):
@@ -51,30 +63,13 @@ def _kernels(cur, window=None):
 
 
 def _classify(n: str) -> str:
-    low = n.lower()
-    if "deep_ep" in n or "nccl" in low:
-        return "MoE a2a 通信"
-    if any(k in n for k in ("sparse_attention", "sparse_attn", "dsa", "indexer", "score_recompute",
-                            "sdpa", "flash", "fmha", "fused_attn", "dot_do_o", "attention")):
-        return "注意力"
-    if any(k in n for k in ("mla_rope", "hadamard", "permute", "_rope")):
-        return "MLA/rope/permute"
-    if any(k in n for k in ("layernorm", "rmsnorm", "rms_norm", "rsqrt", "_norm_", "mean_mul_pow")):
-        return "norm"
-    if "cross_entropy" in n:
-        return "cross entropy"
-    if any(k in n for k in ("nvjet", "cutlass", "xmma_gemm", "sm80_xmma", "gemm")):
-        return "GEMM"
-    if any(k in n for k in ("elementwise", "unrolled_element", "copy", "triton_poi", "triton_per",
-                            "triton_red", "fill", "cat_", "_cat")):
-        return "elementwise/copy"
-    return "其它"
+    return taxonomy.l1_to_zh(taxonomy.classify_kernel_l1(n))
 
 
 # ----- pure analysis functions (return dicts) -------------------------------
 
 def streams(sqlite: str) -> dict:
-    with closing(sqlite3.connect(sqlite)) as con:
+    with closing(sqlite3.connect(_resolve_sqlite(sqlite))) as con:
         cur = con.cursor()
         cache = {}
         rows = cur.execute(
@@ -96,7 +91,7 @@ def streams(sqlite: str) -> dict:
 
 
 def overlap(sqlite: str, window=None) -> dict:
-    with closing(sqlite3.connect(sqlite)) as con:
+    with closing(sqlite3.connect(_resolve_sqlite(sqlite))) as con:
         cur = con.cursor()
         comm_ids = _comm_ids(cur)
         win = None
@@ -155,7 +150,7 @@ def overlap(sqlite: str, window=None) -> dict:
 
 def kernels(sqlite: str, top: int = 15) -> dict:
     top = max(0, top)
-    with closing(sqlite3.connect(sqlite)) as con:
+    with closing(sqlite3.connect(_resolve_sqlite(sqlite))) as con:
         cur = con.cursor()
         cache = {}
         rows = cur.execute(
@@ -195,7 +190,7 @@ def attribute(sqlite: str, kernel: str, top: int = 15, exact: bool = False) -> d
     """Attribute matching CUDA kernels to their tightest enclosing NVTX range (exact sweep-line)."""
     top = max(0, top)
     empty = {"kernel": kernel, "matched_kernels": 0, "total_count": 0, "total_ms": 0.0, "entries": []}
-    with closing(sqlite3.connect(sqlite)) as con:
+    with closing(sqlite3.connect(_resolve_sqlite(sqlite))) as con:
         cur = con.cursor()
         tables = {r[0] for r in cur.execute("SELECT name FROM sqlite_master WHERE type='table'")}
         if "StringIds" not in tables or "CUPTI_ACTIVITY_KIND_KERNEL" not in tables:

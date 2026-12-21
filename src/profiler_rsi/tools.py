@@ -7,9 +7,11 @@ is surfaced raw by the dashboard. analyze() needs a .sqlite, so ensure_sqlite() 
 a .nsys-rep via `nsys export` (cached as a sibling .sqlite).
 """
 
+import hashlib
 import os
 import shutil
 import subprocess
+import tempfile
 from pathlib import Path
 
 TOOLS_DIR = Path("/root/paddlejob/workspace/env_run/outputs/tools")
@@ -24,27 +26,65 @@ def find_tool(name: str) -> str | None:
 
 
 def nsys_bin() -> str | None:
+    env_bin = os.environ.get("NSYS_BIN")
+    if env_bin and os.path.exists(env_bin) and os.access(env_bin, os.X_OK):
+        return env_bin
     return shutil.which("nsys") or next((p for p in _NSYS_FALLBACKS if os.path.exists(p)), None)
 
 
-def ensure_sqlite(path, timeout: int = 900) -> Path:
-    """Return a .sqlite for the trace, converting a .nsys-rep via `nsys export` (cached)."""
+def _fallback_sqlite_path(p: Path, out_dir: str | Path | None = None) -> Path:
+    base = Path(out_dir) if out_dir else Path(os.environ.get("PROFILER_RSI_CACHE_DIR") or (Path.home() / ".cache" / "profiler_rsi")) / "sqlite"
+    key = hashlib.sha256(str(p.resolve()).encode("utf-8")).hexdigest()[:16]
+    return base / f"{p.stem}_{key}.sqlite"
+
+
+def ensure_sqlite(path, timeout: int = 900, *, out_dir: str | Path | None = None) -> Path:
+    """Return a .sqlite for the trace, converting a .nsys-rep via `nsys export` (cached, atomic).
+
+    Falls back to ``out_dir`` / ``~/.cache/profiler_rsi/sqlite/`` when the source directory is read-only.
+    """
     p = Path(path)
     if p.suffix == ".sqlite":
         return p
     if p.suffix != ".nsys-rep":
         raise ValueError(f"not a convertible trace: {path}")
-    sq = p.with_suffix(".sqlite")
-    if sq.exists() and sq.stat().st_mtime >= p.stat().st_mtime:
-        return sq
+    src_mtime = p.stat().st_mtime
+    sibling = p.with_suffix(".sqlite")
+    if sibling.is_file() and sibling.stat().st_mtime >= src_mtime and sibling.stat().st_size > 0:
+        return sibling
+    fallback = _fallback_sqlite_path(p, out_dir=out_dir)
+    if fallback.is_file() and fallback.stat().st_mtime >= src_mtime and fallback.stat().st_size > 0:
+        return fallback
+
     nsys = nsys_bin()
     if nsys is None:
         raise RuntimeError("nsys not found (needed to convert .nsys-rep → .sqlite); see install-nsys skill")
-    subprocess.run(
-        [nsys, "export", "--type", "sqlite", "--force-overwrite", "true", "-o", str(sq), str(p)],
-        check=True, capture_output=True, text=True, timeout=timeout,
-    )
-    return sq
+
+    # Prefer sibling .sqlite if writable and no explicit out_dir was forced; else fallback cache dir
+    target = sibling if (out_dir is None and os.access(str(p.parent), os.W_OK)) else fallback
+    target.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path: Path | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            dir=str(target.parent),
+            prefix=f".{target.name}.",
+            suffix=".sqlite.tmp",
+            delete=False,
+        ) as tf:
+            tmp_path = Path(tf.name)
+        subprocess.run(
+            [nsys, "export", "--type", "sqlite", "--force-overwrite", "true", "-o", str(tmp_path), str(p)],
+            check=True, capture_output=True, text=True, timeout=timeout,
+        )
+        os.replace(tmp_path, target)
+        tmp_path = None
+    finally:
+        if tmp_path is not None:
+            try:
+                tmp_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+    return target
 
 
 def traceshot(subcmd: str, target, timeout: int = 600) -> dict:

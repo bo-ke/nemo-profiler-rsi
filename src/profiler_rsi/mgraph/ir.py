@@ -374,6 +374,12 @@ class CompiledGraph:
         # Cross-rank PP transfer edges (stage s -> s+1 for fwd, s+1 -> s for bwd).
         if topo.pp > 1:
             selected_set = set(selected)
+            unit_bounds: dict[tuple[int, str, int, int], tuple[str, str]] = {}
+            for stage, pat in self.patterns.items():
+                for ut in pat.unit_templates:
+                    lops = ut.get("local_op_ids") or ()
+                    if lops:
+                        unit_bounds[(stage, ut["kind"], ut["microbatch"], ut["chunk"])] = (lops[0], lops[-1])
             for r in selected:
                 c = topo.rank_coords(r)
                 s = c["pp"]
@@ -382,12 +388,16 @@ class CompiledGraph:
                 if s + 1 in stage_to_rank and stage_to_rank[s + 1] in selected_set:
                     nxt = stage_to_rank[s + 1]
                     for mb in range(topo.num_microbatches):
-                        src_id = f"r{r}:mb{mb}:c0:fwd_end"
-                        dst_id = f"r{nxt}:mb{mb}:c0:fwd_start"
+                        fwd_s = unit_bounds.get((s, "fwd", mb, 0))
+                        fwd_n = unit_bounds.get((s + 1, "fwd", mb, 0))
+                        src_id = f"r{r}:{fwd_s[1]}" if fwd_s else f"r{r}:mb{mb}:c0:fwd_end"
+                        dst_id = f"r{nxt}:{fwd_n[0]}" if fwd_n else f"r{nxt}:mb{mb}:c0:fwd_start"
                         if src_id in nodes and dst_id in nodes:
                             _add_edge(src_id, dst_id, EdgeKind.CROSS_RANK_TRANSFER)
-                        b_src = f"r{nxt}:mb{mb}:c0:bwd_end"
-                        b_dst = f"r{r}:mb{mb}:c0:bwd_start"
+                        bwd_n = unit_bounds.get((s + 1, "bwd", mb, 0))
+                        bwd_s = unit_bounds.get((s, "bwd", mb, 0))
+                        b_src = f"r{nxt}:{bwd_n[1]}" if bwd_n else f"r{nxt}:mb{mb}:c0:bwd_end"
+                        b_dst = f"r{r}:{bwd_s[0]}" if bwd_s else f"r{r}:mb{mb}:c0:bwd_start"
                         if b_src in nodes and b_dst in nodes:
                             _add_edge(b_src, b_dst, EdgeKind.CROSS_RANK_TRANSFER)
 
@@ -477,17 +487,17 @@ class ExecutionInstance:
                 node.start_gap_us = 0.0
 
     def step_end_us(self) -> float:
-        ends = [n.end_us for n in self.nodes.values() if n.end_us is not None]
-        if ends:
-            return max(ends)
+        end = max((n.end_us for n in self.nodes.values() if n.end_us is not None), default=None)
+        if end is not None:
+            return end
         if self.kernels:
             return max(k.end_us for k in self.kernels)
         return 0.0
 
     def step_start_us(self) -> float:
-        starts = [n.start_us for n in self.nodes.values() if n.start_us is not None]
-        if starts:
-            return min(starts)
+        start = min((n.start_us for n in self.nodes.values() if n.start_us is not None), default=None)
+        if start is not None:
+            return start
         if self.kernels:
             return min(k.start_us for k in self.kernels)
         return 0.0
@@ -622,6 +632,7 @@ def compile_topology(
             prev_layer_last: str | None = None
             for l_idx in layer_iter:
                 layer_name_to_id: dict[str, str] = {}
+                layer_name_to_stream: dict[str, str] = {}
                 for o_idx, spec in enumerate(ops_for_unit):
                     lid = f"mb{mb}:c0:l{l_idx}:{spec.name}"
                     preds: list[tuple[str, EdgeKind]] = []
@@ -629,10 +640,12 @@ def compile_topology(
                         preds.append((prev_layer_last, EdgeKind.DATAFLOW))
                     for dep_name in spec.deps:
                         if dep_name in layer_name_to_id:
-                            ek = EdgeKind.CROSS_STREAM_WAIT if spec.stream != ops_for_unit[0].stream else EdgeKind.DATAFLOW
+                            dep_stream = layer_name_to_stream.get(dep_name, ops_for_unit[0].stream)
+                            ek = EdgeKind.CROSS_STREAM_WAIT if spec.stream != dep_stream else EdgeKind.DATAFLOW
                             preds.append((layer_name_to_id[dep_name], ek))
                     _register_op(lid, l_uid, mb, l_idx, spec, preds)
                     layer_name_to_id[spec.name] = lid
+                    layer_name_to_stream[spec.name] = spec.stream
                     local_op_ids.append(lid)
                 if local_op_ids:
                     prev_layer_last = local_op_ids[-1]

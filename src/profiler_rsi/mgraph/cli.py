@@ -8,6 +8,7 @@ from pathlib import Path
 import sys
 from typing import Any
 
+from profiler_rsi.mgraph import align as malign
 from profiler_rsi.mgraph.align import (
     load_chrome_trace,
     load_chrome_traces,
@@ -18,6 +19,7 @@ from profiler_rsi.mgraph import cache as mcache
 from profiler_rsi.mgraph import export_trace as mexport
 from profiler_rsi.mgraph.ir import ExecutionInstance
 from profiler_rsi.mgraph import passes, report_html, simulate
+from profiler_rsi import tools
 
 
 def load_auto(
@@ -26,24 +28,52 @@ def load_auto(
     merge_gap_us: float = 50.0,
     window_s: tuple[float, float] | None = None,
 ) -> ExecutionInstance:
-    """Auto-detect trace format (.json/.json.gz, .sqlite, .jsonl or directory of traces)."""
+    """Auto-detect trace format (.nsys-rep, .sqlite, .json/.json.gz, .jsonl, or multi-rank dir)."""
     p = Path(target)
+    if mcache.has_cache_name(p):
+        raise ValueError(
+            f"{p} is an MGraph cache file, not a raw trace "
+            "(pass the raw trace path, or use `mgraph report` / `mgraph compare` on caches)"
+        )
+    # Delegate to align.load_auto if available (unified multi-rank nsys/chrome/jsonl loader)
+    align_load_auto = getattr(malign, "load_auto", None)
+    if callable(align_load_auto) and not p.is_dir():
+        return align_load_auto(p, merge_gap_us=merge_gap_us, window_s=window_s)
+
     if p.is_dir():
-        jsonls = sorted(p.glob("*.jsonl"))
+        jsonls = sorted(f for f in p.glob("*.jsonl") if f.is_file() and not f.name.startswith("."))
         if jsonls:
             return load_event_tracker_jsonl(jsonls)
         traces = [
             f for f in (sorted(p.glob("*.json.gz")) + sorted(p.glob("*.json")))
-            if not mcache.is_cache_file(f) and not f.name.startswith(".mgraph")
+            if mcache.is_raw_chrome_trace_file(f)
         ]
         if traces:
             return load_chrome_traces(traces, merge_gap_us=merge_gap_us)
-        sqlites = sorted(p.glob("*.sqlite"))
-        if sqlites:
+        nsys_reps = sorted(f for f in p.glob("*.nsys-rep") if f.is_file() and not f.name.startswith("."))
+        if nsys_reps:
+            sqlites = [tools.ensure_sqlite(r) for r in nsys_reps]
+            load_multi_sq = getattr(malign, "load_nsys_sqlites", None)
+            if len(sqlites) > 1 and callable(load_multi_sq):
+                return load_multi_sq(sqlites, window_s=window_s, merge_gap_us=merge_gap_us)
             return load_nsys_sqlite(sqlites[0], window_s=window_s, merge_gap_us=merge_gap_us)
-        raise FileNotFoundError(f"No supported trace files (.jsonl/.json/.json.gz/.sqlite) found in {p}")
+        sqlites = sorted(
+            f for f in p.glob("*.sqlite")
+            if f.is_file() and not f.name.startswith(".") and f.name != mcache.TIMELINE_INDEX_NAME
+        )
+        if sqlites:
+            load_multi_sq = getattr(malign, "load_nsys_sqlites", None)
+            if len(sqlites) > 1 and callable(load_multi_sq):
+                return load_multi_sq(sqlites, window_s=window_s, merge_gap_us=merge_gap_us)
+            return load_nsys_sqlite(sqlites[0], window_s=window_s, merge_gap_us=merge_gap_us)
+        raise FileNotFoundError(
+            f"No supported trace files (.nsys-rep/.sqlite/.json/.json.gz/.jsonl) found in {p}"
+        )
 
     name = p.name.lower()
+    if name.endswith(".nsys-rep"):
+        sq = tools.ensure_sqlite(p)
+        return load_nsys_sqlite(sq, window_s=window_s, merge_gap_us=merge_gap_us)
     if name.endswith(".jsonl"):
         return load_event_tracker_jsonl(p)
     if name.endswith(".sqlite"):
@@ -226,7 +256,10 @@ def _parse_kv_float(spec: str) -> tuple[str, float]:
 def _opt_window(raw: list[float] | None) -> tuple[float, float] | None:
     if not raw:
         return None
-    return (float(raw[0]), float(raw[1]))
+    lo, hi = float(raw[0]), float(raw[1])
+    if hi <= lo:
+        raise ValueError(f"--window requires LO_S < HI_S, got [{lo}, {hi}]")
+    return (lo, hi)
 
 
 def cmd_analyze(args: argparse.Namespace) -> int:
@@ -373,13 +406,24 @@ def _print_compare(rep: dict[str, Any]) -> None:
             )
 
 
+def _load_obs_for_compare(
+    target: str | Path,
+    *,
+    merge_gap_us: float,
+    window_s: tuple[float, float] | None,
+) -> dict[str, Any]:
+    p = Path(target)
+    if mcache.is_cache_file(p):
+        return (mcache.load_cache(p).get("observe") or {})
+    inst = load_auto(p, merge_gap_us=merge_gap_us, window_s=window_s)
+    return passes.observe(inst, window_s=window_s)
+
+
 def cmd_compare(args: argparse.Namespace) -> int:
     win = _opt_window(args.window)
-    base_inst = load_auto(args.baseline, merge_gap_us=args.merge_gap_us, window_s=win)
-    cand_inst = load_auto(args.candidate, merge_gap_us=args.merge_gap_us, window_s=win)
     rep = passes.compare_observations(
-        passes.observe(base_inst, window_s=win),
-        passes.observe(cand_inst, window_s=win),
+        _load_obs_for_compare(args.baseline, merge_gap_us=args.merge_gap_us, window_s=win),
+        _load_obs_for_compare(args.candidate, merge_gap_us=args.merge_gap_us, window_s=win),
     )
     if args.json:
         print(json.dumps(rep, ensure_ascii=False, indent=2))
@@ -400,51 +444,60 @@ def _load_or_build_report_payload(
     cache_path: str | Path | None,
     use_cache: bool,
     force: bool,
+    build_timeline: bool = True,
+    cache_dir: str | Path | None = None,
     title: str | None = None,
 ) -> tuple[dict[str, Any], Path | None]:
-    p = Path(target)
-    if mcache.is_cache_file(p):
-        payload = mcache.load_cache(p)
-        if title:
-            payload = dict(payload)
-            payload["title"] = title
-        return payload, p
-
-    cpath = Path(cache_path) if cache_path else mcache.default_cache_path(p)
-    if use_cache and not force:
-        cached = mcache.is_cache_fresh(
-            cpath,
-            p,
-            window_s=window_s,
-            merge_gap_us=merge_gap_us,
-            require_diagnose=run_diagnose,
-            require_what_if=(what_if_mode == "on"),
-        )
-        if cached is not None:
-            if title:
-                cached = dict(cached)
-                cached["title"] = title
-            return cached, cpath
-
-    inst = load_auto(p, merge_gap_us=merge_gap_us, window_s=window_s)
-    payload = mcache.build_cache_payload(
-        inst,
-        trace_path=p,
+    res = mcache.ingest_trace(
+        target,
         window_s=window_s,
         merge_gap_us=merge_gap_us,
         run_diagnose=run_diagnose,
         tau_ms=tau_ms,
         theta_ms=theta_ms,
         what_if_mode=what_if_mode,
+        build_timeline=build_timeline,
+        force=force,
+        cache_root=cache_dir,
+        explicit_cache_path=cache_path,
+        write_cache=use_cache,
         title=title,
     )
-    saved_path: Path | None = None
-    if use_cache:
-        try:
-            saved_path = mcache.save_cache(payload, cpath)
-        except OSError:
-            saved_path = None
-    return payload, saved_path
+    return res["payload"], res["summary_path"]
+
+
+def cmd_ingest(args: argparse.Namespace) -> int:
+    win = _opt_window(args.window)
+    what_if_mode = "on" if args.what_if_presets else ("off" if args.no_what_if else "auto")
+    res = mcache.ingest_trace(
+        args.trace,
+        window_s=win,
+        merge_gap_us=args.merge_gap_us,
+        run_diagnose=not args.no_diagnose,
+        tau_ms=args.tau_ms,
+        theta_ms=args.theta_ms,
+        what_if_mode=what_if_mode,
+        build_timeline=not args.summary_only,
+        force=args.force,
+        cache_root=args.cache_dir,
+        title=args.title,
+    )
+    out_info = {
+        "target": str(args.trace),
+        "cached": bool(res["cached"]),
+        "schema_version": res["payload"].get("schema_version"),
+        "trace_kind": res["payload"].get("trace_kind"),
+        "summary_path": str(res["summary_path"]) if res["summary_path"] else None,
+        "timeline_path": str(res["timeline_path"]) if res["timeline_path"] else None,
+        "has_timeline_index": bool(res["payload"].get("has_timeline_index")),
+    }
+    if args.json:
+        print(json.dumps(out_info, ensure_ascii=False, indent=2))
+    else:
+        status = "cached" if out_info["cached"] else "built"
+        tidx = f" | timeline={out_info['timeline_path']}" if out_info["timeline_path"] else ""
+        print(f"[profiler_rsi ingest] {status} {out_info['summary_path']}{tidx}")
+    return 0
 
 
 def cmd_report(args: argparse.Namespace) -> int:
@@ -452,18 +505,23 @@ def cmd_report(args: argparse.Namespace) -> int:
     what_if_mode = "on" if args.what_if_presets else ("off" if args.no_what_if else "auto")
 
     if args.compare:
+        if args.trace:
+            print("Specify either <trace> or --compare BASE CAND, not both", file=sys.stderr)
+            return 2
         base_target, cand_target = args.compare
         base_payload, _ = _load_or_build_report_payload(
             base_target,
             window_s=win,
             merge_gap_us=args.merge_gap_us,
-            run_diagnose=False,
+            run_diagnose=not args.no_diagnose,
             tau_ms=args.tau_ms,
             theta_ms=args.theta_ms,
             what_if_mode="off",
             cache_path=None,
             use_cache=not args.no_cache,
             force=args.force,
+            build_timeline=not args.summary_only,
+            cache_dir=args.cache_dir,
         )
         cand_payload, saved_cache = _load_or_build_report_payload(
             cand_target,
@@ -476,6 +534,8 @@ def cmd_report(args: argparse.Namespace) -> int:
             cache_path=args.cache,
             use_cache=not args.no_cache,
             force=args.force,
+            build_timeline=not args.summary_only,
+            cache_dir=args.cache_dir,
             title=args.title,
         )
         payload = dict(cand_payload)
@@ -500,6 +560,8 @@ def cmd_report(args: argparse.Namespace) -> int:
             cache_path=args.cache,
             use_cache=not args.no_cache,
             force=args.force,
+            build_timeline=not args.summary_only,
+            cache_dir=args.cache_dir,
             title=args.title,
         )
 
@@ -609,11 +671,33 @@ def build_parser(ap: argparse.ArgumentParser | None = None) -> argparse.Argument
         help="Force running automatic what-if presets (enabled by default on 1-rank, opt-in on multi-rank)",
     )
     wf_grp.add_argument("--no-what-if", action="store_true", help="Skip automatic what-if presets")
-    p5.add_argument("--cache", default=None, help="Explicit .mgraph.json cache file path")
-    p5.add_argument("--no-cache", action="store_true", help="Do not read or write .mgraph.json cache")
+    p5.add_argument("--cache", default=None, help="Explicit summary.json / .mgraph.json cache file path")
+    p5.add_argument("--cache-dir", default=None, help="Override fallback cache root directory")
+    p5.add_argument("--summary-only", action="store_true", help="Skip building timeline.sqlite R-Tree index")
+    p5.add_argument("--no-cache", action="store_true", help="Do not read or write .rsi cache")
     p5.add_argument("--force", action="store_true", help="Ignore existing cache and recompute")
     p5.add_argument("--merge-gap-us", type=float, default=50.0)
     p5.set_defaults(func=cmd_report)
+
+    p7 = sub.add_parser(
+        "ingest",
+        help="Ingest a trace/dir (.nsys-rep/.sqlite/.json.gz/.jsonl) into unified .rsi/ cache (summary.json + timeline.sqlite)",
+    )
+    p7.add_argument("trace", help="Trace file or multi-rank directory")
+    p7.add_argument("--window", nargs=2, type=float, metavar=("LO_S", "HI_S"), default=None)
+    p7.add_argument("--title", default=None, help="Optional custom title")
+    p7.add_argument("--no-diagnose", action="store_true", help="Skip Alg. 3 root-cause diagnosis")
+    p7.add_argument("--tau-ms", type=float, default=0.1)
+    p7.add_argument("--theta-ms", type=float, default=2.0)
+    wf_ing = p7.add_mutually_exclusive_group()
+    wf_ing.add_argument("--what-if-presets", action="store_true", help="Force running automatic what-if presets")
+    wf_ing.add_argument("--no-what-if", action="store_true", help="Skip automatic what-if presets")
+    p7.add_argument("--summary-only", action="store_true", help="Write summary.json only; skip timeline.sqlite")
+    p7.add_argument("--cache-dir", default=None, help="Override cache root directory")
+    p7.add_argument("--force", action="store_true", help="Ignore existing cache and recompute")
+    p7.add_argument("--merge-gap-us", type=float, default=50.0)
+    p7.add_argument("--json", action="store_true")
+    p7.set_defaults(func=cmd_ingest)
 
     p6 = sub.add_parser(
         "export-trace",

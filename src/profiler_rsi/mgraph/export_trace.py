@@ -18,7 +18,10 @@ from __future__ import annotations
 
 import gzip
 import json
+import math
+import os
 from pathlib import Path
+import tempfile
 from typing import Any
 
 from profiler_rsi.mgraph.ir import ExecutionInstance
@@ -33,6 +36,19 @@ _TID_ROOT = 105
 
 def _pid_for_rank(rank: int) -> int:
     return 9000 + int(rank)
+
+
+def _safe_rank(val: Any, default: int = 0) -> int:
+    if val is None or isinstance(val, bool):
+        return default
+    try:
+        return int(val)
+    except (TypeError, ValueError):
+        return default
+
+
+def _is_finite_num(val: Any) -> bool:
+    return isinstance(val, (int, float)) and not isinstance(val, bool) and math.isfinite(val)
 
 
 def _in_window(s_us: float, e_us: float, lo_us: float | None, hi_us: float | None) -> tuple[float, float] | None:
@@ -69,22 +85,40 @@ def _merge_raw_rank_slice(
     events: list[dict[str, Any]],
 ) -> int:
     """Slice and time-align original Chrome trace events for ``merge_rank`` into ``events``."""
-    rpaths = inst.metadata.get("rank_trace_paths") or {}
-    roffsets = inst.metadata.get("rank_ts_offset_us") or {}
+    if lo_us is not None and hi_us is not None and hi_us <= lo_us:
+        return 0
+    meta = inst.metadata if isinstance(inst.metadata, dict) else {}
+    rpaths = meta.get("rank_trace_paths") if isinstance(meta.get("rank_trace_paths"), dict) else {}
+    roffsets = meta.get("rank_ts_offset_us") if isinstance(meta.get("rank_ts_offset_us"), dict) else {}
     raw_path = rpaths.get(merge_rank)
     if not raw_path:
         raw_path = rpaths.get(str(merge_rank))
     if not raw_path:
+        # Fallback for single-rank chrome_trace instances lacking explicit rank_trace_paths
+        tp = meta.get("trace_path")
+        inst_ranks = sorted({n.rank for n in inst.nodes.values()} | {k.rank for k in inst.kernels})
+        if tp and meta.get("source_kind") == "chrome_trace" and (not inst_ranks or inst_ranks == [merge_rank]):
+            raw_path = tp
+    if not raw_path:
         raise ValueError(
             f"Raw Chrome trace path unavailable for rank {merge_rank} "
-            f"(available ranks: {sorted(rpaths.keys())})"
+            f"(available ranks: {sorted(rpaths.keys(), key=str)})"
         )
-    offset_us = float(roffsets.get(merge_rank, roffsets.get(str(merge_rank), 0.0)))
+    if merge_rank in roffsets and _is_finite_num(roffsets[merge_rank]):
+        offset_us = float(roffsets[merge_rank])
+    elif str(merge_rank) in roffsets and _is_finite_num(roffsets[str(merge_rank)]):
+        offset_us = float(roffsets[str(merge_rank)])
+    else:
+        t0_raw = meta.get("trace_t0_us", 0.0)
+        offset_us = -float(t0_raw) if _is_finite_num(t0_raw) else 0.0
+
     p = Path(raw_path)
-    opener = gzip.open if p.name.endswith(".gz") else open
+    opener = gzip.open if p.name.lower().endswith(".gz") else open
     with opener(p, "rt", encoding="utf-8", errors="replace") as f:
         data = json.load(f)
     raw_events = data.get("traceEvents", []) if isinstance(data, dict) else data
+    if not isinstance(raw_events, list):
+        return 0
 
     added = 0
     for ev in raw_events:
@@ -96,10 +130,11 @@ def _merge_raw_rank_slice(
             added += 1
             continue
         ts_raw = ev.get("ts")
-        if not isinstance(ts_raw, (int, float)):
+        if not _is_finite_num(ts_raw):
             continue
         ts_al = float(ts_raw) + offset_us
-        dur = float(ev.get("dur", 0.0)) if isinstance(ev.get("dur"), (int, float)) else 0.0
+        dur_raw = ev.get("dur")
+        dur = float(dur_raw) if _is_finite_num(dur_raw) else 0.0
         end_al = ts_al + max(0.0, dur)
         if lo_us is not None and end_al < lo_us:
             continue
@@ -123,8 +158,11 @@ def build_perfetto_overlay(
     min_cp_dur_us: float = 50.0,
 ) -> tuple[dict[str, Any], dict[str, Any]]:
     """Build a Chrome Trace / Perfetto overlay dict and summary stats."""
-    applied_at_load = inst.metadata.get("window_s_applied")
+    meta = inst.metadata if isinstance(inst.metadata, dict) else {}
+    applied_at_load = meta.get("window_s_applied")
     eff_window_s = None if applied_at_load is not None else window_s
+    if eff_window_s is not None and float(eff_window_s[1]) <= float(eff_window_s[0]):
+        raise ValueError(f"window_s must satisfy lo < hi, got {eff_window_s!r}")
 
     if obs is None:
         obs = passes.observe(inst, window_s=eff_window_s, include_path_ids=True, include_timeline=False)
@@ -252,17 +290,19 @@ def build_perfetto_overlay(
                 counts["comm_body"] += 1
 
     # Track 3: Stream-Sync Drain Bubbles & DeviceSync Serialization
+    # Note: sync_bubbles, device_sync_serialization, and dma_window_analysis already emit
+    # aligned start_ms/end_ms directly (s_us / 1e3), NOT shifted by t_base_us.
     sb = obs.get("sync_bubbles") or {}
     for b in sb.get("top_bubbles") or []:
         if b.get("start_ms") is None:
             continue
-        s = t_base_us + float(b["start_ms"]) * 1e3
+        s = float(b["start_ms"]) * 1e3
         dur_us = max(float(b.get("drain_bubble_ms") or b.get("bubble_ms") or 0.0) * 1e3, 10.0)
         clipped = _in_window(s, s + dur_us, lo_us, hi_us)
         if clipped is None:
             continue
         cs, ce = clipped
-        r = int(b.get("rank", 0))
+        r = _safe_rank(b.get("rank"))
         events.append(
             {
                 "ph": "X",
@@ -282,13 +322,18 @@ def build_perfetto_overlay(
     for ev in ds.get("top_sync_events") or []:
         if ev.get("start_ms") is None:
             continue
-        s = t_base_us + float(ev["start_ms"]) * 1e3
-        dur_us = max(float(ev.get("sync_dur_ms") or ev.get("serialized_async_ms") or 0.0) * 1e3, 10.0)
+        s = float(ev["start_ms"]) * 1e3
+        dur_ms = ev.get("dur_ms")
+        if dur_ms is None:
+            dur_ms = ev.get("sync_dur_ms")
+        if dur_ms is None:
+            dur_ms = ev.get("serialized_async_ms")
+        dur_us = max(float(dur_ms or 0.0) * 1e3, 10.0)
         clipped = _in_window(s, s + dur_us, lo_us, hi_us)
         if clipped is None:
             continue
         cs, ce = clipped
-        r = int(ev.get("rank", 0))
+        r = _safe_rank(ev.get("rank"))
         events.append(
             {
                 "ph": "X",
@@ -309,13 +354,17 @@ def build_perfetto_overlay(
     for h in dma.get("top_hol_events") or []:
         if h.get("start_ms") is None:
             continue
-        s = t_base_us + float(h["start_ms"]) * 1e3
-        dur_us = max(float(h.get("blocked_ms") or 0.0) * 1e3, 10.0)
+        s = float(h["start_ms"]) * 1e3
+        blocked_ms = h.get("hol_blocked_ms")
+        if blocked_ms is None:
+            blocked_ms = h.get("blocked_ms")
+        blocked_val = float(blocked_ms or 0.0)
+        dur_us = max(blocked_val * 1e3, 10.0)
         clipped = _in_window(s, s + dur_us, lo_us, hi_us)
         if clipped is None:
             continue
         cs, ce = clipped
-        r = int(h.get("rank", 0))
+        r = _safe_rank(h.get("rank"))
         events.append(
             {
                 "ph": "X",
@@ -324,7 +373,7 @@ def build_perfetto_overlay(
                 "ts": round(cs, 3),
                 "dur": round(ce - cs, 3),
                 "cat": "mgraph.dma_hol",
-                "name": f"D2H HoL Blocked ({h.get('blocked_ms', 0)}ms)",
+                "name": f"D2H HoL Blocked ({round(blocked_val, 3)}ms)",
                 "cname": "terrible",
                 "args": dict(h),
             }
@@ -334,13 +383,13 @@ def build_perfetto_overlay(
     for w in (dma.get("top_d2h_free_windows") or [])[:25]:
         if w.get("start_ms") is None or w.get("end_ms") is None:
             continue
-        s = t_base_us + float(w["start_ms"]) * 1e3
-        e = t_base_us + float(w["end_ms"]) * 1e3
+        s = float(w["start_ms"]) * 1e3
+        e = float(w["end_ms"]) * 1e3
         clipped = _in_window(s, e, lo_us, hi_us)
         if clipped is None:
             continue
         cs, ce = clipped
-        r = int(w.get("rank", 0))
+        r = _safe_rank(w.get("rank"))
         events.append(
             {
                 "ph": "X",
@@ -373,7 +422,7 @@ def build_perfetto_overlay(
             if clipped is None:
                 continue
             cs, ce = clipped
-            r = int(rc.get("rank", 0))
+            r = _safe_rank(rc.get("rank"))
             events.append(
                 {
                     "ph": "X",
@@ -393,12 +442,17 @@ def build_perfetto_overlay(
     if merge_rank is not None:
         counts["merged_raw"] = _merge_raw_rank_slice(inst, int(merge_rank), lo_us, hi_us, events)
 
+    meta_window = (
+        list(applied_at_load)
+        if applied_at_load is not None
+        else ([float(eff_window_s[0]), float(eff_window_s[1])] if eff_window_s is not None else None)
+    )
     trace_doc = {
         "displayTimeUnit": "ms",
         "metadata": {
             "generator": "profiler_rsi mgraph export-trace",
             "ranks": ranks,
-            "window_s": list(eff_window_s) if eff_window_s is not None else None,
+            "window_s": meta_window,
             "merge_rank": merge_rank,
             "event_counts": counts,
         },
@@ -418,7 +472,7 @@ def write_perfetto_overlay(
     merge_rank: int | None = None,
     min_cp_dur_us: float = 50.0,
 ) -> tuple[Path, dict[str, Any]]:
-    """Build and write a Perfetto overlay trace (``.json`` or ``.json.gz``)."""
+    """Build and write a Perfetto overlay trace (``.json`` or ``.json.gz``) atomically."""
     doc, counts = build_perfetto_overlay(
         inst,
         obs=obs,
@@ -431,9 +485,30 @@ def write_perfetto_overlay(
     out = Path(output_path)
     out.parent.mkdir(parents=True, exist_ok=True)
     raw = json.dumps(doc, ensure_ascii=False, separators=(",", ":"))
-    if out.name.endswith(".gz"):
-        with gzip.open(out, "wt", encoding="utf-8", compresslevel=5) as f:
-            f.write(raw)
-    else:
-        out.write_text(raw, encoding="utf-8")
+    is_gz = out.name.lower().endswith(".gz")
+    tmp_path: Path | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="wb" if is_gz else "w",
+            encoding=None if is_gz else "utf-8",
+            dir=str(out.parent),
+            prefix=f".{out.name}.",
+            suffix=".tmp",
+            delete=False,
+        ) as tf:
+            tmp_path = Path(tf.name)
+            if is_gz:
+                with gzip.GzipFile(fileobj=tf, mode="wb", compresslevel=5) as gz:
+                    gz.write(raw.encode("utf-8"))
+            else:
+                tf.write(raw)
+            tf.flush()
+        os.replace(tmp_path, out)
+        tmp_path = None
+    finally:
+        if tmp_path is not None:
+            try:
+                tmp_path.unlink(missing_ok=True)
+            except OSError:
+                pass
     return out, counts
