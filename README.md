@@ -75,6 +75,8 @@ profiler_rsi mgraph analyze <trace|dir> [--window LO HI] [--json]       # MGraph
 profiler_rsi mgraph diagnose <trace_dir> [--tau-ms 0.1 --theta-ms 2.0]  # MGraph 多卡 straggler 根因回溯
 profiler_rsi mgraph simulate <trace> --kernel-pattern 'REGEX' --factor 0.6  # MGraph 保间隙 what-if 仿真
 profiler_rsi mgraph compare <base_trace> <cand_trace> [--window LO HI]  # MGraph 优化前后结构化对比
+profiler_rsi mgraph report <trace|dir|cache.mgraph.json> -o report.html # 生成离线单文件 HTML 交互报告（+ .mgraph.json 缓存）
+profiler_rsi mgraph export-trace <trace|dir> -o overlay.json.gz [--diagnose --window LO HI --merge-rank 0]  # 导出 Perfetto 5 轨增强视图
 profiler_rsi view --dir <out_dir> --tracelight-url http://<host>:8737
 profiler_rsi report <chrome_trace.json.gz>
 ```
@@ -90,6 +92,10 @@ profiler_rsi report <chrome_trace.json.gz>
   - 论文核心：Pipeline 气泡（Alg.1）、关键路径与 Tukey 异常影响 $\Omega_P$（Alg.2）、通信/Memcpy overlap（Eq.5，`comm_by_kind`/`comm_by_op`/`comm_by_pg`）、主机发射卡顿（含最内层 `cpu_op` 归因）、负载-时长线性拟合、多卡 straggler 回溯与 2×2 故障分类（Alg.3）。
   - 实战诊断：`device_sync_serialization`（`cudaDeviceSynchronize` 击穿侧流异步拷贝/通信）、`dma_window_analysis`（双向 H2D/D2H 争抢、单 FIFO D2H HoL 队头阻塞与 DMA-free 活跃计算窗口）、`kernel_hotspot_summary`（核级耗时/CV/rank 偏斜/关键路径占比）、`sync_bubble_analysis`（`.item()`/`cudaStreamSynchronize` 空转微气泡归因）与 `compare_observations`（基线 vs 候选结构化 diff）。
 - **保间隙 What-If 仿真（`simulate.py`）**：Algorithm 4 保间隙重放（强制 `<=0.1%` 自洽校验）+ Eq.7 对称 A/B 实验，支持 `--scale KIND=F`、`--kernel-pattern REGEX --factor F`、`--hide KIND=RATIO`、`--equalize KIND`。
+- **离线可视化报告 & Perfetto 增强轨（`cache.py` / `report_html.py` / `export_trace.py` / `viewer/static/mgraph_charts.js`）**：
+  - 轻量缓存（`<trace>.mgraph.json`，<300 KB）：剥离大数组，跨命令复用分析结果免重复加载；单卡默认自动跑 4–5 组 What-If presets，多卡按需 `--what-if-presets`。
+  - 单文件离线 HTML 报告（`mgraph report`）：纯原生 JS + 内联 SVG，复用 `base.css` 明暗主题与色盲安全色板，提供 5 大核心视图（Step 解剖 + Idle 因果、PG 通信 Wait/Exposed/Covered 拆解、Kernel 热点×关键路径×偏斜四象限散点、250-bin 宏观时间态势带 + 异常锚点、Compare 瀑布图 / Diagnose 根因 / What-If 排行）。
+  - Perfetto 增强轨导出（`mgraph export-trace`）：输出 1–5 MB 轻量 `.json.gz`（含 Critical Path、Collective Wait/Body、Sync Bubbles、DMA HoL & Safe Windows、Root Causes 5 条独立高亮轨），支持 `--window LO HI --merge-rank R` 按窗口切片融合原始 Chrome trace 做微秒级精查。
 - **Experimental SDK（`tracker.py` / `compile_topology`）**：保留轻量零依赖 `EventTracker` 与静态拓扑编译器作为实验性 SDK，暂不侵入训练循环，留待后续在线常驻采集接入。
 
 ## 性能优化 Skills（`.claude/skills/`）

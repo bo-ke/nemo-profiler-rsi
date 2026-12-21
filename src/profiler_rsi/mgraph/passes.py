@@ -892,6 +892,7 @@ def diagnose(
             }
 
     # Step 3: isolate root causes R
+    t_min_us = min(n.start_us for n in valid_nodes.values())  # type: ignore[type-var]
     root_causes: list[dict[str, Any]] = []
     root_ids: set[str] = set()
     for v_id, stats in anomalous.items():
@@ -913,6 +914,7 @@ def diagnose(
                     "host": v.host,
                     "op": v.op,
                     "kind": v.kind,
+                    "start_ms": round(((v.start_us or 0.0) - t_min_us) / 1e3, 3),
                     "duration_ms": round((v.duration_us or 0.0) / 1e3, 3),
                     "start_gap_ms": round((v.start_gap_us or 0.0) / 1e3, 3),
                     "delta_d_ms": round(dd / 1e3, 3),
@@ -2015,12 +2017,314 @@ def sync_bubble_analysis(
     }
 
 
+# ---------- Pass 10: Coarse timeline buckets & per-rank summary (Visualizations) ----------
+
+def _accumulate_merged_to_bins(
+    merged: list[tuple[float, float]],
+    lo_us: float,
+    bin_us: float,
+    num_bins: int,
+) -> list[float]:
+    """Project non-overlapping intervals [s, e] onto fixed-width bins; values strictly in [0.0, 1.0]."""
+    out = [0.0] * num_bins
+    if not merged or bin_us <= 0.0:
+        return out
+    inv_bin = 1.0 / bin_us
+    hi_limit = lo_us + bin_us * num_bins
+    for s, e in merged:
+        cs = max(s, lo_us)
+        ce = min(e, hi_limit)
+        if ce <= cs:
+            continue
+        b0 = max(0, min(num_bins - 1, int((cs - lo_us) * inv_bin)))
+        b1 = max(0, min(num_bins - 1, int((ce - lo_us) * inv_bin)))
+        for b in range(b0, b1 + 1):
+            bs = lo_us + b * bin_us
+            be = bs + bin_us
+            ov = min(ce, be) - max(cs, bs)
+            if ov > 0.0:
+                out[b] += ov * inv_bin
+    for i in range(num_bins):
+        if out[i] > 1.0:
+            out[i] = 1.0
+    return out
+
+
+def timeline_buckets(
+    inst: ExecutionInstance,
+    *,
+    num_bins: int = 250,
+    window_s: tuple[float, float] | None = None,
+) -> dict[str, Any]:
+    """Coarse time-bucketed GPU activity strip for macro visualization (<25 KB JSON).
+
+    Each bin stores ``[compute, comm, h2d, d2h, idle]`` fractions strictly in ``[0, 1]``
+    derived from per-``(rank, device_id)`` merged intervals (never double-counting
+    concurrent streams).
+    """
+    num_bins = max(10, min(int(num_bins), 1000))
+    if not inst.kernels:
+        return {
+            "applicable": False,
+            "num_bins": num_bins,
+            "span_ms": 0.0,
+            "bin_ms": 0.0,
+            "t0_us": 0.0,
+            "ranks": [],
+            "fields": ["compute", "comm", "h2d", "d2h", "idle"],
+            "global": [],
+            "per_rank": {},
+            "note": "no KernelIR events present",
+        }
+
+    t_min = min(k.start_us for k in inst.kernels)
+    t_max = max(k.end_us for k in inst.kernels)
+    if window_s is not None:
+        lo_us = t_min + float(window_s[0]) * 1e6
+        hi_us = t_min + float(window_s[1]) * 1e6
+    else:
+        lo_us = t_min
+        hi_us = t_max
+
+    span_us = hi_us - lo_us
+    if span_us <= 0.0:
+        return {
+            "applicable": False,
+            "num_bins": num_bins,
+            "span_ms": 0.0,
+            "bin_ms": 0.0,
+            "t0_us": round(lo_us, 3),
+            "ranks": [],
+            "fields": ["compute", "comm", "h2d", "d2h", "idle"],
+            "global": [],
+            "per_rank": {},
+            "note": "empty window span",
+        }
+
+    bin_us = span_us / num_bins
+    # Group intervals per (rank, device_id) so each GPU device contributes bounded [0, 1] occupancy.
+    dev_comp: dict[tuple[int, int], list[tuple[float, float]]] = defaultdict(list)
+    dev_comm: dict[tuple[int, int], list[tuple[float, float]]] = defaultdict(list)
+    dev_h2d: dict[tuple[int, int], list[tuple[float, float]]] = defaultdict(list)
+    dev_d2h: dict[tuple[int, int], list[tuple[float, float]]] = defaultdict(list)
+    dev_active: dict[tuple[int, int], list[tuple[float, float]]] = defaultdict(list)
+    devices_seen: set[tuple[int, int]] = set()
+
+    for k in inst.kernels:
+        if k.end_us <= lo_us or k.start_us >= hi_us:
+            continue
+        cs = max(k.start_us, lo_us)
+        ce = min(k.end_us, hi_us)
+        if ce <= cs:
+            continue
+        dev_key = (k.rank, k.device_id if k.device_id is not None else 0)
+        devices_seen.add(dev_key)
+        dev_active[dev_key].append((cs, ce))
+        if k.is_comm:
+            dev_comm[dev_key].append((cs, ce))
+        elif k.is_memcpy:
+            if k.memcpy_dir == "HtoD":
+                dev_h2d[dev_key].append((cs, ce))
+            elif k.memcpy_dir == "DtoH":
+                dev_d2h[dev_key].append((cs, ce))
+            else:
+                dev_comp[dev_key].append((cs, ce))
+        else:
+            dev_comp[dev_key].append((cs, ce))
+
+    if not devices_seen:
+        return {
+            "applicable": False,
+            "num_bins": num_bins,
+            "span_ms": round(span_us / 1e3, 3),
+            "bin_ms": round(bin_us / 1e3, 3),
+            "t0_us": round(lo_us, 3),
+            "ranks": [],
+            "fields": ["compute", "comm", "h2d", "d2h", "idle"],
+            "global": [],
+            "per_rank": {},
+            "note": "no kernels in requested window",
+        }
+
+    rank_to_devs: dict[int, list[tuple[int, int]]] = defaultdict(list)
+    for dk in sorted(devices_seen):
+        rank_to_devs[dk[0]].append(dk)
+
+    # Accumulate per-device binned occupancies.
+    g_sum = [[0.0, 0.0, 0.0, 0.0, 0.0] for _ in range(num_bins)]
+    total_devs = len(devices_seen)
+    per_rank_bins: dict[str, list[list[float]]] = {}
+
+    for r in sorted(rank_to_devs):
+        dlist = rank_to_devs[r]
+        r_sum = [[0.0, 0.0, 0.0, 0.0, 0.0] for _ in range(num_bins)]
+        for dk in dlist:
+            b_comp = _accumulate_merged_to_bins(_merge_intervals(dev_comp.get(dk, [])), lo_us, bin_us, num_bins)
+            b_comm = _accumulate_merged_to_bins(_merge_intervals(dev_comm.get(dk, [])), lo_us, bin_us, num_bins)
+            b_h2d = _accumulate_merged_to_bins(_merge_intervals(dev_h2d.get(dk, [])), lo_us, bin_us, num_bins)
+            b_d2h = _accumulate_merged_to_bins(_merge_intervals(dev_d2h.get(dk, [])), lo_us, bin_us, num_bins)
+            b_act = _accumulate_merged_to_bins(_merge_intervals(dev_active.get(dk, [])), lo_us, bin_us, num_bins)
+            for i in range(num_bins):
+                idle_v = max(0.0, 1.0 - b_act[i])
+                vals = (b_comp[i], b_comm[i], b_h2d[i], b_d2h[i], idle_v)
+                for j in range(5):
+                    r_sum[i][j] += vals[j]
+                    g_sum[i][j] += vals[j]
+        nd = float(len(dlist))
+        per_rank_bins[str(r)] = [
+            [round(r_sum[i][j] / nd, 4) for j in range(5)]
+            for i in range(num_bins)
+        ]
+
+    global_bins = [
+        [round(g_sum[i][j] / float(total_devs), 4) for j in range(5)]
+        for i in range(num_bins)
+    ]
+
+    return {
+        "applicable": True,
+        "num_bins": num_bins,
+        "span_ms": round(span_us / 1e3, 3),
+        "bin_ms": round(bin_us / 1e3, 3),
+        "t0_us": round(lo_us, 3),
+        "ranks": sorted(rank_to_devs),
+        "fields": ["compute", "comm", "h2d", "d2h", "idle"],
+        "global": global_bins,
+        "per_rank": per_rank_bins,
+    }
+
+
+def per_rank_summary(
+    inst: ExecutionInstance,
+    *,
+    window_s: tuple[float, float] | None = None,
+) -> list[dict[str, Any]]:
+    """Compact per-rank utilization, communication wait/body, and DMA breakdown."""
+    ranks = sorted({n.rank for n in inst.nodes.values()} | {k.rank for k in inst.kernels})
+    if not ranks:
+        return []
+
+    if inst.kernels:
+        t_min = min(k.start_us for k in inst.kernels)
+        t_max = max(k.end_us for k in inst.kernels)
+    else:
+        valid_nodes = [n for n in inst.nodes.values() if n.is_valid]
+        if not valid_nodes:
+            return []
+        t_min = min(n.start_us for n in valid_nodes)  # type: ignore[type-var]
+        t_max = max(n.end_us for n in valid_nodes)  # type: ignore[type-var]
+
+    if window_s is not None:
+        lo_us = t_min + float(window_s[0]) * 1e6
+        hi_us = t_min + float(window_s[1]) * 1e6
+    else:
+        lo_us = t_min
+        hi_us = t_max
+    span_us = max(0.0, hi_us - lo_us)
+
+    # Aggregate KernelIR intervals per (rank, device_id)
+    dev_active: dict[tuple[int, int], list[tuple[float, float]]] = defaultdict(list)
+    dev_comp: dict[tuple[int, int], list[tuple[float, float]]] = defaultdict(list)
+    dev_h2d: dict[tuple[int, int], list[tuple[float, float]]] = defaultdict(list)
+    dev_d2h: dict[tuple[int, int], list[tuple[float, float]]] = defaultdict(list)
+    k_cnt: dict[int, int] = defaultdict(int)
+    devs_by_rank: dict[int, set[int]] = defaultdict(set)
+
+    for k in inst.kernels:
+        if k.end_us <= lo_us or k.start_us >= hi_us:
+            continue
+        cs = max(k.start_us, lo_us)
+        ce = min(k.end_us, hi_us)
+        if ce <= cs:
+            continue
+        did = k.device_id if k.device_id is not None else 0
+        devs_by_rank[k.rank].add(did)
+        k_cnt[k.rank] += 1
+        dk = (k.rank, did)
+        dev_active[dk].append((cs, ce))
+        if k.is_memcpy:
+            if k.memcpy_dir == "HtoD":
+                dev_h2d[dk].append((cs, ce))
+            elif k.memcpy_dir == "DtoH":
+                dev_d2h[dk].append((cs, ce))
+        elif not k.is_comm:
+            dev_comp[dk].append((cs, ce))
+
+    # Aggregate OperationIR comm wait/body per rank
+    op_cnt: dict[int, int] = defaultdict(int)
+    comm_raw_us: dict[int, float] = defaultdict(float)
+    comm_wait_us: dict[int, float] = defaultdict(float)
+    comm_body_us: dict[int, float] = defaultdict(float)
+    node_active_by_rank: dict[int, list[tuple[float, float]]] = defaultdict(list)
+    for n in inst.nodes.values():
+        if not n.is_valid:
+            continue
+        ns = n.start_us or 0.0
+        ne = n.end_us or 0.0
+        if ne <= lo_us or ns >= hi_us:
+            continue
+        cs = max(ns, lo_us)
+        ce = min(ne, hi_us)
+        if ce <= cs:
+            continue
+        op_cnt[n.rank] += 1
+        node_active_by_rank[n.rank].append((cs, ce))
+        if n.comm_semantics.carries_comm():
+            dur = ce - cs
+            comm_raw_us[n.rank] += dur
+            if n.barrier_wait_us is not None and n.comm_body_us is not None and (ne - ns) > 0:
+                scale = dur / (ne - ns)
+                comm_wait_us[n.rank] += max(0.0, n.barrier_wait_us * scale)
+                comm_body_us[n.rank] += max(0.0, n.comm_body_us * scale)
+            else:
+                comm_body_us[n.rank] += dur
+
+    def _merged_len(ivs: list[tuple[float, float]]) -> float:
+        return sum(e - s for s, e in _merge_intervals(ivs))
+
+    rows: list[dict[str, Any]] = []
+    for r in ranks:
+        dids = sorted(devs_by_rank.get(r, ()))
+        if dids:
+            busy_u = sum(_merged_len(dev_active[(r, d)]) for d in dids) / len(dids)
+            comp_u = sum(_merged_len(dev_comp[(r, d)]) for d in dids) / len(dids)
+            h2d_u = sum(_merged_len(dev_h2d[(r, d)]) for d in dids) / len(dids)
+            d2h_u = sum(_merged_len(dev_d2h[(r, d)]) for d in dids) / len(dids)
+        else:
+            busy_u = _merged_len(node_active_by_rank.get(r, []))
+            comp_u = max(0.0, busy_u - comm_raw_us.get(r, 0.0))
+            h2d_u = 0.0
+            d2h_u = 0.0
+        idle_u = max(0.0, span_us - busy_u)
+        rows.append(
+            {
+                "rank": r,
+                "busy_ms": round(busy_u / 1e3, 3),
+                "idle_ms": round(idle_u / 1e3, 3),
+                "busy_pct": round(100.0 * busy_u / span_us, 2) if span_us > 0.0 else 0.0,
+                "compute_ms": round(comp_u / 1e3, 3),
+                "comm_raw_ms": round(comm_raw_us.get(r, 0.0) / 1e3, 3),
+                "barrier_wait_ms": round(comm_wait_us.get(r, 0.0) / 1e3, 3),
+                "comm_body_ms": round(comm_body_us.get(r, 0.0) / 1e3, 3),
+                "h2d_ms": round(h2d_u / 1e3, 3),
+                "d2h_ms": round(d2h_u / 1e3, 3),
+                "kernel_count": k_cnt.get(r, 0),
+                "op_count": op_cnt.get(r, 0),
+            }
+        )
+    return rows
+
+
 # ---------- Unified observation bundle ----------
 
 def observe(
     inst: ExecutionInstance,
     *,
     window_s: tuple[float, float] | None = None,
+    top_k: int = 30,
+    include_path_ids: bool = True,
+    include_timeline: bool = True,
+    num_bins: int = 250,
 ) -> dict[str, Any]:
     """Run all read-only MGraph observation passes and return a unified dict report.
 
@@ -2037,6 +2341,8 @@ def observe(
 
     cp = critical_path(inst)
     cp_ids = set(cp.get("path_node_ids", ()))
+    if not include_path_ids:
+        cp = {k: v for k, v in cp.items() if k != "path_node_ids"}
     summary: dict[str, Any] = {
         "source_kind": inst.metadata.get("source_kind", "unknown"),
         "trace_path": inst.metadata.get("trace_path", ""),
@@ -2051,18 +2357,24 @@ def observe(
     if summary_window is not None:
         summary["window_s"] = summary_window
 
-    return {
+    out: dict[str, Any] = {
         "summary": summary,
+        "per_rank_summary": per_rank_summary(inst, window_s=eff_window_s),
         "pipeline_bubbles": pipeline_bubbles(inst),
         "critical_path": cp,
         "comm_overlap": comm_overlap(inst),
         "host_submission_stalls": host_submission_stalls(inst, window_s=eff_window_s),
         "device_sync_serialization": device_sync_serialization(inst),
         "dma_window_analysis": dma_window_analysis(inst, window_s=eff_window_s),
-        "kernel_hotspots": kernel_hotspot_summary(inst, window_s=eff_window_s, cp_node_ids=cp_ids),
+        "kernel_hotspots": kernel_hotspot_summary(
+            inst, window_s=eff_window_s, top_k=top_k, cp_node_ids=cp_ids
+        ),
         "sync_bubbles": sync_bubble_analysis(inst, window_s=eff_window_s),
         "load_duration": load_duration_correlation(inst),
     }
+    if include_timeline:
+        out["timeline_buckets"] = timeline_buckets(inst, num_bins=num_bins, window_s=eff_window_s)
+    return out
 
 
 def _safe_float(d: Any, *keys: str) -> float | None:

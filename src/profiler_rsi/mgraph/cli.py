@@ -1,4 +1,4 @@
-"""CLI for ``profiler_rsi mgraph {analyze,diagnose,simulate,compare}``."""
+"""CLI for ``profiler_rsi mgraph {analyze,diagnose,simulate,compare,report,export-trace}``."""
 
 from __future__ import annotations
 
@@ -14,8 +14,10 @@ from profiler_rsi.mgraph.align import (
     load_event_tracker_jsonl,
     load_nsys_sqlite,
 )
+from profiler_rsi.mgraph import cache as mcache
+from profiler_rsi.mgraph import export_trace as mexport
 from profiler_rsi.mgraph.ir import ExecutionInstance
-from profiler_rsi.mgraph import passes, simulate
+from profiler_rsi.mgraph import passes, report_html, simulate
 
 
 def load_auto(
@@ -30,7 +32,10 @@ def load_auto(
         jsonls = sorted(p.glob("*.jsonl"))
         if jsonls:
             return load_event_tracker_jsonl(jsonls)
-        traces = sorted(p.glob("*.json.gz")) + sorted(p.glob("*.json"))
+        traces = [
+            f for f in (sorted(p.glob("*.json.gz")) + sorted(p.glob("*.json")))
+            if not mcache.is_cache_file(f)
+        ]
         if traces:
             return load_chrome_traces(traces, merge_gap_us=merge_gap_us)
         sqlites = sorted(p.glob("*.sqlite"))
@@ -383,6 +388,147 @@ def cmd_compare(args: argparse.Namespace) -> int:
     return 0
 
 
+def _load_or_build_report_payload(
+    target: str | Path,
+    *,
+    window_s: tuple[float, float] | None,
+    merge_gap_us: float,
+    run_diagnose: bool,
+    tau_ms: float,
+    theta_ms: float,
+    what_if_mode: str,
+    cache_path: str | Path | None,
+    use_cache: bool,
+    force: bool,
+    title: str | None = None,
+) -> tuple[dict[str, Any], Path | None]:
+    p = Path(target)
+    if mcache.is_cache_file(p):
+        payload = mcache.load_cache(p)
+        if title:
+            payload = dict(payload)
+            payload["title"] = title
+        return payload, p
+
+    cpath = Path(cache_path) if cache_path else mcache.default_cache_path(p)
+    if use_cache and not force:
+        cached = mcache.is_cache_fresh(
+            cpath,
+            p,
+            window_s=window_s,
+            merge_gap_us=merge_gap_us,
+            require_diagnose=run_diagnose,
+            require_what_if=(what_if_mode == "on"),
+        )
+        if cached is not None:
+            if title:
+                cached = dict(cached)
+                cached["title"] = title
+            return cached, cpath
+
+    inst = load_auto(p, merge_gap_us=merge_gap_us, window_s=window_s)
+    payload = mcache.build_cache_payload(
+        inst,
+        trace_path=p,
+        window_s=window_s,
+        merge_gap_us=merge_gap_us,
+        run_diagnose=run_diagnose,
+        tau_ms=tau_ms,
+        theta_ms=theta_ms,
+        what_if_mode=what_if_mode,
+        title=title,
+    )
+    saved_path: Path | None = None
+    if use_cache:
+        try:
+            saved_path = mcache.save_cache(payload, cpath)
+        except OSError:
+            saved_path = None
+    return payload, saved_path
+
+
+def cmd_report(args: argparse.Namespace) -> int:
+    win = _opt_window(args.window)
+    what_if_mode = "on" if args.what_if_presets else ("off" if args.no_what_if else "auto")
+
+    if args.compare:
+        base_target, cand_target = args.compare
+        base_payload, _ = _load_or_build_report_payload(
+            base_target,
+            window_s=win,
+            merge_gap_us=args.merge_gap_us,
+            run_diagnose=False,
+            tau_ms=args.tau_ms,
+            theta_ms=args.theta_ms,
+            what_if_mode="off",
+            cache_path=None,
+            use_cache=not args.no_cache,
+            force=args.force,
+        )
+        cand_payload, saved_cache = _load_or_build_report_payload(
+            cand_target,
+            window_s=win,
+            merge_gap_us=args.merge_gap_us,
+            run_diagnose=not args.no_diagnose,
+            tau_ms=args.tau_ms,
+            theta_ms=args.theta_ms,
+            what_if_mode=what_if_mode,
+            cache_path=args.cache,
+            use_cache=not args.no_cache,
+            force=args.force,
+            title=args.title,
+        )
+        payload = dict(cand_payload)
+        payload["compare"] = passes.compare_observations(
+            base_payload.get("observe") or {},
+            cand_payload.get("observe") or {},
+        )
+        if not args.title:
+            payload["title"] = f"{Path(base_target).name} vs {Path(cand_target).name}"
+    else:
+        if not args.trace:
+            print("Provide <trace|dir|cache.mgraph.json> or --compare BASE CAND", file=sys.stderr)
+            return 2
+        payload, saved_cache = _load_or_build_report_payload(
+            args.trace,
+            window_s=win,
+            merge_gap_us=args.merge_gap_us,
+            run_diagnose=not args.no_diagnose,
+            tau_ms=args.tau_ms,
+            theta_ms=args.theta_ms,
+            what_if_mode=what_if_mode,
+            cache_path=args.cache,
+            use_cache=not args.no_cache,
+            force=args.force,
+            title=args.title,
+        )
+
+    out_path = report_html.write_html_report(payload, args.output, title=args.title)
+    size_kb = out_path.stat().st_size / 1024.0
+    cache_note = f" | cache={saved_cache}" if saved_cache else ""
+    print(f"[MGraph Report] wrote {out_path} ({size_kb:.1f} KB){cache_note}")
+    return 0
+
+
+def cmd_export_trace(args: argparse.Namespace) -> int:
+    win = _opt_window(args.window)
+    inst = load_auto(args.trace, merge_gap_us=args.merge_gap_us, window_s=win)
+    out_path, counts = mexport.write_perfetto_overlay(
+        inst,
+        args.output,
+        run_diagnose=args.diagnose,
+        window_s=win,
+        merge_rank=args.merge_rank,
+        min_cp_dur_us=args.min_cp_us,
+    )
+    size_kb = out_path.stat().st_size / 1024.0
+    print(
+        f"[MGraph Export-Trace] wrote {out_path} ({size_kb:.1f} KB) "
+        f"events={counts}"
+    )
+    return 0
+
+
 def build_parser(ap: argparse.ArgumentParser | None = None) -> argparse.ArgumentParser:
     ap = ap or argparse.ArgumentParser(prog="profiler_rsi mgraph")
     sub = ap.add_subparsers(dest="cmd", required=True)
@@ -437,6 +583,55 @@ def build_parser(ap: argparse.ArgumentParser | None = None) -> argparse.Argument
     p4.add_argument("--merge-gap-us", type=float, default=50.0)
     p4.add_argument("--json", action="store_true")
     p4.set_defaults(func=cmd_compare)
+
+    p5 = sub.add_parser(
+        "report",
+        help="Generate standalone offline HTML diagnosis/compare report (with <300KB .mgraph.json cache)",
+    )
+    p5.add_argument("trace", nargs="?", default=None, help="Trace file, multi-rank directory, or .mgraph.json cache")
+    p5.add_argument("-o", "--output", default="mgraph_report.html", help="Output HTML file path")
+    p5.add_argument(
+        "--compare",
+        nargs=2,
+        metavar=("BASE", "CAND"),
+        default=None,
+        help="Generate A/B comparison waterfall report from two traces or .mgraph.json caches",
+    )
+    p5.add_argument("--window", nargs=2, type=float, metavar=("LO_S", "HI_S"), default=None)
+    p5.add_argument("--title", default=None, help="Optional custom report title")
+    p5.add_argument("--no-diagnose", action="store_true", help="Skip Alg. 3 root-cause diagnosis")
+    p5.add_argument("--tau-ms", type=float, default=0.1)
+    p5.add_argument("--theta-ms", type=float, default=2.0)
+    wf_grp = p5.add_mutually_exclusive_group()
+    wf_grp.add_argument(
+        "--what-if-presets",
+        action="store_true",
+        help="Force running automatic what-if presets (enabled by default on 1-rank, opt-in on multi-rank)",
+    )
+    wf_grp.add_argument("--no-what-if", action="store_true", help="Skip automatic what-if presets")
+    p5.add_argument("--cache", default=None, help="Explicit .mgraph.json cache file path")
+    p5.add_argument("--no-cache", action="store_true", help="Do not read or write .mgraph.json cache")
+    p5.add_argument("--force", action="store_true", help="Ignore existing cache and recompute")
+    p5.add_argument("--merge-gap-us", type=float, default=50.0)
+    p5.set_defaults(func=cmd_report)
+
+    p6 = sub.add_parser(
+        "export-trace",
+        help="Export lightweight Perfetto/Chrome Trace overlay tracks (optionally merged with 1 windowed rank)",
+    )
+    p6.add_argument("trace", help="Trace file or multi-rank directory")
+    p6.add_argument("-o", "--output", default="mgraph_overlay.json.gz", help="Output .json or .json.gz trace path")
+    p6.add_argument("--diagnose", action="store_true", help="Include Alg. 3 root-cause track")
+    p6.add_argument("--window", nargs=2, type=float, metavar=("LO_S", "HI_S"), default=None)
+    p6.add_argument(
+        "--merge-rank",
+        type=int,
+        default=None,
+        help="Optional rank ID whose raw Chrome trace events (clipped to --window) are fused alongside overlay tracks",
+    )
+    p6.add_argument("--min-cp-us", type=float, default=50.0, help="Min critical-path slice duration to emit (us)")
+    p6.add_argument("--merge-gap-us", type=float, default=50.0)
+    p6.set_defaults(func=cmd_export_trace)
 
     return ap
 

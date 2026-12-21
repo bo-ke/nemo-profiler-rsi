@@ -1702,6 +1702,207 @@ class TestMGraphCore(unittest.TestCase):
             # k_in_win (200ms) was shifted to [0, 200ms] at load time; must NOT be double-clipped out!
             self.assertAlmostEqual(rep_sq["kernel_hotspots"]["total_kernel_ms"], 200.0, places=2)
 
+    def test_timeline_buckets_and_per_rank_summary_invariants(self):
+        """Concurrent streams on same GPU must stay strictly bounded in [0, 1] per bin."""
+        from profiler_rsi.mgraph import passes as mpasses
+
+        with tempfile.TemporaryDirectory() as tmp:
+            t0 = Path(tmp) / "rank-0.json"
+            t0.write_text(
+                json.dumps(
+                    {
+                        "baseTimeNanoseconds": 1_000_000_000,
+                        "traceEvents": [
+                            # Overlapping compute + H2D + D2H on [0, 1000us], then idle [1000, 2000us]
+                            {"ph": "X", "cat": "kernel", "name": "nvjet_gemm", "ts": 1000.0, "dur": 1000.0, "pid": 0, "tid": 7, "args": {"device": 0, "stream": 7}},
+                            {"ph": "X", "cat": "gpu_memcpy", "name": "Memcpy HtoD (Pinned -> Device)", "ts": 1000.0, "dur": 1000.0, "pid": 0, "tid": 8, "args": {"device": 0, "stream": 8}},
+                            {"ph": "X", "cat": "gpu_memcpy", "name": "Memcpy DtoH (Device -> Pinned)", "ts": 1000.0, "dur": 500.0, "pid": 0, "tid": 9, "args": {"device": 0, "stream": 9}},
+                            {"ph": "X", "cat": "kernel", "name": "nvjet_gemm", "ts": 2500.0, "dur": 500.0, "pid": 0, "tid": 7, "args": {"device": 0, "stream": 7}},
+                        ],
+                    }
+                ),
+                encoding="utf-8",
+            )
+            inst = load_chrome_trace(t0)
+            tb = mpasses.timeline_buckets(inst, num_bins=20)
+            self.assertTrue(tb["applicable"])
+            self.assertEqual(tb["num_bins"], 20)
+            self.assertAlmostEqual(tb["span_ms"], 2.0, places=3)
+            for row in tb["global"]:
+                self.assertEqual(len(row), 5)
+                for val in row:
+                    self.assertGreaterEqual(val, 0.0)
+                    self.assertLessEqual(val, 1.0)
+            # First bin is fully active (idle == 0), middle bin [1000, 1500us] is fully idle (idle == 1)
+            self.assertAlmostEqual(tb["global"][0][4], 0.0, places=3)
+            self.assertAlmostEqual(tb["global"][12][4], 1.0, places=3)
+
+            prs = mpasses.per_rank_summary(inst)
+            self.assertEqual(len(prs), 1)
+            self.assertAlmostEqual(prs[0]["busy_ms"], 1.5, places=3)
+            self.assertAlmostEqual(prs[0]["idle_ms"], 0.5, places=3)
+            self.assertAlmostEqual(prs[0]["h2d_ms"], 1.0, places=3)
+            self.assertAlmostEqual(prs[0]["d2h_ms"], 0.5, places=3)
+
+    def test_diagnose_start_ms_and_linear_scaling(self):
+        """diagnose() must emit relative start_ms and stay O(N) on long chains."""
+        import time
+
+        with tempfile.TemporaryDirectory() as tmp:
+            ev_list = []
+            for i in range(600):
+                ev_list.append(
+                    {
+                        "ph": "X",
+                        "cat": "kernel",
+                        "name": "nvjet_gemm",
+                        "ts": 1000.0 + i * 200.0,
+                        "dur": 100.0,
+                        "pid": 0,
+                        "tid": 7,
+                        "args": {"device": 0, "stream": 7},
+                    }
+                )
+            p0 = Path(tmp) / "rank-0.json"
+            p1 = Path(tmp) / "rank-1.json"
+            p0.write_text(json.dumps({"baseTimeNanoseconds": 1_000_000_000, "traceEvents": ev_list}), encoding="utf-8")
+            # Inject a 5ms straggler slowdown on rank-1 at the last op
+            ev1 = [dict(e) for e in ev_list]
+            ev1[-1]["dur"] = 5100.0
+            p1.write_text(json.dumps({"baseTimeNanoseconds": 1_000_000_000, "traceEvents": ev1}), encoding="utf-8")
+
+            inst = load_chrome_traces([p0, p1], merge_gap_us=10.0)
+            t0 = time.monotonic()
+            diag = diagnose(inst, tau_ms=0.5, theta_ms=1.0)
+            elapsed = time.monotonic() - t0
+            self.assertLess(elapsed, 2.0)
+            self.assertGreaterEqual(diag["root_cause_count"], 1)
+            rc0 = diag["root_causes"][0]
+            self.assertIn("start_ms", rc0)
+            self.assertGreater(rc0["start_ms"], 0.0)
+
+    def test_cache_report_html_and_compare_cli(self):
+        """mgraph report builds .mgraph.json cache, honors A3 auto what-if policy, and renders HTML."""
+        from profiler_rsi.mgraph import cache as mcache
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tdir = Path(tmp) / "run_a"
+            tdir.mkdir()
+            r0 = tdir / "rank-0.json"
+            r0.write_text(
+                json.dumps(
+                    {
+                        "baseTimeNanoseconds": 1_000_000_000,
+                        "traceEvents": [
+                            {"ph": "X", "cat": "kernel", "name": "gqa_bwd_dkv_kernel", "ts": 1000.0, "dur": 4000.0, "pid": 0, "tid": 7, "args": {"device": 0, "stream": 7}},
+                            {"ph": "X", "cat": "gpu_memcpy", "name": "Memcpy DtoH (Device -> Pinned)", "ts": 5200.0, "dur": 1000.0, "pid": 0, "tid": 8, "args": {"device": 0, "stream": 8}},
+                        ],
+                    }
+                ),
+                encoding="utf-8",
+            )
+            html_out = Path(tmp) / "single.html"
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                rc = mgraph_cli.main(["report", str(r0), "-o", str(html_out)])
+            self.assertEqual(rc, 0)
+            self.assertTrue(html_out.is_file())
+            cache_file = mcache.default_cache_path(r0)
+            self.assertTrue(cache_file.is_file())
+
+            # Verify cache schema, stripped path_node_ids, and 1-rank auto what-if execution
+            cached = mcache.load_cache(cache_file)
+            self.assertEqual(cached["schema_version"], mcache.SCHEMA_VERSION)
+            self.assertNotIn("path_node_ids", cached["observe"]["critical_path"])
+            self.assertTrue(cached["what_if_meta"]["ran"])
+            self.assertGreaterEqual(len(cached["what_if"]), 1)
+
+            # Verify HTML embeds MGraphCharts, base.css tokens, and valid JSON payload
+            html_text = html_out.read_text(encoding="utf-8")
+            self.assertIn("window.MGraphCharts", html_text)
+            self.assertIn("--surface:", html_text)
+            self.assertIn("gqa_bwd_dkv_kernel", html_text)
+
+            # Re-render directly from .mgraph.json cache (fast path)
+            html_from_cache = Path(tmp) / "from_cache.html"
+            with redirect_stdout(io.StringIO()):
+                rc2 = mgraph_cli.main(["report", str(cache_file), "-o", str(html_from_cache)])
+            self.assertEqual(rc2, 0)
+            self.assertTrue(html_from_cache.is_file())
+
+            # Compare mode HTML report
+            html_cmp = Path(tmp) / "compare.html"
+            with redirect_stdout(io.StringIO()):
+                rc3 = mgraph_cli.main(["report", "--compare", str(cache_file), str(cache_file), "-o", str(html_cmp)])
+            self.assertEqual(rc3, 0)
+            cmp_text = html_cmp.read_text(encoding="utf-8")
+            self.assertIn("COMPARE", cmp_text)
+
+            # Multi-rank auto what-if skips by default, and .mgraph.json in dir is ignored by load_auto
+            r1 = tdir / "rank-1.json"
+            r1.write_text(r0.read_text(encoding="utf-8"), encoding="utf-8")
+            html_multi = Path(tmp) / "multi.html"
+            with redirect_stdout(io.StringIO()):
+                rc4 = mgraph_cli.main(["report", str(tdir), "-o", str(html_multi)])
+            self.assertEqual(rc4, 0)
+            dir_cache = mcache.default_cache_path(tdir)
+            self.assertTrue(dir_cache.is_file())
+            mcached = mcache.load_cache(dir_cache)
+            self.assertFalse(mcached["what_if_meta"]["ran"])
+            # load_auto on tdir must ignore .mgraph.json!
+            inst_reload = mgraph_cli.load_auto(tdir)
+            self.assertEqual(sorted({k.rank for k in inst_reload.kernels}), [0, 1])
+
+    def test_perfetto_export_trace_overlay_and_merge_rank(self):
+        """mgraph export-trace emits 5 virtual overlay tracks and aligns --merge-rank raw events."""
+        with tempfile.TemporaryDirectory() as tmp:
+            tdir = Path(tmp) / "ranks"
+            tdir.mkdir()
+            for r, delay in ((0, 0.0), (1, 1500.0)):
+                (tdir / f"rank-{r}.json").write_text(
+                    json.dumps(
+                        {
+                            "baseTimeNanoseconds": 2_000_000_000,
+                            "traceEvents": [
+                                {"ph": "M", "pid": 0, "tid": 7, "name": "thread_name", "args": {"name": "stream 7"}},
+                                {"ph": "X", "cat": "kernel", "name": "nvjet_gemm", "ts": 10000.0, "dur": 2000.0 + delay, "pid": 0, "tid": 7, "args": {"device": 0, "stream": 7}},
+                                {"ph": "X", "cat": "kernel", "name": "ncclDevKernel_AllReduce_RING_LL", "ts": 12000.0 + delay, "dur": 3000.0 - delay, "pid": 0, "tid": 8, "args": {"device": 0, "stream": 8}},
+                            ],
+                        }
+                    ),
+                    encoding="utf-8",
+                )
+            overlay_gz = Path(tmp) / "overlay.json.gz"
+            with redirect_stdout(io.StringIO()):
+                rc = mgraph_cli.main(
+                    [
+                        "export-trace",
+                        str(tdir),
+                        "-o",
+                        str(overlay_gz),
+                        "--diagnose",
+                        "--window",
+                        "0.0",
+                        "0.010",
+                        "--merge-rank",
+                        "0",
+                    ]
+                )
+            self.assertEqual(rc, 0)
+            self.assertTrue(overlay_gz.is_file())
+            with gzip.open(overlay_gz, "rt", encoding="utf-8") as f:
+                doc = json.load(f)
+            evs = doc["traceEvents"]
+            cats = {e.get("cat") for e in evs if e.get("ph") == "X"}
+            self.assertIn("mgraph.critical_path", cats)
+            self.assertIn("mgraph.comm_wait", cats)
+            self.assertIn("mgraph.comm_body", cats)
+            self.assertIn("kernel", cats)  # merged raw rank-0 events!
+            # Raw rank-0 gemm originally at ts=10000us must be shifted to ts=0.0us matching overlay!
+            raw_gemms = [e for e in evs if e.get("cat") == "kernel" and e.get("name") == "nvjet_gemm"]
+            self.assertEqual(len(raw_gemms), 1)
+            self.assertAlmostEqual(raw_gemms[0]["ts"], 0.0, places=2)
+
 
 if __name__ == "__main__":
     unittest.main()

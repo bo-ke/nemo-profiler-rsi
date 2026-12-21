@@ -874,6 +874,8 @@ def load_chrome_trace(
             inst.metadata["primary_launch_tid_by_rank"] = {rank: parsed["primary_launch_tid"]}
     inst.metadata["trace_path"] = parsed["path"]
     inst.metadata["source_kind"] = "chrome_trace"
+    inst.metadata["rank_trace_paths"] = {rank: parsed["path"]}
+    inst.metadata["rank_ts_offset_us"] = {rank: -float(inst.metadata.get("trace_t0_us", 0.0))}
     return inst
 
 
@@ -946,6 +948,7 @@ def load_chrome_traces(
         clock_alignment_mode = "base_time_ns"
         for item in parsed_list:
             shift_us = (int(item["base_ns"]) - min_base_ns) * 1e-3
+            item["clock_shift_us"] = shift_us
             if shift_us != 0.0:
                 for k in item["raw_kernels"]:
                     k.start_us += shift_us
@@ -978,6 +981,8 @@ def load_chrome_traces(
     cpu_op_spans_by_rank: dict[int, list[tuple[float, float, str, str, str | None]]] = {}
     primary_launch_tid_by_rank: dict[int, str] = {}
     per_rank_comm_by_op: dict[int, dict[str, list[OpNode]]] = {r: defaultdict(list) for r in ranks}
+    rank_trace_paths: dict[int, str] = {}
+    rank_ts_offset_us: dict[int, float] = {}
 
     for item in parsed_list:
         r = int(item["rank"])
@@ -985,6 +990,8 @@ def load_chrome_traces(
         if not raw_kernels:
             continue
         t0_r = global_t0 if global_t0 is not None else min(k.start_us for k in raw_kernels)
+        rank_trace_paths[r] = str(item["path"])
+        rank_ts_offset_us[r] = float(item.get("clock_shift_us", 0.0)) - float(t0_r)
         sub = _build_operation_ir_from_kernels(
             raw_kernels,
             rank=r,
@@ -1179,6 +1186,8 @@ def load_chrome_traces(
         metadata={
             "source_kind": "chrome_trace_multi_rank",
             "trace_paths": [str(x["path"]) for x in parsed_list],
+            "rank_trace_paths": rank_trace_paths,
+            "rank_ts_offset_us": rank_ts_offset_us,
             "clock_alignment_mode": clock_alignment_mode,
             "pg_matching_mode": pg_matching_mode,
             "matched_collective_counts": matched_collective_counts,
