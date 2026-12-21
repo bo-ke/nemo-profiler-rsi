@@ -71,11 +71,26 @@ imbalance/straggler 表。
 ```bash
 profiler_rsi analyze overlap|kernels|streams|attribute <trace.sqlite>   # 确定性分析
 profiler_rsi analyze --all <trace|session-dir>                          # 跑全套、写缓存 JSON
+profiler_rsi mgraph analyze <trace|dir> [--window LO HI] [--json]       # MGraph 依赖图深度观测
+profiler_rsi mgraph diagnose <trace_dir> [--tau-ms 0.1 --theta-ms 2.0]  # MGraph 多卡 straggler 根因回溯
+profiler_rsi mgraph simulate <trace> --kernel-pattern 'REGEX' --factor 0.6  # MGraph 保间隙 what-if 仿真
+profiler_rsi mgraph compare <base_trace> <cand_trace> [--window LO HI]  # MGraph 优化前后结构化对比
 profiler_rsi view --dir <out_dir> --tracelight-url http://<host>:8737
 profiler_rsi report <chrome_trace.json.gz>
 ```
-`python -m profiler_rsi.{analyze,view,report}` 仍可用。tracelight/traceshot 是外部预编译工具
+`python -m profiler_rsi.{analyze,view,report,mgraph.cli}` 仍可用。tracelight/traceshot 是外部预编译工具
 (`tools.find_tool` 在 `outputs/tools/` 或 PATH 里找),不 vendor;nsys-ai 不接。
+
+## MGraph 离线依赖图诊断与 What-If 仿真（`profiler_rsi.mgraph`）
+
+借鉴 MGraph（arXiv:2612.11421v1）依赖图建模与统一计时模型，**零外部依赖（纯 Python stdlib）**，直接复用现有 PyTorch Profiler（单卡 `.json[.gz]` 或多卡 `rank-*.json.gz` 目录）与 nsys `.sqlite` 产物，无需修改训练循环即可做跨卡因果诊断：
+
+- **多源加载与对齐（`align.py`）**：单/多卡 Chrome Trace（`int64` `baseTimeNanoseconds` 共享时钟 + Kineto `record_param_comms` 多 PG 感知集合通信配对 + Eq.1 `w_p` barrier wait / `c_p` comm body 拆分）、nsys SQLite（`window_s` 裁剪 + 5 级 GPU `device_id` 隔离）。
+- **只读观测与硬件诊断 Pass（`passes.py`）**：
+  - 论文核心：Pipeline 气泡（Alg.1）、关键路径与 Tukey 异常影响 $\Omega_P$（Alg.2）、通信/Memcpy overlap（Eq.5，`comm_by_kind`/`comm_by_op`/`comm_by_pg`）、主机发射卡顿（含最内层 `cpu_op` 归因）、负载-时长线性拟合、多卡 straggler 回溯与 2×2 故障分类（Alg.3）。
+  - 实战诊断：`device_sync_serialization`（`cudaDeviceSynchronize` 击穿侧流异步拷贝/通信）、`dma_window_analysis`（双向 H2D/D2H 争抢、单 FIFO D2H HoL 队头阻塞与 DMA-free 活跃计算窗口）、`kernel_hotspot_summary`（核级耗时/CV/rank 偏斜/关键路径占比）、`sync_bubble_analysis`（`.item()`/`cudaStreamSynchronize` 空转微气泡归因）与 `compare_observations`（基线 vs 候选结构化 diff）。
+- **保间隙 What-If 仿真（`simulate.py`）**：Algorithm 4 保间隙重放（强制 `<=0.1%` 自洽校验）+ Eq.7 对称 A/B 实验，支持 `--scale KIND=F`、`--kernel-pattern REGEX --factor F`、`--hide KIND=RATIO`、`--equalize KIND`。
+- **Experimental SDK（`tracker.py` / `compile_topology`）**：保留轻量零依赖 `EventTracker` 与静态拓扑编译器作为实验性 SDK，暂不侵入训练循环，留待后续在线常驻采集接入。
 
 ## 性能优化 Skills（`.claude/skills/`）
 

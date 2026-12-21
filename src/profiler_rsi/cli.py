@@ -2,10 +2,11 @@
 
     profiler_rsi analyze {streams,overlap,kernels,attribute} <trace.sqlite> [...]
     profiler_rsi analyze --all <trace|session-dir>     # run full engine, cache JSON
+    profiler_rsi mgraph {analyze,diagnose,simulate,compare} <trace|dir> [...]
     profiler_rsi view [--dir ... --host ... --port ...]
     profiler_rsi report <chrome_trace.json[.gz]>
 
-`python -m profiler_rsi.{analyze,view,report}` keep working unchanged.
+`python -m profiler_rsi.{analyze,view,report,mgraph.cli}` keep working unchanged.
 """
 
 import sys
@@ -14,7 +15,7 @@ import sys
 def main(argv=None):
     argv = list(sys.argv[1:] if argv is None else argv)
     if not argv:
-        print("usage: profiler_rsi {analyze|view|report} ...", file=sys.stderr)
+        print("usage: profiler_rsi {analyze|mgraph|view|report} ...", file=sys.stderr)
         return 2
     cmd, rest = argv[0], argv[1:]
 
@@ -31,6 +32,9 @@ def main(argv=None):
             return 0
         from profiler_rsi import analyze
         return analyze.main(rest)
+    if cmd == "mgraph":
+        from profiler_rsi.mgraph import cli as mgraph_cli
+        return mgraph_cli.main(rest)
     if cmd == "view":
         from profiler_rsi import view
         return view.main(rest)

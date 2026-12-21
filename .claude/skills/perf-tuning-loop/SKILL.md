@@ -17,7 +17,7 @@ description: >
 |---|---|---|
 | OOM、并行拓扑（TP/CP/EP/PP）选型、重算粒度、CPU Offload 权衡 | [train-memory-topology](../train-memory-topology/SKILL.md) | **2× – 4×**（先解决结构性浪费） |
 | nsys 装不上、trace 采不出来 | [install-nsys](../install-nsys/SKILL.md) | 采集前置 |
-| 已有 `.nsys-rep` / `.sqlite`，不知道时间花在哪、找气泡/神秘 kernel | [nsys-trace-diagnosis](../nsys-trace-diagnosis/SKILL.md) | **+10% – +40%**（消灭气泡与隐藏开销） |
+| 已有 `.nsys-rep` / `.sqlite` 或多卡 PyTorch Chrome trace，找气泡/慢卡/同步击穿/DMA 争抢/做 What-If 预测 | [nsys-trace-diagnosis](../nsys-trace-diagnosis/SKILL.md)（含 `profiler_rsi mgraph`） | **+10% – +40%**（消灭气泡与隐藏开销） |
 | 已锁定具体热点算子（Norm/Gate/Residual/Attention/MoE/LM-Head） | [kernel-fusion-playbook](../kernel-fusion-playbook/SKILL.md) | **+15% – +50%**（融合与访存重构） |
 | 单个自定义 CUDA/Triton kernel 触及硬件微架构极限（TMA/SMEM/Warp Stall） | [ncu-report-skill](../../../third_party/kda/skills/ncu-report-skill/SKILL.md) + [KernelWiki](../../../third_party/kda/skills/KernelWiki/SKILL.md) | 单核微架构榨干 |
 

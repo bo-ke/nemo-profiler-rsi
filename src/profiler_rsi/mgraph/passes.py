@@ -1,0 +1,2242 @@
+"""Read-only MGraph observation & root-cause diagnosis passes (Section 3.2 & 3.3).
+
+All functions are pure read-only measurement passes over an ``ExecutionInstance``
+returning plain JSON-serializable ``dict`` payloads (matching ``profiler_rsi.analyze``).
+"""
+
+from __future__ import annotations
+
+import bisect
+from collections import defaultdict
+import math
+import statistics
+from typing import Any
+
+from profiler_rsi.mgraph.ir import ExecutionInstance, OpNode
+
+
+# ---------- Interval union helpers ----------
+
+def _merge_intervals(intervals: list[tuple[float, float]]) -> list[tuple[float, float]]:
+    if not intervals:
+        return []
+    ordered = sorted(intervals)
+    merged: list[tuple[float, float]] = [ordered[0]]
+    for s, e in ordered[1:]:
+        if e <= s:
+            continue
+        ps, pe = merged[-1]
+        if s <= pe:
+            if e > pe:
+                merged[-1] = (ps, e)
+        else:
+            merged.append((s, e))
+    return merged
+
+
+def _interval_intersection_len(s: float, e: float, merged_ref: list[tuple[float, float]]) -> float:
+    if e <= s or not merged_ref:
+        return 0.0
+    # Binary search first interval that may intersect [s, e].
+    lo, hi = 0, len(merged_ref)
+    while lo < hi:
+        mid = (lo + hi) // 2
+        if merged_ref[mid][1] <= s:
+            lo = mid + 1
+        else:
+            hi = mid
+    covered = 0.0
+    i = lo
+    n = len(merged_ref)
+    while i < n and merged_ref[i][0] < e:
+        ov = min(e, merged_ref[i][1]) - max(s, merged_ref[i][0])
+        if ov > 0.0:
+            covered += ov
+        i += 1
+    return covered
+
+
+def _subtract_intervals(
+    base_merged: list[tuple[float, float]],
+    sub_merged: list[tuple[float, float]],
+) -> list[tuple[float, float]]:
+    """Compute exact set difference ``base_merged \\ sub_merged`` on sorted disjoint intervals."""
+    if not base_merged:
+        return []
+    if not sub_merged:
+        return list(base_merged)
+    out: list[tuple[float, float]] = []
+    j = 0
+    m = len(sub_merged)
+    for bs, be in base_merged:
+        if be <= bs:
+            continue
+        cur = bs
+        while j < m and sub_merged[j][1] <= cur:
+            j += 1
+        k = j
+        while k < m and sub_merged[k][0] < be:
+            ss, se = sub_merged[k]
+            if ss > cur:
+                out.append((cur, min(ss, be)))
+            if se > cur:
+                cur = se
+            if cur >= be:
+                break
+            k += 1
+        if cur < be:
+            out.append((cur, be))
+    return out
+
+
+def _quartiles(vals: list[float]) -> tuple[float, float]:
+    """Inclusive/linear-interpolated Q1 and Q3 without numpy."""
+    s = sorted(vals)
+    n = len(s)
+    if n == 1:
+        return s[0], s[0]
+
+    def _pct(p: float) -> float:
+        pos = p * (n - 1)
+        lo = int(math.floor(pos))
+        hi = int(math.ceil(pos))
+        if lo == hi:
+            return s[lo]
+        frac = pos - lo
+        return s[lo] * (1.0 - frac) + s[hi] * frac
+
+    return _pct(0.25), _pct(0.75)
+
+
+# ---------- Pass 1: Pipeline bubble decomposition (Algorithm 1) ----------
+
+def pipeline_bubbles(inst: ExecutionInstance) -> dict[str, Any]:
+    """Decompose PipelineIR bubbles by phase and cause (Algorithm 1, Appendix B)."""
+    pp = inst.topology.pp
+    if pp <= 1:
+        return {
+            "pp": pp,
+            "applicable": False,
+            "note": "PP=1 (no pipeline stage fill/drain bubbles)",
+            "per_rank": {},
+            "b_theo_ms": 0.0,
+            "b_imb_ms": 0.0,
+            "b_arch_ms": 0.0,
+            "b_total_mean_ms": 0.0,
+        }
+
+    by_rank: dict[int, list[Any]] = defaultdict(list)
+    for u in inst.units:
+        if u.start_us is not None and u.end_us is not None and u.kind != "step":
+            by_rank[u.rank].append(u)
+
+    if not by_rank:
+        return {"pp": pp, "applicable": False, "note": "no bound pipeline units"}
+
+    # Step 1: global reference times
+    stage0_warm_starts = [
+        min(u.start_us for u in units if u.phase == "warm" and u.start_us is not None)
+        for r, units in by_rank.items()
+        if any(u.phase == "warm" for u in units) and units[0].pp_stage == 0
+    ]
+    if stage0_warm_starts:
+        t_start = max(stage0_warm_starts)
+    else:
+        t_start = max(min(u.start_us for u in units) for units in by_rank.values())  # type: ignore[type-var]
+
+    # Group ranks into complete model groups by (dp, cp, tp).
+    group_end: dict[tuple[int, int, int], float] = {}
+    rank_group: dict[int, tuple[int, int, int]] = {}
+    for r, units in by_rank.items():
+        c = inst.topology.rank_coords(r)
+        mg = (c["dp"], c["cp"], c["tp"])
+        rank_group[r] = mg
+        r_end = max(u.end_us for u in units)  # type: ignore[type-var]
+        group_end[mg] = max(group_end.get(mg, r_end), r_end)
+    t_end = max(group_end.values())
+
+    # Step 2: per-rank phase bubbles
+    per_rank: dict[int, dict[str, float]] = {}
+    unit_means: list[float] = []
+    stage_imb_terms: list[float] = []
+    group_imb_terms: list[float] = []
+    totals: list[float] = []
+    w_mid = (pp / (pp - 2.0)) if pp > 2 else 0.0
+
+    for r, units in sorted(by_rank.items()):
+        warm = [u for u in units if u.phase == "warm"]
+        steady = [u for u in units if u.phase == "steady"]
+        cool = [u for u in units if u.phase == "cool"]
+        d_warm = sum(u.duration_us or 0.0 for u in warm)
+        d_steady = sum(u.duration_us or 0.0 for u in steady)
+        d_cool = sum(u.duration_us or 0.0 for u in cool)
+
+        if steady:
+            s_steady = min(u.start_us for u in steady)  # type: ignore[type-var]
+            e_steady = max(u.end_us for u in steady)  # type: ignore[type-var]
+            n_steady = len(steady)
+            unit_means.append(d_steady / n_steady)
+        else:
+            s_steady = min(u.start_us for u in units)  # type: ignore[type-var]
+            e_steady = max(u.end_us for u in units)  # type: ignore[type-var]
+
+        b_warm = max(0.0, s_steady - t_start - d_warm)
+        b_steady = max(0.0, e_steady - s_steady - d_steady)
+        b_cool = max(0.0, t_end - e_steady - d_cool)
+        b_tot = b_warm + b_steady + b_cool
+        totals.append(b_tot)
+
+        stage = units[0].pp_stage
+        b_stage = w_mid * b_steady if 0 < stage < pp - 1 else 0.0
+        b_group = max(0.0, t_end - group_end[rank_group[r]])
+        stage_imb_terms.append(b_stage)
+        group_imb_terms.append(b_group)
+
+        per_rank[r] = {
+            "pp_stage": stage,
+            "b_warm_ms": round(b_warm / 1e3, 3),
+            "b_steady_ms": round(b_steady / 1e3, 3),
+            "b_cool_ms": round(b_cool / 1e3, 3),
+            "b_total_ms": round(b_tot / 1e3, 3),
+        }
+
+    b_theo = (pp - 1) * (statistics.mean(unit_means) if unit_means else 0.0)
+    b_imb = statistics.mean(s + g for s, g in zip(stage_imb_terms, group_imb_terms)) if totals else 0.0
+    b_total_mean = statistics.mean(totals) if totals else 0.0
+    b_arch = b_total_mean - b_theo - b_imb
+
+    return {
+        "pp": pp,
+        "applicable": True,
+        "t_start_ms": round(t_start / 1e3, 3),
+        "t_end_ms": round(t_end / 1e3, 3),
+        "b_theo_ms": round(b_theo / 1e3, 3),
+        "b_imb_ms": round(b_imb / 1e3, 3),
+        "b_arch_ms": round(b_arch / 1e3, 3),
+        "b_total_mean_ms": round(b_total_mean / 1e3, 3),
+        "per_rank": per_rank,
+    }
+
+
+# ---------- Pass 2: Critical path and outlier impact (Algorithm 2) ----------
+
+def critical_path(inst: ExecutionInstance, *, min_samples_for_outlier: int = 4) -> dict[str, Any]:
+    """Duration-weighted longest path P, kind shares phi_k, and Tukey outlier impact Omega_P (Alg. 2)."""
+    valid_ids = {nid for nid, n in inst.nodes.items() if n.is_valid}
+    if not valid_ids:
+        return {
+            "path_length_ms": 0.0,
+            "step_span_ms": round(inst.step_span_us() / 1e3, 3),
+            "path_node_count": 0,
+            "kind_shares": {},
+            "outlier_impact_ms": 0.0,
+            "outliers_on_path": [],
+            "path_node_ids": [],
+        }
+
+    preds = inst.preds_map()
+    order = [nid for nid in inst.topo_order() if nid in valid_ids]
+
+    dist: dict[str, float] = {}
+    prev: dict[str, str | None] = {}
+    for nid in order:
+        d_v = inst.nodes[nid].duration_us or 0.0
+        v_preds = [u for u in preds.get(nid, ()) if u in dist]
+        if not v_preds:
+            dist[nid] = d_v
+            prev[nid] = None
+        else:
+            best_u = max(v_preds, key=lambda u: dist[u])
+            dist[nid] = dist[best_u] + d_v
+            prev[nid] = best_u
+
+    v_last = max(dist, key=lambda k: dist[k])
+    cp_len_us = dist[v_last]
+
+    path: list[str] = []
+    cur: str | None = v_last
+    while cur is not None:
+        path.append(cur)
+        cur = prev[cur]
+    path.reverse()
+
+    # Kind shares phi_k along P
+    kind_dur_us: dict[str, float] = defaultdict(float)
+    kind_cnt: dict[str, int] = defaultdict(int)
+    for nid in path:
+        n = inst.nodes[nid]
+        kind_dur_us[n.kind] += n.duration_us or 0.0
+        kind_cnt[n.kind] += 1
+
+    kind_shares = {
+        k: {
+            "share_pct": round(100.0 * v / cp_len_us, 2) if cp_len_us > 0 else 0.0,
+            "total_ms": round(v / 1e3, 3),
+            "count": kind_cnt[k],
+        }
+        for k, v in sorted(kind_dur_us.items(), key=lambda kv: kv[1], reverse=True)
+    }
+
+    # Step 2: Tukey upper fence per kind across ALL valid nodes
+    durs_by_kind: dict[str, list[float]] = defaultdict(list)
+    for nid in valid_ids:
+        n = inst.nodes[nid]
+        durs_by_kind[n.kind].append(n.duration_us or 0.0)
+
+    kind_stats: dict[str, tuple[float, float]] = {}  # kind -> (fence_us, non_outlier_mean_us)
+    unevaluated_kinds: list[str] = []
+    for k, vals in durs_by_kind.items():
+        if len(vals) < min_samples_for_outlier:
+            unevaluated_kinds.append(k)
+            continue
+        q1, q3 = _quartiles(vals)
+        fence = q3 + 1.5 * (q3 - q1)
+        non_outliers = [x for x in vals if x <= fence]
+        mean_non = statistics.mean(non_outliers) if non_outliers else statistics.mean(vals)
+        kind_stats[k] = (fence, mean_non)
+
+    omega_us = 0.0
+    outliers_on_path: list[dict[str, Any]] = []
+    for nid in path:
+        n = inst.nodes[nid]
+        st = kind_stats.get(n.kind)
+        if st is None:
+            continue
+        fence, mean_non = st
+        d_v = n.duration_us or 0.0
+        if d_v > fence:
+            excess = d_v - mean_non
+            omega_us += excess
+            outliers_on_path.append(
+                {
+                    "node_id": nid,
+                    "rank": n.rank,
+                    "op": n.op,
+                    "kind": n.kind,
+                    "duration_ms": round(d_v / 1e3, 3),
+                    "fence_ms": round(fence / 1e3, 3),
+                    "non_outlier_mean_ms": round(mean_non / 1e3, 3),
+                    "excess_ms": round(excess / 1e3, 3),
+                }
+            )
+    outliers_on_path.sort(key=lambda x: x["excess_ms"], reverse=True)
+
+    return {
+        "path_length_ms": round(cp_len_us / 1e3, 3),
+        "step_span_ms": round(inst.step_span_us() / 1e3, 3),
+        "gap_and_skew_ms": round(max(0.0, inst.step_span_us() - cp_len_us) / 1e3, 3),
+        "path_node_count": len(path),
+        "kind_shares": kind_shares,
+        "outlier_impact_ms": round(omega_us / 1e3, 3),
+        "outlier_impact_pct": round(100.0 * omega_us / cp_len_us, 2) if cp_len_us > 0 else 0.0,
+        "outliers_on_path": outliers_on_path[:20],
+        "unevaluated_kinds": sorted(unevaluated_kinds),
+        "path_node_ids": path,
+    }
+
+
+# ---------- Pass 3: Communication & Memcpy overlap (Eq. 5) ----------
+
+def comm_overlap(inst: ExecutionInstance) -> dict[str, Any]:
+    """Evaluate overlap coverage Cov(S) and exposed time E_rank(S) on comm bodies & D2H/H2D memcpy (Eq. 5)."""
+    # Build per-rank merged compute-stream intervals I_p^comp from KernelIR if present, else OperationIR.
+    comp_by_rank: dict[int, list[tuple[float, float]]] = defaultdict(list)
+    if inst.kernels:
+        for k in inst.kernels:
+            if not k.is_comm and not k.is_memcpy:
+                comp_by_rank[k.rank].append((k.start_us, k.end_us))
+    else:
+        for n in inst.nodes.values():
+            if n.is_valid and not n.comm_semantics.carries_comm() and not n.meta.get("is_memcpy"):
+                comp_by_rank[n.rank].append((n.start_us, n.end_us))  # type: ignore[arg-type]
+
+    merged_comp: dict[int, list[tuple[float, float]]] = {
+        r: _merge_intervals(ivs) for r, ivs in comp_by_rank.items()
+    }
+
+    # Group communication nodes by kind (and optionally by nccl_op when tagged).
+    comm_acc: dict[str, dict[str, Any]] = defaultdict(
+        lambda: {"raw_us": 0.0, "wait_us": 0.0, "body_us": 0.0, "cov_us": 0.0, "exp_us": 0.0, "count": 0, "ranks": set()}
+    )
+    comm_op_acc: dict[str, dict[str, Any]] = defaultdict(
+        lambda: {"raw_us": 0.0, "wait_us": 0.0, "body_us": 0.0, "cov_us": 0.0, "exp_us": 0.0, "count": 0, "ranks": set()}
+    )
+    comm_pg_acc: dict[str, dict[str, Any]] = defaultdict(
+        lambda: {"raw_us": 0.0, "wait_us": 0.0, "body_us": 0.0, "cov_us": 0.0, "exp_us": 0.0, "count": 0, "ranks": set()}
+    )
+    for n in inst.nodes.values():
+        if not n.is_valid or not n.comm_semantics.carries_comm():
+            continue
+        rho = n.rendezvous_us if n.rendezvous_us is not None else n.start_us
+        w_p = n.barrier_wait_us if n.barrier_wait_us is not None else 0.0
+        c_p = n.comm_body_us if n.comm_body_us is not None else (n.duration_us or 0.0)
+        assert rho is not None and n.end_us is not None
+        cov = _interval_intersection_len(rho, n.end_us, merged_comp.get(n.rank, []))
+        cov = min(cov, c_p)
+        exp = max(0.0, c_p - cov)
+        st = comm_acc[n.kind]
+        st["raw_us"] += n.duration_us or 0.0
+        st["wait_us"] += w_p
+        st["body_us"] += c_p
+        st["cov_us"] += cov
+        st["exp_us"] += exp
+        st["count"] += 1
+        st["ranks"].add(n.rank)
+        nccl_op = n.meta.get("nccl_op")
+        if nccl_op:
+            ost = comm_op_acc[str(nccl_op)]
+            ost["raw_us"] += n.duration_us or 0.0
+            ost["wait_us"] += w_p
+            ost["body_us"] += c_p
+            ost["cov_us"] += cov
+            ost["exp_us"] += exp
+            ost["count"] += 1
+            ost["ranks"].add(n.rank)
+        pg_scope = n.meta.get("pg_label") or n.comm_scope
+        if pg_scope:
+            pst = comm_pg_acc[str(pg_scope)]
+            pst["raw_us"] += n.duration_us or 0.0
+            pst["wait_us"] += w_p
+            pst["body_us"] += c_p
+            pst["cov_us"] += cov
+            pst["exp_us"] += exp
+            pst["count"] += 1
+            pst["ranks"].add(n.rank)
+
+    # Also evaluate D2H / H2D / D2D memcpy overlap against compute intervals (critical for CPU offload!).
+    memcpy_acc: dict[str, dict[str, Any]] = defaultdict(
+        lambda: {"total_us": 0.0, "cov_us": 0.0, "exp_us": 0.0, "count": 0, "ranks": set()}
+    )
+    if inst.kernels:
+        for k in inst.kernels:
+            if not k.is_memcpy:
+                continue
+            label = f"Memcpy_{k.memcpy_dir}" if k.memcpy_dir else k.category
+            cov = _interval_intersection_len(k.start_us, k.end_us, merged_comp.get(k.rank, []))
+            cov = min(cov, k.duration_us)
+            exp = max(0.0, k.duration_us - cov)
+            st = memcpy_acc[label]
+            st["total_us"] += k.duration_us
+            st["cov_us"] += cov
+            st["exp_us"] += exp
+            st["count"] += 1
+            st["ranks"].add(k.rank)
+    else:
+        for n in inst.nodes.values():
+            if not n.is_valid or not n.meta.get("is_memcpy"):
+                continue
+            label = n.kind
+            assert n.start_us is not None and n.end_us is not None
+            dur = n.duration_us or 0.0
+            cov = min(dur, _interval_intersection_len(n.start_us, n.end_us, merged_comp.get(n.rank, [])))
+            exp = max(0.0, dur - cov)
+            st = memcpy_acc[label]
+            st["total_us"] += dur
+            st["cov_us"] += cov
+            st["exp_us"] += exp
+            st["count"] += 1
+            st["ranks"].add(n.rank)
+
+    def _fmt_comm(d: dict[str, Any]) -> dict[str, Any]:
+        nr = max(len(d["ranks"]), 1)
+        body = d["body_us"]
+        return {
+            "count": d["count"],
+            "ranks": nr,
+            "raw_per_rank_ms": round(d["raw_us"] / nr / 1e3, 3),
+            "barrier_wait_per_rank_ms": round(d["wait_us"] / nr / 1e3, 3),
+            "comm_body_per_rank_ms": round(body / nr / 1e3, 3),
+            "covered_per_rank_ms": round(d["cov_us"] / nr / 1e3, 3),
+            "exposed_per_rank_ms": round(d["exp_us"] / nr / 1e3, 3),
+            "coverage_pct": round(100.0 * d["cov_us"] / body, 2) if body > 0 else 0.0,
+        }
+
+    def _fmt_mem(d: dict[str, Any]) -> dict[str, Any]:
+        nr = max(len(d["ranks"]), 1)
+        tot = d["total_us"]
+        return {
+            "count": d["count"],
+            "ranks": nr,
+            "total_per_rank_ms": round(tot / nr / 1e3, 3),
+            "covered_per_rank_ms": round(d["cov_us"] / nr / 1e3, 3),
+            "exposed_per_rank_ms": round(d["exp_us"] / nr / 1e3, 3),
+            "coverage_pct": round(100.0 * d["cov_us"] / tot, 2) if tot > 0 else 0.0,
+        }
+
+    by_comm_kind = {
+        k: _fmt_comm(v) for k, v in sorted(comm_acc.items(), key=lambda kv: kv[1]["exp_us"], reverse=True)
+    }
+    by_comm_op = {
+        k: _fmt_comm(v) for k, v in sorted(comm_op_acc.items(), key=lambda kv: kv[1]["raw_us"], reverse=True)
+    }
+    by_comm_pg = {
+        k: _fmt_comm(v) for k, v in sorted(comm_pg_acc.items(), key=lambda kv: kv[1]["raw_us"], reverse=True)
+    }
+    by_memcpy_kind = {
+        k: _fmt_mem(v) for k, v in sorted(memcpy_acc.items(), key=lambda kv: kv[1]["exp_us"], reverse=True)
+    }
+
+    return {
+        "single_rank_no_rendezvous": bool(inst.flags.get("single_rank_no_rendezvous", False)),
+        "clock_unaligned_no_rendezvous": bool(inst.flags.get("clock_unaligned_no_rendezvous", False)),
+        "comm_by_kind": by_comm_kind,
+        "comm_by_op": by_comm_op,
+        "comm_by_pg": by_comm_pg,
+        "memcpy_by_kind": by_memcpy_kind,
+        "total_exposed_comm_ms": round(sum(v["exposed_per_rank_ms"] for v in by_comm_kind.values()), 3),
+        "total_exposed_memcpy_ms": round(sum(v["exposed_per_rank_ms"] for v in by_memcpy_kind.values()), 3),
+    }
+
+
+# ---------- Pass 4: Host-submission stalls on KernelIR (Section 3.2) ----------
+
+_GENERIC_CPU_WRAPPER_PREFIXES = ("profilerstep#",)
+
+
+def _build_cpu_span_index(
+    raw_spans: list[tuple[float, float, str, str, str | None]],
+) -> dict[str | None, tuple[list[float], list[float], list[tuple[float, float, str, str]]]]:
+    """Index CPU-op spans per host thread key with sorted start_us and prefix max(end_us)."""
+    by_tid: dict[str | None, list[tuple[float, float, str, str]]] = defaultdict(list)
+    for s, e, nm, cat, tkey in raw_spans:
+        if e > s:
+            by_tid[tkey].append((float(s), float(e), str(nm), str(cat)))
+    indexed: dict[str | None, tuple[list[float], list[float], list[tuple[float, float, str, str]]]] = {}
+    for tkey, spans in by_tid.items():
+        spans.sort(key=lambda x: (x[0], -(x[1] - x[0])))
+        starts: list[float] = []
+        prefix_max_end: list[float] = []
+        cur_max = -math.inf
+        for s, e, _, _ in spans:
+            starts.append(s)
+            if e > cur_max:
+                cur_max = e
+            prefix_max_end.append(cur_max)
+        indexed[tkey] = (starts, prefix_max_end, spans)
+    return indexed
+
+
+def _attribute_gap_to_innermost_cpu_op(
+    gap_s: float,
+    gap_e: float,
+    tid_index: dict[str | None, tuple[list[float], list[float], list[tuple[float, float, str, str]]]],
+    target_tid: str | None,
+) -> tuple[str, str] | None:
+    """Return at most one innermost (shortest-duration) CPU/runtime op on ``target_tid`` covering the gap."""
+    entry = tid_index.get(target_tid)
+    if entry is None:
+        return None
+    starts, prefix_max_end, spans = entry
+    hi = bisect.bisect_right(starts, gap_e) - 1
+    if hi < 0 or prefix_max_end[hi] <= gap_s:
+        return None
+
+    gap_dur = gap_e - gap_s
+    if gap_dur <= 0.0:
+        return None
+
+    specific_covering: list[tuple[float, float, str, str]] = []
+    specific_partial: list[tuple[float, float, str, str]] = []
+    generic_fallback: list[tuple[float, float, str, str]] = []
+
+    idx = hi
+    while idx >= 0 and prefix_max_end[idx] > gap_s:
+        s, e, nm, cat = spans[idx]
+        if e > gap_s and s < gap_e:
+            ov = min(e, gap_e) - max(s, gap_s)
+            if ov > 0.0:
+                orig_dur = e - s
+                low_nm = nm.lower()
+                is_generic = any(low_nm.startswith(pref) for pref in _GENERIC_CPU_WRAPPER_PREFIXES)
+                if is_generic:
+                    generic_fallback.append((-ov, orig_dur, nm, cat))
+                elif ov >= 0.5 * gap_dur:
+                    # Innermost (shortest duration) op that covers >= 50% of the idle gap.
+                    specific_covering.append((orig_dur, -ov, nm, cat))
+                else:
+                    specific_partial.append((-ov, orig_dur, nm, cat))
+        idx -= 1
+
+    if specific_covering:
+        specific_covering.sort(key=lambda x: (x[0], x[1], x[2]))
+        return specific_covering[0][2], specific_covering[0][3]
+    if specific_partial:
+        specific_partial.sort(key=lambda x: (x[0], x[1], x[2]))
+        return specific_partial[0][2], specific_partial[0][3]
+    if generic_fallback:
+        generic_fallback.sort(key=lambda x: (x[0], x[1], x[2]))
+        return generic_fallback[0][2], generic_fallback[0][3]
+    return None
+
+
+def host_submission_stalls(
+    inst: ExecutionInstance,
+    *,
+    gap_threshold_us: float = 10.0,
+    launch_tol_us: float = 5.0,
+    window_s: tuple[float, float] | None = None,
+    top_k: int = 15,
+) -> dict[str, Any]:
+    """Quantify GPU idle caused by host-side submission stalls vs device sync, with CPU-op attribution (Sec 3.2)."""
+    if not inst.kernels:
+        return {"applicable": False, "note": "no KernelIR events present"}
+
+    win_lo_us: float | None = None
+    win_hi_us: float | None = None
+    if window_s is not None:
+        win_lo_us = float(window_s[0]) * 1e6
+        win_hi_us = float(window_s[1]) * 1e6
+        if win_hi_us <= win_lo_us:
+            return {"applicable": False, "note": "empty window_s"}
+
+    has_host = False
+    all_intervals_by_rd: dict[tuple[int, int | None], list[tuple[float, float]]] = defaultdict(list)
+    kernels_by_rd: dict[tuple[int, int | None], list[tuple[float, float, Any]]] = defaultdict(list)
+    for k in inst.kernels:
+        ks, ke = k.start_us, k.end_us
+        if win_lo_us is not None and win_hi_us is not None:
+            if ke <= win_lo_us or ks >= win_hi_us:
+                continue
+            ks = max(ks, win_lo_us)
+            ke = min(ke, win_hi_us)
+            if ke <= ks:
+                continue
+        if k.host_launch_us is not None:
+            has_host = True
+        rd = (k.rank, k.device_id)
+        all_intervals_by_rd[rd].append((ks, ke))
+        kernels_by_rd[rd].append((ks, ke, k))
+
+    if not kernels_by_rd:
+        return {"applicable": False, "note": "no KernelIR events inside window_s"}
+
+    # Compute true per-(rank, device_id) GPU busy vs idle so multi-GPU ranks never alias.
+    merged_all = {rd: _merge_intervals(ivs) for rd, ivs in all_intervals_by_rd.items()}
+    gpu_busy_us = sum(sum(e - s for s, e in ivs) for ivs in merged_all.values())
+    gpu_span_us = sum((ivs[-1][1] - ivs[0][0]) if ivs else 0.0 for ivs in merged_all.values())
+    gpu_idle_us = max(0.0, gpu_span_us - gpu_busy_us)
+
+    # Index per-rank CPU-op spans (when present from Chrome trace) for thread-scoped gap attribution.
+    raw_cpu_by_rank = inst.metadata.get("cpu_op_spans_by_rank") or {}
+    primary_tid_by_rank = inst.metadata.get("primary_launch_tid_by_rank") or {}
+    cpu_index_by_rank: dict[int, dict[str | None, tuple[list[float], list[float], list[tuple[float, float, str, str]]]]] = {}
+    if isinstance(raw_cpu_by_rank, dict):
+        for rk_raw, spans in raw_cpu_by_rank.items():
+            try:
+                rk = int(rk_raw)
+            except (TypeError, ValueError):
+                continue
+            if spans:
+                cpu_index_by_rank[rk] = _build_cpu_span_index(spans)
+
+    # Walk per-(rank, device_id) device-wide idle gaps (times where NO stream on that GPU is running)
+    # and attribute each gap to:
+    #   (1) host-submission stall vs device sync wait (via resuming kernel's host_launch_us)
+    #   (2) at most ONE innermost CPU/runtime op on the resuming kernel's launch thread.
+    host_stall_us = 0.0
+    device_wait_us = 0.0
+    unattributed_idle_us = 0.0
+    cpu_attributed_idle_us = 0.0
+    stall_by_cat: dict[str, list[float]] = defaultdict(lambda: [0.0, 0.0])  # [us, count]
+    stall_by_kernel: dict[str, list[float]] = defaultdict(lambda: [0.0, 0.0])
+    cpu_cause_acc: dict[str, dict[str, Any]] = {}
+
+    for (r, _dev), rks in kernels_by_rd.items():
+        rks.sort(key=lambda x: (x[0], x[1]))
+        max_end = rks[0][1]
+        tid_index = cpu_index_by_rank.get(r)
+        fallback_tid = primary_tid_by_rank.get(r) if isinstance(primary_tid_by_rank, dict) else None
+        for ks, ke, k in rks[1:]:
+            if ks > max_end:
+                gap = ks - max_end
+                if gap >= gap_threshold_us:
+                    if k.host_launch_us is not None:
+                        if k.host_launch_us >= max_end - launch_tol_us:
+                            host_stall_us += gap
+                            stall_by_cat[k.category][0] += gap
+                            stall_by_cat[k.category][1] += 1
+                            stall_by_kernel[k.name[:120]][0] += gap
+                            stall_by_kernel[k.name[:120]][1] += 1
+                        else:
+                            device_wait_us += gap
+                    else:
+                        unattributed_idle_us += gap
+
+                    if tid_index is not None:
+                        target_tid = k.host_tid if k.host_tid is not None else fallback_tid
+                        cause = _attribute_gap_to_innermost_cpu_op(max_end, ks, tid_index, target_tid)
+                        if cause is not None:
+                            op_name, op_cat = cause
+                            cpu_attributed_idle_us += gap
+                            rec = cpu_cause_acc.get(op_name)
+                            if rec is None:
+                                rec = {
+                                    "op": op_name[:120],
+                                    "cat": op_cat,
+                                    "us": 0.0,
+                                    "count": 0,
+                                    "max_us": 0.0,
+                                    "ranks": set(),
+                                }
+                                cpu_cause_acc[op_name] = rec
+                            rec["us"] += gap
+                            rec["count"] += 1
+                            if gap > rec["max_us"]:
+                                rec["max_us"] = gap
+                            rec["ranks"].add(r)
+            if ke > max_end:
+                max_end = ke
+
+    top_cats = [
+        {"category": c, "host_stall_ms": round(u / 1e3, 3), "count": int(cnt)}
+        for c, (u, cnt) in sorted(stall_by_cat.items(), key=lambda kv: kv[1][0], reverse=True)
+    ]
+    top_kernels = [
+        {"kernel": nm, "host_stall_ms": round(u / 1e3, 3), "count": int(cnt), "mean_us": round(u / max(cnt, 1), 1)}
+        for nm, (u, cnt) in sorted(stall_by_kernel.items(), key=lambda kv: kv[1][0], reverse=True)[:top_k]
+    ]
+    top_cpu_causes = [
+        {
+            "op": rec["op"],
+            "cat": rec["cat"],
+            "stall_ms": round(rec["us"] / 1e3, 3),
+            "count": int(rec["count"]),
+            "mean_ms": round(rec["us"] / max(rec["count"], 1) / 1e3, 3),
+            "max_ms": round(rec["max_us"] / 1e3, 3),
+            "ranks": sorted(rec["ranks"]),
+        }
+        for rec in sorted(cpu_cause_acc.values(), key=lambda x: x["us"], reverse=True)[:top_k]
+    ]
+
+    return {
+        "applicable": True,
+        "has_host_launch_timestamps": has_host,
+        "has_cpu_op_attribution": bool(cpu_index_by_rank),
+        "gpu_span_ms": round(gpu_span_us / 1e3, 3),
+        "gpu_busy_ms": round(gpu_busy_us / 1e3, 3),
+        "gpu_busy_pct": round(100.0 * gpu_busy_us / gpu_span_us, 2) if gpu_span_us > 0 else 0.0,
+        "gpu_idle_ms": round(gpu_idle_us / 1e3, 3),
+        "gpu_idle_pct": round(100.0 * gpu_idle_us / gpu_span_us, 2) if gpu_span_us > 0 else 0.0,
+        "host_submission_stall_ms": round(host_stall_us / 1e3, 3),
+        "host_submission_stall_pct_of_span": round(100.0 * host_stall_us / gpu_span_us, 2) if gpu_span_us > 0 else 0.0,
+        "device_sync_idle_ms": round(device_wait_us / 1e3, 3),
+        "unattributed_idle_ms": round(unattributed_idle_us / 1e3, 3),
+        "cpu_attributed_idle_ms": round(cpu_attributed_idle_us / 1e3, 3),
+        "host_stall_by_category": top_cats,
+        "top_host_stall_kernels": top_kernels,
+        "top_cpu_stall_causes": top_cpu_causes,
+    }
+
+
+# ---------- Pass 5: Workload-to-duration linear correlation (Section 3.2) ----------
+
+def load_duration_correlation(inst: ExecutionInstance, *, kind: str | None = None) -> dict[str, Any]:
+    """Fit d_hat(n) = alpha * n + beta over nodes with attached workload counters (Sec 3.2)."""
+    pts: list[tuple[OpNode, float, float]] = []
+    for n in inst.nodes.values():
+        if not n.is_valid or n.workload is None:
+            continue
+        if kind is not None and n.kind != kind:
+            continue
+        pts.append((n, float(n.workload), float(n.duration_us or 0.0)))
+
+    if len(pts) < 2:
+        return {"applicable": False, "sample_count": len(pts), "note": "need >=2 nodes with workload counters"}
+
+    xs = [p[1] for p in pts]
+    ys = [p[2] for p in pts]
+    mx = statistics.mean(xs)
+    my = statistics.mean(ys)
+    sxx = sum((x - mx) ** 2 for x in xs)
+    sxy = sum((x - mx) * (y - my) for x, y in zip(xs, ys))
+    syy = sum((y - my) ** 2 for y in ys)
+
+    if sxx <= 0.0:
+        alpha = 0.0
+        beta = my
+        r2 = 0.0
+    else:
+        alpha = sxy / sxx
+        beta = my - alpha * mx
+        ss_res = sum((y - (alpha * x + beta)) ** 2 for x, y in zip(xs, ys))
+        r2 = max(0.0, 1.0 - ss_res / syy) if syy > 0.0 else 1.0
+
+    residuals = [(n, y - (alpha * x + beta)) for n, x, y in pts]
+    res_vals = [r for _, r in residuals]
+    q1, q3 = _quartiles(res_vals)
+    fence = q3 + 1.5 * (q3 - q1)
+    slow_outliers = [
+        {
+            "node_id": n.node_id,
+            "rank": n.rank,
+            "host": n.host,
+            "workload": n.workload,
+            "duration_ms": round((n.duration_us or 0.0) / 1e3, 3),
+            "predicted_ms": round((alpha * (n.workload or 0.0) + beta) / 1e3, 3),
+            "residual_ms": round(res / 1e3, 3),
+            "gpu_clock_mhz": n.gpu_clock_mhz,
+        }
+        for n, res in sorted(residuals, key=lambda kv: kv[1], reverse=True)
+        if res > fence and res > 0.0
+    ]
+
+    return {
+        "applicable": True,
+        "kind": kind,
+        "sample_count": len(pts),
+        "alpha_us_per_unit": round(alpha, 6),
+        "beta_us": round(beta, 3),
+        "r2": round(r2, 4),
+        "peak_to_mean_workload": round(max(xs) / mx, 3) if mx > 0 else 1.0,
+        "slow_residual_outliers": slow_outliers[:15],
+    }
+
+
+# ---------- Pass 6: Root-cause diagnosis & 2x2 fault taxonomy (Algorithm 3) ----------
+
+def diagnose(
+    inst: ExecutionInstance,
+    *,
+    tau_ms: float = 0.1,
+    theta_ms: float = 2.0,
+) -> dict[str, Any]:
+    """Backtrack blocking subgraph B, compare vs self-inclusive peers, isolate root causes R (Alg. 3)."""
+    tau_us = tau_ms * 1e3
+    theta_us = theta_ms * 1e3
+
+    valid_nodes = {nid: n for nid, n in inst.nodes.items() if n.is_valid}
+    if not valid_nodes:
+        return {"blocking_count": 0, "anomalous_count": 0, "root_cause_count": 0, "machines": [], "root_causes": []}
+
+    # Ensure ready_us and start_gap_us are populated.
+    if any(n.ready_us is None for n in valid_nodes.values()):
+        inst.compute_ready_and_gaps()
+
+    preds = inst.preds_map()
+    succs = inst.succs_map()
+
+    # Step 1: backtrack blocking subgraph B
+    sinks = [nid for nid in valid_nodes if not any(s in valid_nodes for s in succs.get(nid, ()))]
+    if not sinks:
+        sinks = list(valid_nodes.keys())
+    t_end = max(valid_nodes[nid].end_us for nid in sinks)  # type: ignore[type-var]
+
+    latest_entrants: set[str] = set()
+
+    def _entry(u_id: str) -> set[str]:
+        u = valid_nodes[u_id]
+        if not u.comm_semantics.carries_comm() or not u.collective_id:
+            return {u_id}
+        group = [nid for nid in inst.collectives.get(u.collective_id, ()) if nid in valid_nodes]
+        if len(group) <= 1:
+            return {u_id}
+        rho_k = max(valid_nodes[p].start_us for p in group)  # type: ignore[type-var]
+        k_late = {p for p in group if (rho_k - valid_nodes[p].start_us) <= tau_us}  # type: ignore[operator]
+        if len(k_late) == len(group):
+            return {u_id}
+        latest_entrants.update(k_late)
+        return k_late
+
+    frontier: set[str] = set()
+    for nid in sinks:
+        if (t_end - valid_nodes[nid].end_us) <= tau_us:  # type: ignore[operator]
+            frontier.update(_entry(nid))
+
+    blocking: set[str] = set()
+    while True:
+        pending = frontier - blocking
+        if not pending:
+            break
+        v_id = next(iter(pending))
+        blocking.add(v_id)
+        v = valid_nodes[v_id]
+        r_v = v.ready_us if v.ready_us is not None else v.start_us
+        for u_id in preds.get(v_id, ()):
+            if u_id not in valid_nodes:
+                continue
+            u = valid_nodes[u_id]
+            if r_v is not None and u.end_us is not None and (r_v - u.end_us) <= tau_us:
+                frontier.update(_entry(u_id))
+
+    # Step 2: self-inclusive peer reference N(v)
+    peers_by_key: dict[tuple[int, int, int, str, int], list[OpNode]] = defaultdict(list)
+    for n in valid_nodes.values():
+        peers_by_key[(*n.semantic_id, n.pp_stage)].append(n)
+
+    anomalous: dict[str, dict[str, float]] = {}
+    for v_id in blocking:
+        v = valid_nodes[v_id]
+        peers = peers_by_key[(*v.semantic_id, v.pp_stage)]
+        d_peer = statistics.mean(p.duration_us or 0.0 for p in peers)
+        g_peer = statistics.mean(p.start_gap_us or 0.0 for p in peers)
+        dd = (v.duration_us or 0.0) - d_peer
+        dg = (v.start_gap_us or 0.0) - g_peer
+        # For late-entering comm nodes (v in E), d_v is shorter than waiting peers so dd+dg cancels;
+        # Section 3.3 Fault B explicitly uses dg alone for late entrants.
+        local_delay = dg if (v.comm_semantics.carries_comm() and v_id in latest_entrants) else (dd + dg)
+        if local_delay > theta_us:
+            anomalous[v_id] = {
+                "delta_d_us": dd,
+                "delta_g_us": dg,
+                "local_delay_us": local_delay,
+                "peer_count": float(len(peers)),
+            }
+
+    # Step 3: isolate root causes R
+    root_causes: list[dict[str, Any]] = []
+    root_ids: set[str] = set()
+    for v_id, stats in anomalous.items():
+        v = valid_nodes[v_id]
+        dd = stats["delta_d_us"]
+        dg = stats["delta_g_us"]
+        if not v.comm_semantics.carries_comm():
+            ev = max(dd, dg)
+        elif v_id in latest_entrants:
+            ev = dg
+        else:
+            ev = 0.0
+        if ev > theta_us:
+            root_ids.add(v_id)
+            root_causes.append(
+                {
+                    "node_id": v_id,
+                    "rank": v.rank,
+                    "host": v.host,
+                    "op": v.op,
+                    "kind": v.kind,
+                    "duration_ms": round((v.duration_us or 0.0) / 1e3, 3),
+                    "start_gap_ms": round((v.start_gap_us or 0.0) / 1e3, 3),
+                    "delta_d_ms": round(dd / 1e3, 3),
+                    "delta_g_ms": round(dg / 1e3, 3),
+                    "local_delay_ms": round(stats["local_delay_us"] / 1e3, 3),
+                    "evidence_ms": round(ev / 1e3, 3),
+                    "dominant_signal": "duration" if dd >= dg else "start_gap",
+                    "workload": v.workload,
+                    "gpu_clock_mhz": v.gpu_clock_mhz,
+                }
+            )
+    root_causes.sort(key=lambda x: x["evidence_ms"], reverse=True)
+
+    # Step 4: localize machine & 2x2 fault taxonomy (Table 1)
+    hosts_seen = {n.host for n in valid_nodes.values()}
+    host_ranks: dict[str, set[int]] = defaultdict(set)
+    for n in valid_nodes.values():
+        host_ranks[n.host].add(n.rank)
+
+    machines: list[dict[str, Any]] = []
+    for h in hosts_seen:
+        h_roots = [rc for rc in root_causes if rc["host"] == h]
+        h_anom = [nid for nid in anomalous if valid_nodes[nid].host == h]
+        if not h_roots and not h_anom:
+            continue
+        affected_ranks = sorted({rc["rank"] for rc in h_roots})
+        total_dd = sum(max(0.0, rc["delta_d_ms"]) for rc in h_roots)
+        total_dg = sum(max(0.0, rc["delta_g_ms"]) for rc in h_roots)
+        dur_dom = total_dd >= total_dg
+        multi_rank = len(affected_ranks) > 1 or (len(host_ranks[h]) == 1 and len(affected_ranks) == 1)
+        single_gpu = len(affected_ranks) == 1 and len(host_ranks[h]) > 1
+        if not h_roots:
+            fault_class = "no_root_cause"
+        elif dur_dom and single_gpu:
+            fault_class = "single_gpu_compute_degradation"
+        elif dur_dom:
+            fault_class = "shared_gpu_resource_throttle"
+        elif single_gpu:
+            fault_class = "single_process_host_stall"
+        else:
+            fault_class = "shared_host_cpu_bottleneck"
+        machines.append(
+            {
+                "host": h,
+                "root_cause_count": len(h_roots),
+                "anomalous_count": len(h_anom),
+                "affected_ranks": affected_ranks,
+                "total_root_delay_ms": round(sum(rc["local_delay_ms"] for rc in h_roots), 3),
+                "dominant_signal": "duration" if dur_dom else "start_gap",
+                "fault_class": fault_class,
+                "multi_rank_scope": multi_rank,
+            }
+        )
+    machines.sort(key=lambda m: (m["root_cause_count"], m["anomalous_count"], m["total_root_delay_ms"]), reverse=True)
+
+    return {
+        "tau_ms": tau_ms,
+        "theta_ms": theta_ms,
+        "blocking_count": len(blocking),
+        "anomalous_count": len(anomalous),
+        "root_cause_count": len(root_causes),
+        "machines": machines,
+        "root_causes": root_causes[:30],
+    }
+
+
+# ---------- Pass 7: Cross-stream cudaDeviceSynchronize serialization detector ----------
+
+def device_sync_serialization(
+    inst: ExecutionInstance,
+    *,
+    min_sync_ms: float = 0.5,
+) -> dict[str, Any]:
+    """Detect device-wide ``cudaDeviceSynchronize`` barriers serializing async side streams.
+
+    When a framework timer or host barrier calls ``torch.cuda.synchronize()`` while
+    an asynchronous D2H/H2D/NCCL side stream on the *same* ``(rank, device_id)`` is
+    in flight, the CPU and primary compute stream stall for the remaining tail of
+    the side stream, defeating cross-stream overlap.
+
+    Attribution is strictly device-scoped: if a single rank uses multiple GPUs and
+    a sync event's ``device_id`` cannot be resolved unambiguously, it fails closed
+    (counted in ``unresolved_device_sync_count`` with 0 ms attributed) rather than
+    blaming another GPU's overlapping copy.
+    """
+    raw_syncs = inst.metadata.get("device_sync_events_us") or []
+    if not raw_syncs or not inst.kernels:
+        return {
+            "applicable": False,
+            "note": "no cudaDeviceSynchronize runtime events recorded",
+            "total_sync_count": 0,
+            "blocking_sync_count": 0,
+            "unresolved_device_sync_count": 0,
+            "total_device_sync_ms": 0.0,
+            "serialized_async_ms": 0.0,
+            "primary_stream_by_rank": {},
+            "primary_stream_by_device": {},
+            "side_stream_breakdown": [],
+            "top_sync_events": [],
+        }
+
+    # Index GPU kernels and compute primary compute stream per (rank, device_id).
+    compute_dur: dict[tuple[int, int | None, str], float] = defaultdict(float)
+    any_dur: dict[tuple[int, int | None, str], float] = defaultdict(float)
+    dev_total_compute: dict[tuple[int, int | None], float] = defaultdict(float)
+    dev_total_any: dict[tuple[int, int | None], float] = defaultdict(float)
+    kernels_by_rd: dict[tuple[int, int | None], list[Any]] = defaultdict(list)
+    devs_by_rank: dict[int, set[int | None]] = defaultdict(set)
+
+    for k in inst.kernels:
+        rd = (k.rank, k.device_id)
+        kernels_by_rd[rd].append(k)
+        devs_by_rank[k.rank].add(k.device_id)
+        any_dur[(k.rank, k.device_id, k.stream)] += k.duration_us
+        dev_total_any[rd] += k.duration_us
+        if not k.is_comm and not k.is_memcpy:
+            compute_dur[(k.rank, k.device_id, k.stream)] += k.duration_us
+            dev_total_compute[rd] += k.duration_us
+
+    # Incorporate full-trace per-rank device sets (e.g. from pre-window SQLite scan)
+    # and any explicitly resolved sync event device_ids so multi-GPU ranks never alias.
+    meta_rank_devs = inst.metadata.get("rank_device_ids") or {}
+    if isinstance(meta_rank_devs, dict):
+        for rk_raw, dlist in meta_rank_devs.items():
+            try:
+                rk = int(rk_raw)
+            except (TypeError, ValueError):
+                continue
+            for d in dlist or ():
+                devs_by_rank[rk].add(int(d) if d is not None else None)
+    for ev in raw_syncs:
+        rk = int(ev.get("rank", 0))
+        ev_dev_raw = ev.get("device_id")
+        if ev_dev_raw is not None:
+            devs_by_rank[rk].add(int(ev_dev_raw))
+
+    primary_stream_by_rd: dict[tuple[int, int | None], str] = {}
+    primary_stream_by_device: dict[str, str] = {}
+    for r, d in sorted(kernels_by_rd.keys(), key=lambda x: (x[0], (0, x[1]) if x[1] is not None else (1, 0))):
+        cands = [(dur, st) for (rk, dv, st), dur in compute_dur.items() if rk == r and dv == d]
+        if not cands:
+            cands = [(dur, st) for (rk, dv, st), dur in any_dur.items() if rk == r and dv == d]
+        if cands:
+            pst = max(cands)[1]
+            primary_stream_by_rd[(r, d)] = pst
+            dkey = f"r{r}:d{d}" if d is not None else f"r{r}"
+            primary_stream_by_device[dkey] = pst
+
+    primary_stream_by_rank: dict[int, str] = {}
+    for r in sorted({rk for rk, _ in primary_stream_by_rd}):
+        rd_cands = [
+            (dev_total_compute.get((rk, dv), 0.0), dev_total_any.get((rk, dv), 0.0), pst)
+            for (rk, dv), pst in primary_stream_by_rd.items()
+            if rk == r
+        ]
+        if rd_cands:
+            primary_stream_by_rank[r] = max(rd_cands)[2]
+
+    min_sync_us = min_sync_ms * 1e3
+    total_sync_us = 0.0
+    blocking_count = 0
+    unresolved_device_sync_count = 0
+    agg_serialized_ivs: dict[tuple[int, int | None], list[tuple[float, float]]] = defaultdict(list)
+    agg_side_cat_ivs: dict[tuple[int, int | None, str, str], list[tuple[float, float]]] = defaultdict(list)
+    side_cat_cnt: dict[tuple[int, int | None, str, str], int] = defaultdict(int)
+    offenders: list[dict[str, Any]] = []
+
+    for ev in raw_syncs:
+        s_us = float(ev["start_us"])
+        e_us = float(ev["end_us"])
+        dur_us = float(ev.get("dur_us", max(0.0, e_us - s_us)))
+        r = int(ev.get("rank", 0))
+        ev_dev_raw = ev.get("device_id")
+        total_sync_us += dur_us
+
+        r_devs = devs_by_rank.get(r, set())
+        if ev_dev_raw is not None:
+            resolved = True
+            target_dev: int | None = int(ev_dev_raw)
+        elif len(r_devs) == 1:
+            resolved = True
+            target_dev = next(iter(r_devs))
+        else:
+            resolved = False
+            target_dev = None
+
+        if not resolved:
+            unresolved_device_sync_count += 1
+
+        if dur_us < min_sync_us:
+            continue
+        blocking_count += 1
+
+        if not resolved:
+            offenders.append(
+                {
+                    "rank": r,
+                    "device_id": None,
+                    "device_unresolved": True,
+                    "start_ms": round(s_us / 1e3, 3),
+                    "dur_ms": round(dur_us / 1e3, 3),
+                    "primary_wait_ms": 0.0,
+                    "serialized_async_ms": 0.0,
+                    "blocking_side_streams": [],
+                    "blocking_side_categories": [],
+                }
+            )
+            continue
+
+        p_st = primary_stream_by_rd.get((r, target_dev))
+        p_tail = s_us
+        all_side_ivs: list[tuple[float, float]] = []
+        side_cat_intervals: dict[tuple[str, str], list[tuple[float, float]]] = defaultdict(list)
+
+        for k in kernels_by_rd.get((r, target_dev), ()):
+            if k.end_us <= s_us or k.start_us >= e_us:
+                continue
+            ov_s = max(s_us, k.start_us)
+            ov_e = min(e_us, k.end_us)
+            if ov_e <= ov_s:
+                continue
+            if k.stream == p_st:
+                if ov_e > p_tail:
+                    p_tail = ov_e
+            else:
+                all_side_ivs.append((ov_s, ov_e))
+                side_cat_intervals[(k.stream, k.category)].append((ov_s, ov_e))
+
+        tail_start = max(s_us, p_tail)
+        side_clipped = [(max(a, tail_start), min(b, e_us)) for a, b in all_side_ivs if min(b, e_us) > max(a, tail_start)]
+        merged_side = _merge_intervals(side_clipped)
+        ser_us = sum(b - a for a, b in merged_side)
+        if merged_side:
+            agg_serialized_ivs[(r, target_dev)].extend(merged_side)
+
+        blocking_side_streams: set[str] = set()
+        blocking_side_cats: set[str] = set()
+        if ser_us > 0.0:
+            for (st, cat), ivs in side_cat_intervals.items():
+                clipped = [(max(a, tail_start), min(b, e_us)) for a, b in ivs if min(b, e_us) > max(a, tail_start)]
+                if not clipped:
+                    continue
+                agg_side_cat_ivs[(r, target_dev, st, cat)].extend(clipped)
+                side_cat_cnt[(r, target_dev, st, cat)] += 1
+                blocking_side_streams.add(st)
+                blocking_side_cats.add(cat)
+
+        offenders.append(
+            {
+                "rank": r,
+                "device_id": target_dev,
+                "device_unresolved": False,
+                "start_ms": round(s_us / 1e3, 3),
+                "dur_ms": round(dur_us / 1e3, 3),
+                "primary_wait_ms": round(max(0.0, p_tail - s_us) / 1e3, 3),
+                "serialized_async_ms": round(ser_us / 1e3, 3),
+                "blocking_side_streams": sorted(blocking_side_streams),
+                "blocking_side_categories": sorted(blocking_side_cats),
+            }
+        )
+
+    serialized_async_us = sum(
+        sum(b - a for a, b in _merge_intervals(ivs)) for ivs in agg_serialized_ivs.values() if ivs
+    )
+    offenders.sort(key=lambda x: (x["serialized_async_ms"], x["dur_ms"]), reverse=True)
+    side_breakdown = []
+    for (r, d, st, cat), ivs in agg_side_cat_ivs.items():
+        merged = _merge_intervals(ivs)
+        us = sum(b - a for a, b in merged)
+        side_breakdown.append(
+            {
+                "rank": r,
+                "device_id": d,
+                "stream": st,
+                "category": cat,
+                "serialized_ms": round(us / 1e3, 3),
+                "sync_count": side_cat_cnt[(r, d, st, cat)],
+            }
+        )
+    side_breakdown.sort(key=lambda row: row["serialized_ms"], reverse=True)
+
+    return {
+        "applicable": True,
+        "total_sync_count": len(raw_syncs),
+        "blocking_sync_count": blocking_count,
+        "unresolved_device_sync_count": unresolved_device_sync_count,
+        "total_device_sync_ms": round(total_sync_us / 1e3, 3),
+        "serialized_async_ms": round(serialized_async_us / 1e3, 3),
+        "primary_stream_by_rank": primary_stream_by_rank,
+        "primary_stream_by_device": primary_stream_by_device,
+        "side_stream_breakdown": side_breakdown,
+        "top_sync_events": offenders[:15],
+    }
+
+
+# ---------- Pass 8: Bidirectional DMA contention, D2H HoL blocking & safe DMA-free windows ----------
+
+def dma_window_analysis(
+    inst: ExecutionInstance,
+    *,
+    min_window_ms: float = 8.0,
+    bulk_d2h_min_us: float = 500.0,
+    short_d2h_max_us: float = 200.0,
+    handoff_tol_us: float = 25.0,
+    window_s: tuple[float, float] | None = None,
+    top_k: int = 10,
+) -> dict[str, Any]:
+    """Analyze per-``(rank, device_id)`` bidirectional DMA contention, D2H HoL blocking, and DMA-free windows.
+
+    1. **Bidirectional H2D/D2H overlap**: union-merged overlap between H2D and D2H on the same
+       ``(rank, device_id)``, bounded by ``0 <= bidir_dma_overlap_ms <= min(total_h2d_ms, total_d2h_ms)``.
+    2. **Single-FIFO D2H Head-of-Line (HoL) blocking**: detects short D2H copies on the primary
+       compute stream delayed behind a contiguous side-stream bulk D2H chain on the same
+       ``(rank, device_id)``:
+       - Computes ``prev_same_stream_end_us`` over *all* preceding GPU events (compute, memcpy,
+         memset, comm) on the same ``(rank, device_id, stream)`` in the unclipped timeline and sets
+         ``ready_us = max(ck.host_launch_us, prev_same_stream_end_us)`` (failing closed to
+         ``hol_unattributable_count`` when ``ck.host_launch_us is None``).
+       - Verifies a contiguous single-FIFO pre-event bulk D2H chain handing off directly to ``ck``
+         (``abs(chain_end - ck.start_us) <= handoff_tol_us``), excluding dual-copy-engine concurrent
+         copies (``b_end > ck.start_us + handoff_tol_us``) and non-adjacent bulk D2H copies.
+       - Intersects only the exact unbridged bulk D2H intervals in that chain with
+         ``[ready_us, ck.start_us]`` (clipped to ``window_s``) and union-merges per device so
+         ``0 <= hol_blocked_ms <= total_side_d2h_ms`` always holds.
+    3. **Safe DMA-free active compute windows**: ``active_compute \\ dma`` per ``(rank, device_id)``
+       (never reporting GPU idle gaps as usable overlap windows), filtered by ``min_window_ms``.
+    """
+    empty_payload = {
+        "applicable": False,
+        "total_h2d_ms": 0.0,
+        "total_d2h_ms": 0.0,
+        "total_side_d2h_ms": 0.0,
+        "bidir_dma_overlap_ms": 0.0,
+        "bidir_dma_overlap_pct_of_min": 0.0,
+        "hol_blocked_ms": 0.0,
+        "hol_blocked_count": 0,
+        "hol_unattributable_count": 0,
+        "d2h_free_window_count": 0,
+        "d2h_free_window_total_ms": 0.0,
+        "h2d_free_window_count": 0,
+        "h2d_free_window_total_ms": 0.0,
+        "dma_free_window_count": 0,
+        "dma_free_window_total_ms": 0.0,
+        "per_device": [],
+        "top_hol_events": [],
+        "top_d2h_free_windows": [],
+        "top_h2d_free_windows": [],
+    }
+    if not inst.kernels:
+        return {**empty_payload, "note": "no KernelIR events present"}
+
+    win_lo_us: float | None = None
+    win_hi_us: float | None = None
+    if window_s is not None:
+        win_lo_us = float(window_s[0]) * 1e6
+        win_hi_us = float(window_s[1]) * 1e6
+        if win_hi_us <= win_lo_us:
+            return {**empty_payload, "note": "empty window_s"}
+
+    # Partition full unclipped timeline by (rank, device_id) so same-stream predecessor
+    # end times and pre-event bulk D2H chains are immune to window_s boundary blind spots.
+    unclipped_by_rd: dict[tuple[int, int | None], list[Any]] = defaultdict(list)
+    h2d_clipped_by_rd: dict[tuple[int, int | None], list[tuple[float, float]]] = defaultdict(list)
+    d2h_clipped_by_rd: dict[tuple[int, int | None], list[tuple[float, float]]] = defaultdict(list)
+    comp_clipped_by_rd: dict[tuple[int, int | None], list[tuple[float, float]]] = defaultdict(list)
+    compute_dur_by_rds: dict[tuple[int, int | None, str], float] = defaultdict(float)
+    any_dur_by_rds: dict[tuple[int, int | None, str], float] = defaultdict(float)
+    active_rds: set[tuple[int, int | None]] = set()
+
+    for k in inst.kernels:
+        rd = (k.rank, k.device_id)
+        unclipped_by_rd[rd].append(k)
+        ks, ke = k.start_us, k.end_us
+        if win_lo_us is not None and win_hi_us is not None:
+            if ke <= win_lo_us or ks >= win_hi_us:
+                continue
+            ks = max(ks, win_lo_us)
+            ke = min(ke, win_hi_us)
+            if ke <= ks:
+                continue
+        active_rds.add(rd)
+        dur = ke - ks
+        any_dur_by_rds[(k.rank, k.device_id, k.stream)] += dur
+        if k.is_memcpy:
+            if k.memcpy_dir == "HtoD":
+                h2d_clipped_by_rd[rd].append((ks, ke))
+            elif k.memcpy_dir == "DtoH":
+                d2h_clipped_by_rd[rd].append((ks, ke))
+        elif not k.is_comm:
+            comp_clipped_by_rd[rd].append((ks, ke))
+            compute_dur_by_rds[(k.rank, k.device_id, k.stream)] += dur
+
+    if not active_rds:
+        return {**empty_payload, "note": "no KernelIR events inside window_s"}
+
+    min_window_us = float(min_window_ms) * 1e3
+    total_h2d_us = 0.0
+    total_d2h_us = 0.0
+    total_side_d2h_us = 0.0
+    total_bidir_us = 0.0
+    total_hol_us = 0.0
+    total_hol_count = 0
+    total_hol_unattr = 0
+    d2h_free_windows_all: list[dict[str, Any]] = []
+    h2d_free_windows_all: list[dict[str, Any]] = []
+    dma_free_count = 0
+    dma_free_total_us = 0.0
+    per_device: list[dict[str, Any]] = []
+    hol_events: list[dict[str, Any]] = []
+
+    sorted_rds = sorted(active_rds, key=lambda x: (x[0], (0, x[1]) if x[1] is not None else (1, 0)))
+    for rd in sorted_rds:
+        r, dev = rd
+        # Identify primary compute stream for this (rank, device_id)
+        cands = [(dur, st) for (rk, dv, st), dur in compute_dur_by_rds.items() if rk == r and dv == dev]
+        if not cands:
+            cands = [(dur, st) for (rk, dv, st), dur in any_dur_by_rds.items() if rk == r and dv == dev]
+        p_st = max(cands)[1] if cands else None
+
+        h2d_merged = _merge_intervals(h2d_clipped_by_rd.get(rd, []))
+        d2h_merged = _merge_intervals(d2h_clipped_by_rd.get(rd, []))
+        comp_merged = _merge_intervals(comp_clipped_by_rd.get(rd, []))
+        dma_merged = _merge_intervals(h2d_merged + d2h_merged)
+
+        rd_h2d_us = sum(e - s for s, e in h2d_merged)
+        rd_d2h_us = sum(e - s for s, e in d2h_merged)
+        rd_bidir_us = sum(_interval_intersection_len(s, e, d2h_merged) for s, e in h2d_merged)
+
+        # Collect side-stream D2H (both clipped total and unclipped bulk intervals) and
+        # unclipped primary-stream timeline for exact predecessor end computation.
+        side_d2h_clipped_ivs: list[tuple[float, float]] = []
+        bulk_side_d2h_unclipped: list[tuple[float, float]] = []
+        primary_unclipped: list[Any] = []
+        for k in unclipped_by_rd.get(rd, ()):
+            if k.stream == p_st:
+                primary_unclipped.append(k)
+            elif k.is_memcpy and k.memcpy_dir == "DtoH":
+                if k.duration_us >= bulk_d2h_min_us:
+                    bulk_side_d2h_unclipped.append((k.start_us, k.end_us))
+                ks, ke = k.start_us, k.end_us
+                if win_lo_us is not None and win_hi_us is not None:
+                    if ke > win_lo_us and ks < win_hi_us:
+                        cs, ce = max(ks, win_lo_us), min(ke, win_hi_us)
+                        if ce > cs:
+                            side_d2h_clipped_ivs.append((cs, ce))
+                else:
+                    if ke > ks:
+                        side_d2h_clipped_ivs.append((ks, ke))
+
+        side_d2h_clipped_merged = _merge_intervals(side_d2h_clipped_ivs)
+        rd_side_d2h_us = sum(e - s for s, e in side_d2h_clipped_merged)
+        bulk_merged = _merge_intervals(bulk_side_d2h_unclipped)
+        bulk_starts = [b[0] for b in bulk_merged]
+
+        # Sort ALL unclipped events on primary stream to compute exact prefix max end_us.
+        primary_unclipped.sort(
+            key=lambda ev: (
+                ev.start_us,
+                ev.end_us,
+                ev.correlation_id if ev.correlation_id is not None else -1,
+                ev.kernel_id,
+            )
+        )
+        running_max_end: float | None = None
+        rd_hol_ivs: list[tuple[float, float]] = []
+        rd_hol_count = 0
+        rd_hol_unattr = 0
+
+        for ck in primary_unclipped:
+            prev_same_stream_end = running_max_end
+            if running_max_end is None or ck.end_us > running_max_end:
+                running_max_end = ck.end_us
+
+            if not (ck.is_memcpy and ck.memcpy_dir == "DtoH" and ck.duration_us <= short_d2h_max_us):
+                continue
+            if win_lo_us is not None and win_hi_us is not None:
+                if ck.end_us <= win_lo_us or ck.start_us >= win_hi_us:
+                    continue
+            if ck.host_launch_us is None:
+                rd_hol_unattr += 1
+                continue
+
+            ready_us = float(ck.host_launch_us)
+            if prev_same_stream_end is not None and prev_same_stream_end > ready_us:
+                ready_us = prev_same_stream_end
+            if ck.start_us <= ready_us or not bulk_merged:
+                continue
+
+            # Locate the last side-stream bulk D2H that started strictly before ck.start_us.
+            idx_after = bisect.bisect_left(bulk_starts, ck.start_us)
+            if idx_after <= 0:
+                continue
+            j = idx_after - 1
+            last_bs, last_be = bulk_merged[j]
+
+            # Exclude dual-copy-engine concurrent execution (bulk still running past ck.start_us + tol)
+            # and non-adjacent bulk D2H (bulk finished more than handoff_tol_us before ck.start_us).
+            if last_be > ck.start_us + handoff_tol_us:
+                continue
+            if ck.start_us - last_be > handoff_tol_us:
+                continue
+
+            # Walk backward across contiguous single-FIFO bulk D2H handoffs within handoff_tol_us.
+            chain_lo = j
+            while chain_lo > 0:
+                prev_bs, prev_be = bulk_merged[chain_lo - 1]
+                cur_bs, _ = bulk_merged[chain_lo]
+                if cur_bs - prev_be <= handoff_tol_us:
+                    chain_lo -= 1
+                else:
+                    break
+
+            # Intersect only the exact unbridged bulk D2H intervals in the chain with [ready_us, ck.start_us].
+            ev_ivs: list[tuple[float, float]] = []
+            for bs, be in bulk_merged[chain_lo : j + 1]:
+                ov_s = max(bs, ready_us)
+                ov_e = min(be, ck.start_us)
+                if win_lo_us is not None and win_hi_us is not None:
+                    ov_s = max(ov_s, win_lo_us)
+                    ov_e = min(ov_e, win_hi_us)
+                if ov_e > ov_s:
+                    ev_ivs.append((ov_s, ov_e))
+
+            if ev_ivs:
+                ev_hol_us = sum(e - s for s, e in ev_ivs)
+                rd_hol_ivs.extend(ev_ivs)
+                rd_hol_count += 1
+                hol_events.append(
+                    {
+                        "rank": r,
+                        "device_id": dev,
+                        "stream": ck.stream,
+                        "kernel": ck.name[:120],
+                        "ready_ms": round(ready_us / 1e3, 3),
+                        "start_ms": round(ck.start_us / 1e3, 3),
+                        "wait_ms": round((ck.start_us - ready_us) / 1e3, 3),
+                        "hol_blocked_ms": round(ev_hol_us / 1e3, 3),
+                        "copy_dur_us": round(ck.duration_us, 2),
+                    }
+                )
+
+        rd_hol_merged = _merge_intervals(rd_hol_ivs)
+        rd_hol_us = sum(e - s for s, e in rd_hol_merged)
+
+        # Safe DMA-free active compute windows: active_compute \ dma (strictly clipped to window_s).
+        rd_d2h_free = [(s, e) for s, e in _subtract_intervals(comp_merged, d2h_merged) if (e - s) >= min_window_us]
+        rd_h2d_free = [(s, e) for s, e in _subtract_intervals(comp_merged, h2d_merged) if (e - s) >= min_window_us]
+        rd_dma_free = [(s, e) for s, e in _subtract_intervals(comp_merged, dma_merged) if (e - s) >= min_window_us]
+
+        for s, e in rd_d2h_free:
+            d2h_free_windows_all.append(
+                {
+                    "rank": r,
+                    "device_id": dev,
+                    "start_ms": round(s / 1e3, 3),
+                    "end_ms": round(e / 1e3, 3),
+                    "dur_ms": round((e - s) / 1e3, 3),
+                }
+            )
+        for s, e in rd_h2d_free:
+            h2d_free_windows_all.append(
+                {
+                    "rank": r,
+                    "device_id": dev,
+                    "start_ms": round(s / 1e3, 3),
+                    "end_ms": round(e / 1e3, 3),
+                    "dur_ms": round((e - s) / 1e3, 3),
+                }
+            )
+        dma_free_count += len(rd_dma_free)
+        dma_free_total_us += sum(e - s for s, e in rd_dma_free)
+
+        total_h2d_us += rd_h2d_us
+        total_d2h_us += rd_d2h_us
+        total_side_d2h_us += rd_side_d2h_us
+        total_bidir_us += rd_bidir_us
+        total_hol_us += rd_hol_us
+        total_hol_count += rd_hol_count
+        total_hol_unattr += rd_hol_unattr
+
+        per_device.append(
+            {
+                "rank": r,
+                "device_id": dev,
+                "primary_stream": p_st,
+                "h2d_ms": round(rd_h2d_us / 1e3, 3),
+                "d2h_ms": round(rd_d2h_us / 1e3, 3),
+                "side_d2h_ms": round(rd_side_d2h_us / 1e3, 3),
+                "bidir_dma_overlap_ms": round(rd_bidir_us / 1e3, 3),
+                "hol_blocked_ms": round(rd_hol_us / 1e3, 3),
+                "hol_blocked_count": rd_hol_count,
+                "hol_unattributable_count": rd_hol_unattr,
+                "d2h_free_window_count": len(rd_d2h_free),
+                "d2h_free_window_ms": round(sum(e - s for s, e in rd_d2h_free) / 1e3, 3),
+                "h2d_free_window_count": len(rd_h2d_free),
+                "h2d_free_window_ms": round(sum(e - s for s, e in rd_h2d_free) / 1e3, 3),
+            }
+        )
+
+    min_dir_us = min(total_h2d_us, total_d2h_us)
+    hol_events.sort(key=lambda x: x["hol_blocked_ms"], reverse=True)
+    d2h_free_windows_all.sort(key=lambda x: x["dur_ms"], reverse=True)
+    h2d_free_windows_all.sort(key=lambda x: x["dur_ms"], reverse=True)
+
+    return {
+        "applicable": True,
+        "total_h2d_ms": round(total_h2d_us / 1e3, 3),
+        "total_d2h_ms": round(total_d2h_us / 1e3, 3),
+        "total_side_d2h_ms": round(total_side_d2h_us / 1e3, 3),
+        "bidir_dma_overlap_ms": round(total_bidir_us / 1e3, 3),
+        "bidir_dma_overlap_pct_of_min": round(100.0 * total_bidir_us / min_dir_us, 2) if min_dir_us > 0.0 else 0.0,
+        "hol_blocked_ms": round(total_hol_us / 1e3, 3),
+        "hol_blocked_count": total_hol_count,
+        "hol_unattributable_count": total_hol_unattr,
+        "d2h_free_window_count": len(d2h_free_windows_all),
+        "d2h_free_window_total_ms": round(sum(w["dur_ms"] for w in d2h_free_windows_all), 3),
+        "h2d_free_window_count": len(h2d_free_windows_all),
+        "h2d_free_window_total_ms": round(sum(w["dur_ms"] for w in h2d_free_windows_all), 3),
+        "dma_free_window_count": dma_free_count,
+        "dma_free_window_total_ms": round(dma_free_total_us / 1e3, 3),
+        "per_device": per_device,
+        "top_hol_events": hol_events[:top_k],
+        "top_d2h_free_windows": d2h_free_windows_all[:top_k],
+        "top_h2d_free_windows": h2d_free_windows_all[:top_k],
+    }
+
+
+# ---------- Pass 8: Kernel-level hotspot & variance summary ----------
+
+def _percentile(sorted_vals: list[float], p: float) -> float:
+    if not sorted_vals:
+        return 0.0
+    if len(sorted_vals) == 1:
+        return sorted_vals[0]
+    pos = p * (len(sorted_vals) - 1)
+    lo = int(math.floor(pos))
+    hi = int(math.ceil(pos))
+    if lo == hi:
+        return sorted_vals[lo]
+    frac = pos - lo
+    return sorted_vals[lo] * (1.0 - frac) + sorted_vals[hi] * frac
+
+
+def kernel_hotspot_summary(
+    inst: ExecutionInstance,
+    *,
+    top_k: int = 15,
+    window_s: tuple[float, float] | None = None,
+    cp_node_ids: set[str] | None = None,
+) -> dict[str, Any]:
+    """Summarize KernelIR hotspots with latency distribution, rank skew, and critical-path share.
+
+    Invariants:
+    - Only positive durations after optional ``window_s`` clipping are counted.
+    - Each unique ``KernelEvent`` is counted at most once; ``on_critical_path_ms`` is computed
+      strictly from events whose ``op_node_id`` lies on ``cp_node_ids``, guaranteeing
+      ``0 <= on_critical_path_ms <= total_ms`` and conservation of totals.
+    - ``cv = 0.0`` when ``count <= 1`` or ``mean == 0``; ``rank_skew_ratio = 1.0`` when <= 1 active rank.
+    """
+    empty: dict[str, Any] = {
+        "applicable": False,
+        "total_kernel_ms": 0.0,
+        "total_on_critical_path_ms": 0.0,
+        "unique_kernels": 0,
+        "rank_count": 0,
+        "hotspots": [],
+    }
+    if not inst.kernels:
+        return {**empty, "note": "no KernelIR events present"}
+
+    win_lo_us: float | None = None
+    win_hi_us: float | None = None
+    if window_s is not None:
+        win_lo_us = float(window_s[0]) * 1e6
+        win_hi_us = float(window_s[1]) * 1e6
+        if win_hi_us <= win_lo_us:
+            return {**empty, "note": "empty window_s"}
+
+    if cp_node_ids is None:
+        cp_node_ids = set(critical_path(inst).get("path_node_ids", ()))
+
+    durs_by_name: dict[str, list[float]] = defaultdict(list)
+    total_by_name: dict[str, float] = defaultdict(float)
+    cp_by_name: dict[str, float] = defaultdict(float)
+    cat_dur_by_name: dict[str, dict[str, float]] = defaultdict(lambda: defaultdict(float))
+    per_rank_by_name: dict[str, dict[int, float]] = defaultdict(lambda: defaultdict(float))
+    active_ranks: set[int] = set()
+    seen_event_keys: set[tuple[int, int]] = set()
+    grand_total_us = 0.0
+    grand_cp_us = 0.0
+
+    for k in inst.kernels:
+        ev_key = (k.rank, k.kernel_id)
+        if ev_key in seen_event_keys:
+            continue
+        seen_event_keys.add(ev_key)
+        ks, ke = k.start_us, k.end_us
+        if win_lo_us is not None and win_hi_us is not None:
+            if ke <= win_lo_us or ks >= win_hi_us:
+                continue
+            ks = max(ks, win_lo_us)
+            ke = min(ke, win_hi_us)
+        dur = ke - ks
+        if dur <= 0.0:
+            continue
+        name = k.name
+        durs_by_name[name].append(dur)
+        total_by_name[name] += dur
+        cat_dur_by_name[name][k.category] += dur
+        per_rank_by_name[name][k.rank] += dur
+        active_ranks.add(k.rank)
+        grand_total_us += dur
+        if k.op_node_id is not None and k.op_node_id in cp_node_ids:
+            cp_by_name[name] += dur
+            grand_cp_us += dur
+
+    if grand_total_us <= 0.0:
+        return {**empty, "note": "no positive-duration KernelIR events inside window_s"}
+
+    ranked = sorted(total_by_name.items(), key=lambda kv: (-kv[1], kv[0]))
+    hotspots: list[dict[str, Any]] = []
+    limit = max(0, int(top_k))
+    for name, tot_us in ranked[:limit]:
+        durs = sorted(durs_by_name[name])
+        cnt = len(durs)
+        mean_us = tot_us / cnt if cnt > 0 else 0.0
+        cv = (statistics.pstdev(durs) / mean_us) if (cnt > 1 and mean_us > 0.0) else 0.0
+        r_vals = [v for v in per_rank_by_name[name].values() if v > 0.0]
+        n_active_ranks = max(len(r_vals), 1)
+        if len(r_vals) >= 2 and min(r_vals) > 0.0:
+            rank_skew = max(r_vals) / min(r_vals)
+        else:
+            rank_skew = 1.0
+        dom_cat = max(cat_dur_by_name[name].items(), key=lambda kv: kv[1])[0]
+        cp_us = min(cp_by_name.get(name, 0.0), tot_us)
+        hotspots.append(
+            {
+                "name": name,
+                "category": dom_cat,
+                "count": cnt,
+                "total_ms": round(tot_us / 1e3, 3),
+                "per_rank_ms": round((tot_us / n_active_ranks) / 1e3, 3),
+                "pct_of_total_kernel_ms": round(100.0 * tot_us / grand_total_us, 2),
+                "on_critical_path_ms": round(cp_us / 1e3, 3),
+                "mean_us": round(mean_us, 2),
+                "p50_us": round(_percentile(durs, 0.50), 2),
+                "p95_us": round(_percentile(durs, 0.95), 2),
+                "max_us": round(durs[-1], 2),
+                "cv": round(cv, 4),
+                "rank_skew_ratio": round(rank_skew, 4),
+                "active_ranks": n_active_ranks,
+            }
+        )
+
+    return {
+        "applicable": True,
+        "total_kernel_ms": round(grand_total_us / 1e3, 3),
+        "total_on_critical_path_ms": round(min(grand_cp_us, grand_total_us) / 1e3, 3),
+        "unique_kernels": len(ranked),
+        "rank_count": len(active_ranks),
+        "hotspots": hotspots,
+    }
+
+
+# ---------- Pass 9: Stream-sync / short synchronous D2H GPU idle bubble analysis ----------
+
+def sync_bubble_analysis(
+    inst: ExecutionInstance,
+    *,
+    window_s: tuple[float, float] | None = None,
+    min_bubble_us: float = 20.0,
+    top_k: int = 15,
+) -> dict[str, Any]:
+    """Detect GPU idle bubbles caused by stream/event syncs & sync D2H (.item() / nonzero / copy_).
+
+    Invariants:
+    - Strictly isolated per ``(rank, device_id)`` and clipped to ``window_s``.
+    - Multi-GPU ranks with unresolved sync ``device_id`` fail closed into
+      ``unresolved_sync_bubble_count`` (attributing ``0.0 ms``).
+    - True GPU idle gaps are computed from the union of *all* CUDA streams on ``(rank, device_id)``;
+      if another stream on the same device is busy, the intersection is ``0.0 ms``.
+    - Thread-guarded: when both the sync event's ``host_tid`` and the resuming kernel's
+      ``host_tid`` are known, they must match (preventing background-thread false positives).
+    - Deduplicated per ``(rank, device_id)`` via interval subtraction so:
+        * ``0.0 <= sync_bubble_ms <= sync_drain_bubble_ms <= gpu_idle_ms``
+        * ``0.0 <= sum(row["bubble_ms"] for row in by_cpu_op) <= sync_bubble_ms``
+        * ``0.0 <= sum(row["drain_bubble_ms"] for row in by_cpu_op) <= sync_drain_bubble_ms``
+    """
+    empty: dict[str, Any] = {
+        "applicable": False,
+        "gpu_idle_ms": 0.0,
+        "total_stream_sync_count": 0,
+        "bubble_sync_count": 0,
+        "unresolved_sync_bubble_count": 0,
+        "sync_bubble_ms": 0.0,
+        "sync_drain_bubble_ms": 0.0,
+        "attributed_bubble_ms": 0.0,
+        "attributed_drain_bubble_ms": 0.0,
+        "by_cpu_op": [],
+        "by_api": [],
+        "top_bubbles": [],
+    }
+    raw_syncs = inst.metadata.get("stream_sync_events_us") or []
+    if not inst.kernels:
+        return {**empty, "note": "no KernelIR events present"}
+
+    win_lo_us: float | None = None
+    win_hi_us: float | None = None
+    if window_s is not None:
+        win_lo_us = float(window_s[0]) * 1e6
+        win_hi_us = float(window_s[1]) * 1e6
+        if win_hi_us <= win_lo_us:
+            return {**empty, "note": "empty window_s"}
+
+    # Collect per-(rank, device_id) clipped kernel timelines and rank device sets.
+    devs_by_rank: dict[int, set[int | None]] = defaultdict(set)
+    meta_devs = inst.metadata.get("rank_device_ids")
+    if isinstance(meta_devs, dict):
+        for rk_raw, dlist in meta_devs.items():
+            try:
+                rk = int(rk_raw)
+            except (TypeError, ValueError):
+                continue
+            if isinstance(dlist, (list, tuple, set)):
+                for d in dlist:
+                    devs_by_rank[rk].add(None if d is None else int(d))
+
+    # Collect full per-(rank, device_id) kernel timelines first so gaps straddling window_s edges
+    # are clipped accurately without losing the resuming kernel's host_tid / host_launch_us.
+    all_kernels_by_rd: dict[tuple[int, int | None], list[tuple[float, float, Any]]] = defaultdict(list)
+    any_in_window = False
+    for k in inst.kernels:
+        devs_by_rank[k.rank].add(k.device_id)
+        if k.end_us <= k.start_us:
+            continue
+        all_kernels_by_rd[(k.rank, k.device_id)].append((k.start_us, k.end_us, k))
+        if win_lo_us is None or win_hi_us is None or (k.end_us > win_lo_us and k.start_us < win_hi_us):
+            any_in_window = True
+
+    if not all_kernels_by_rd:
+        return {**empty, "note": "no positive-duration KernelIR events present"}
+
+    # Build true all-stream GPU idle gaps per (rank, device_id), then clip each gap to window_s.
+    gpu_idle_us = 0.0
+    gaps_by_rd: dict[tuple[int, int | None], list[tuple[float, float, float, float, set[str], float | None]]] = {}
+    gap_ends_by_rd: dict[tuple[int, int | None], list[float]] = {}
+    for rd, rks in all_kernels_by_rd.items():
+        rks.sort(key=lambda x: (x[0], x[1]))
+        rd_gaps: list[tuple[float, float, float, float, set[str], float | None]] = []
+        max_end = rks[0][1]
+        n_rks = len(rks)
+        i = 1
+        while i < n_rks:
+            ks, ke, _k = rks[i]
+            if ks > max_end:
+                raw_gs, raw_ge = max_end, ks
+                if win_lo_us is not None and win_hi_us is not None:
+                    if raw_ge <= win_lo_us or raw_gs >= win_hi_us:
+                        if ke > max_end:
+                            max_end = ke
+                        i += 1
+                        continue
+                    gs = max(raw_gs, win_lo_us)
+                    ge = min(raw_ge, win_hi_us)
+                    any_in_window = True
+                else:
+                    gs, ge = raw_gs, raw_ge
+                gap_dur = ge - gs
+                if gap_dur > 0.0:
+                    gpu_idle_us += gap_dur
+                    if gap_dur >= min_bubble_us:
+                        rtids: set[str] = set()
+                        rlaunches: list[float] = []
+                        j = i
+                        while j < n_rks and rks[j][0] <= ks + 1.0:
+                            rk_ev = rks[j][2]
+                            if rk_ev.host_tid is not None:
+                                rtids.add(str(rk_ev.host_tid))
+                            if rk_ev.host_launch_us is not None:
+                                rlaunches.append(float(rk_ev.host_launch_us))
+                            j += 1
+                        rd_gaps.append((gs, ge, raw_gs, raw_ge, rtids, min(rlaunches) if rlaunches else None))
+            if ke > max_end:
+                max_end = ke
+            i += 1
+        gaps_by_rd[rd] = rd_gaps
+        gap_ends_by_rd[rd] = [g[1] for g in rd_gaps]
+
+    if not any_in_window:
+        return {**empty, "note": "no KernelIR events inside window_s"}
+
+    if not raw_syncs:
+        return {
+            **empty,
+            "applicable": True,
+            "gpu_idle_ms": round(gpu_idle_us / 1e3, 3),
+            "note": "no stream/event sync events present",
+        }
+
+    # Build per-rank non-cuda_runtime CPU-op index for thread-exact innermost attribution.
+    raw_cpu_by_rank = inst.metadata.get("cpu_op_spans_by_rank") or {}
+    cpu_index_by_rank: dict[int, dict[str | None, tuple[list[float], list[float], list[tuple[float, float, str, str]]]]] = {}
+    if isinstance(raw_cpu_by_rank, dict):
+        for rk_raw, spans in raw_cpu_by_rank.items():
+            try:
+                rk = int(rk_raw)
+            except (TypeError, ValueError):
+                continue
+            filtered = [
+                sp for sp in spans
+                if len(sp) >= 5 and str(sp[3]).lower() not in ("cuda_runtime", "cuda_driver", "runtime")
+            ]
+            if filtered:
+                cpu_index_by_rank[rk] = _build_cpu_span_index(filtered)
+
+    claimed_direct_by_rd: dict[tuple[int, int | None], list[tuple[float, float]]] = defaultdict(list)
+    claimed_drain_by_rd: dict[tuple[int, int | None], list[tuple[float, float]]] = defaultdict(list)
+    op_acc: dict[str, dict[str, Any]] = {}
+    api_acc: dict[str, dict[str, Any]] = {}
+    top_bubbles: list[dict[str, Any]] = []
+
+    unresolved_count = 0
+    in_window_sync_count = 0
+    bubble_sync_count = 0
+    attributed_direct_us = 0.0
+    attributed_drain_us = 0.0
+
+    ordered_syncs = sorted(raw_syncs, key=lambda ev: (float(ev["start_us"]), float(ev["end_us"])))
+    for ev in ordered_syncs:
+        r = int(ev.get("rank", 0))
+        s_raw = float(ev["start_us"])
+        e_raw = float(ev["end_us"])
+        if e_raw <= s_raw:
+            continue
+        if win_lo_us is not None and win_hi_us is not None:
+            if e_raw <= win_lo_us or s_raw >= win_hi_us:
+                continue
+            s_c = max(s_raw, win_lo_us)
+            e_c = min(e_raw, win_hi_us)
+        else:
+            s_c, e_c = s_raw, e_raw
+        if e_c <= s_c:
+            continue
+
+        in_window_sync_count += 1
+        ev_dev_raw = ev.get("device_id")
+        r_devs = devs_by_rank.get(r, set())
+        if ev_dev_raw is not None:
+            target_dev: int | None = int(ev_dev_raw)
+            resolved = True
+        elif len(r_devs) == 1:
+            target_dev = next(iter(r_devs))
+            resolved = True
+        else:
+            target_dev = None
+            resolved = False
+
+        if not resolved:
+            unresolved_count += 1
+            continue
+
+        rd = (r, target_dev)
+        rd_gaps = gaps_by_rd.get(rd)
+        if not rd_gaps:
+            continue
+        rd_gap_ends = gap_ends_by_rd[rd]
+        sync_tid = str(ev["host_tid"]) if ev.get("host_tid") is not None else None
+        api_name = str(ev.get("api", "cudaStreamSynchronize"))
+
+        ev_direct_us = 0.0
+        ev_drain_us = 0.0
+        ev_matched = False
+
+        idx = bisect.bisect_right(rd_gap_ends, s_c)
+        while idx < len(rd_gaps) and rd_gaps[idx][0] < e_c:
+            gs, ge, raw_gs, raw_ge, rtids, rlaunch = rd_gaps[idx]
+            # Thread guard: if both sync_tid and resuming kernel tids are known, require a match.
+            if sync_tid is not None and rtids and sync_tid not in rtids:
+                idx += 1
+                continue
+            ov_s = max(s_c, gs)
+            ov_e = min(e_c, ge)
+            if ov_e > ov_s:
+                rem_d = _subtract_intervals([(ov_s, ov_e)], claimed_direct_by_rd[rd])
+                # Drain+refill: sync was already blocking as GPU drained into gap and unblocked inside gap,
+                # with resuming kernel launched at/after sync start.
+                if s_raw <= raw_gs + 2.0 and e_raw <= raw_ge + 1e-6 and (rlaunch is None or rlaunch >= s_raw - 5.0):
+                    dr_iv = [(max(s_c, gs), ge)]
+                else:
+                    dr_iv = [(ov_s, ov_e)]
+                rem_r = _subtract_intervals(dr_iv, claimed_drain_by_rd[rd])
+
+                d_add = sum(b - a for a, b in rem_d)
+                r_add = sum(b - a for a, b in rem_r)
+                if d_add > 0.0:
+                    claimed_direct_by_rd[rd] = _merge_intervals(claimed_direct_by_rd[rd] + rem_d)
+                    ev_direct_us += d_add
+                    ev_matched = True
+                if r_add > 0.0:
+                    claimed_drain_by_rd[rd] = _merge_intervals(claimed_drain_by_rd[rd] + rem_r)
+                    ev_drain_us += r_add
+                    ev_matched = True
+            idx += 1
+
+        if not ev_matched:
+            continue
+
+        bubble_sync_count += 1
+        arec = api_acc.get(api_name)
+        if arec is None:
+            arec = {"api": api_name, "direct_us": 0.0, "drain_us": 0.0, "count": 0}
+            api_acc[api_name] = arec
+        arec["direct_us"] += ev_direct_us
+        arec["drain_us"] += ev_drain_us
+        arec["count"] += 1
+
+        tid_index = cpu_index_by_rank.get(r)
+        op_name: str | None = None
+        if tid_index is not None:
+            cause = _attribute_gap_to_innermost_cpu_op(s_c, e_c, tid_index, sync_tid)
+            if cause is not None:
+                op_name = cause[0]
+                attributed_direct_us += ev_direct_us
+                attributed_drain_us += ev_drain_us
+                orec = op_acc.get(op_name)
+                if orec is None:
+                    orec = {
+                        "op": op_name[:120],
+                        "cat": cause[1],
+                        "direct_us": 0.0,
+                        "drain_us": 0.0,
+                        "count": 0,
+                        "max_drain_us": 0.0,
+                        "ranks": set(),
+                    }
+                    op_acc[op_name] = orec
+                orec["direct_us"] += ev_direct_us
+                orec["drain_us"] += ev_drain_us
+                orec["count"] += 1
+                if ev_drain_us > orec["max_drain_us"]:
+                    orec["max_drain_us"] = ev_drain_us
+                orec["ranks"].add(r)
+
+        top_bubbles.append(
+            {
+                "rank": r,
+                "device_id": target_dev,
+                "api": api_name,
+                "cpu_op": op_name[:120] if op_name is not None else None,
+                "start_ms": round(s_c / 1e3, 3),
+                "sync_dur_ms": round((e_c - s_c) / 1e3, 3),
+                "bubble_ms": round(ev_direct_us / 1e3, 3),
+                "drain_bubble_ms": round(ev_drain_us / 1e3, 3),
+            }
+        )
+
+    sync_bubble_us = sum(sum(b - a for a, b in ivs) for ivs in claimed_direct_by_rd.values())
+    sync_drain_us = sum(sum(b - a for a, b in ivs) for ivs in claimed_drain_by_rd.values())
+    # Clamp strictly against floating-point epsilon so invariants hold mathematically.
+    sync_drain_us = min(sync_drain_us, gpu_idle_us)
+    sync_bubble_us = min(sync_bubble_us, sync_drain_us)
+
+    limit = max(0, int(top_k))
+    by_cpu_op = [
+        {
+            "op": rec["op"],
+            "cat": rec["cat"],
+            "bubble_ms": round(rec["direct_us"] / 1e3, 3),
+            "drain_bubble_ms": round(rec["drain_us"] / 1e3, 3),
+            "count": int(rec["count"]),
+            "max_drain_ms": round(rec["max_drain_us"] / 1e3, 3),
+            "ranks": sorted(rec["ranks"]),
+        }
+        for rec in sorted(op_acc.values(), key=lambda x: (x["drain_us"], x["direct_us"], x["op"]), reverse=True)[:limit]
+    ]
+    by_api = [
+        {
+            "api": rec["api"],
+            "bubble_ms": round(rec["direct_us"] / 1e3, 3),
+            "drain_bubble_ms": round(rec["drain_us"] / 1e3, 3),
+            "count": int(rec["count"]),
+        }
+        for rec in sorted(api_acc.values(), key=lambda x: (x["drain_us"], x["direct_us"]), reverse=True)
+    ]
+    top_bubbles.sort(key=lambda x: (x["drain_bubble_ms"], x["bubble_ms"]), reverse=True)
+
+    return {
+        "applicable": True,
+        "gpu_idle_ms": round(gpu_idle_us / 1e3, 3),
+        "total_stream_sync_count": in_window_sync_count,
+        "bubble_sync_count": bubble_sync_count,
+        "unresolved_sync_bubble_count": unresolved_count,
+        "sync_bubble_ms": round(sync_bubble_us / 1e3, 3),
+        "sync_drain_bubble_ms": round(sync_drain_us / 1e3, 3),
+        "attributed_bubble_ms": round(min(attributed_direct_us, sync_bubble_us) / 1e3, 3),
+        "attributed_drain_bubble_ms": round(min(attributed_drain_us, sync_drain_us) / 1e3, 3),
+        "by_cpu_op": by_cpu_op,
+        "by_api": by_api,
+        "top_bubbles": top_bubbles[:limit],
+    }
+
+
+# ---------- Unified observation bundle ----------
+
+def observe(
+    inst: ExecutionInstance,
+    *,
+    window_s: tuple[float, float] | None = None,
+) -> dict[str, Any]:
+    """Run all read-only MGraph observation passes and return a unified dict report.
+
+    When ``window_s`` was already applied at load time (e.g. ``load_nsys_sqlite``),
+    per-pass window clipping is skipped to avoid double-shifting relative coordinates.
+    """
+    applied_at_load = inst.metadata.get("window_s_applied")
+    eff_window_s = None if applied_at_load is not None else window_s
+    summary_window = (
+        list(applied_at_load)
+        if applied_at_load is not None
+        else ([float(window_s[0]), float(window_s[1])] if window_s is not None else None)
+    )
+
+    cp = critical_path(inst)
+    cp_ids = set(cp.get("path_node_ids", ()))
+    summary: dict[str, Any] = {
+        "source_kind": inst.metadata.get("source_kind", "unknown"),
+        "trace_path": inst.metadata.get("trace_path", ""),
+        "ranks": sorted({n.rank for n in inst.nodes.values()} | {k.rank for k in inst.kernels}),
+        "op_nodes": len(inst.nodes),
+        "edges": len(inst.edges),
+        "kernel_events": len(inst.kernels),
+        "step_span_ms": round(inst.step_span_us() / 1e3, 3),
+        "unresolved_nodes": len(inst.unresolved_nodes),
+        "flags": dict(inst.flags),
+    }
+    if summary_window is not None:
+        summary["window_s"] = summary_window
+
+    return {
+        "summary": summary,
+        "pipeline_bubbles": pipeline_bubbles(inst),
+        "critical_path": cp,
+        "comm_overlap": comm_overlap(inst),
+        "host_submission_stalls": host_submission_stalls(inst, window_s=eff_window_s),
+        "device_sync_serialization": device_sync_serialization(inst),
+        "dma_window_analysis": dma_window_analysis(inst, window_s=eff_window_s),
+        "kernel_hotspots": kernel_hotspot_summary(inst, window_s=eff_window_s, cp_node_ids=cp_ids),
+        "sync_bubbles": sync_bubble_analysis(inst, window_s=eff_window_s),
+        "load_duration": load_duration_correlation(inst),
+    }
+
+
+def _safe_float(d: Any, *keys: str) -> float | None:
+    cur = d
+    for k in keys:
+        if not isinstance(cur, dict) or k not in cur:
+            return None
+        cur = cur[k]
+    if cur is None:
+        return None
+    try:
+        return float(cur)
+    except (TypeError, ValueError):
+        return None
+
+
+def _metric_delta(base_val: float | None, cand_val: float | None) -> dict[str, float | None]:
+    if base_val is None or cand_val is None:
+        return {"base": base_val, "cand": cand_val, "delta": None, "delta_pct": None}
+    delta = cand_val - base_val
+    pct = (100.0 * delta / base_val) if base_val != 0.0 else None
+    return {
+        "base": round(base_val, 3),
+        "cand": round(cand_val, 3),
+        "delta": round(delta, 3),
+        "delta_pct": round(pct, 2) if pct is not None else None,
+    }
+
+
+def compare_observations(base_obs: dict[str, Any], cand_obs: dict[str, Any]) -> dict[str, Any]:
+    """Compare two ``observe()`` reports (baseline vs candidate) with graceful handling of optional fields."""
+    base_obs = base_obs if isinstance(base_obs, dict) else {}
+    cand_obs = cand_obs if isinstance(cand_obs, dict) else {}
+
+    base_sum = base_obs.get("summary") or {}
+    cand_sum = cand_obs.get("summary") or {}
+    base_ranks = base_sum.get("ranks") if isinstance(base_sum.get("ranks"), list) else []
+    cand_ranks = cand_sum.get("ranks") if isinstance(cand_sum.get("ranks"), list) else []
+
+    metrics = {
+        "step_span_ms": _metric_delta(
+            _safe_float(base_obs, "summary", "step_span_ms"),
+            _safe_float(cand_obs, "summary", "step_span_ms"),
+        ),
+        "critical_path_ms": _metric_delta(
+            _safe_float(base_obs, "critical_path", "path_length_ms"),
+            _safe_float(cand_obs, "critical_path", "path_length_ms"),
+        ),
+        "gap_and_skew_ms": _metric_delta(
+            _safe_float(base_obs, "critical_path", "gap_and_skew_ms"),
+            _safe_float(cand_obs, "critical_path", "gap_and_skew_ms"),
+        ),
+        "exposed_comm_ms": _metric_delta(
+            _safe_float(base_obs, "comm_overlap", "total_exposed_comm_ms"),
+            _safe_float(cand_obs, "comm_overlap", "total_exposed_comm_ms"),
+        ),
+        "exposed_memcpy_ms": _metric_delta(
+            _safe_float(base_obs, "comm_overlap", "total_exposed_memcpy_ms"),
+            _safe_float(cand_obs, "comm_overlap", "total_exposed_memcpy_ms"),
+        ),
+        "gpu_idle_ms": _metric_delta(
+            _safe_float(base_obs, "host_submission_stalls", "gpu_idle_ms"),
+            _safe_float(cand_obs, "host_submission_stalls", "gpu_idle_ms"),
+        ),
+        "host_submission_stall_ms": _metric_delta(
+            _safe_float(base_obs, "host_submission_stalls", "host_submission_stall_ms"),
+            _safe_float(cand_obs, "host_submission_stalls", "host_submission_stall_ms"),
+        ),
+        "cpu_attributed_idle_ms": _metric_delta(
+            _safe_float(base_obs, "host_submission_stalls", "cpu_attributed_idle_ms"),
+            _safe_float(cand_obs, "host_submission_stalls", "cpu_attributed_idle_ms"),
+        ),
+        "serialized_async_ms": _metric_delta(
+            _safe_float(base_obs, "device_sync_serialization", "serialized_async_ms"),
+            _safe_float(cand_obs, "device_sync_serialization", "serialized_async_ms"),
+        ),
+        "bidir_dma_overlap_ms": _metric_delta(
+            _safe_float(base_obs, "dma_window_analysis", "bidir_dma_overlap_ms"),
+            _safe_float(cand_obs, "dma_window_analysis", "bidir_dma_overlap_ms"),
+        ),
+        "d2h_hol_blocked_ms": _metric_delta(
+            _safe_float(base_obs, "dma_window_analysis", "hol_blocked_ms"),
+            _safe_float(cand_obs, "dma_window_analysis", "hol_blocked_ms"),
+        ),
+        "sync_bubble_ms": _metric_delta(
+            _safe_float(base_obs, "sync_bubbles", "sync_bubble_ms"),
+            _safe_float(cand_obs, "sync_bubbles", "sync_bubble_ms"),
+        ),
+        "sync_drain_bubble_ms": _metric_delta(
+            _safe_float(base_obs, "sync_bubbles", "sync_drain_bubble_ms"),
+            _safe_float(cand_obs, "sync_bubbles", "sync_drain_bubble_ms"),
+        ),
+    }
+
+    # Critical-path op-kind deltas
+    b_kinds = (base_obs.get("critical_path") or {}).get("kind_shares") or {}
+    c_kinds = (cand_obs.get("critical_path") or {}).get("kind_shares") or {}
+    kind_deltas: list[dict[str, Any]] = []
+    if isinstance(b_kinds, dict) and isinstance(c_kinds, dict):
+        for k in sorted(set(b_kinds) | set(c_kinds)):
+            bv = _safe_float(b_kinds.get(k), "total_ms")
+            cv = _safe_float(c_kinds.get(k), "total_ms")
+            bv0 = bv if bv is not None else 0.0
+            cv0 = cv if cv is not None else 0.0
+            d = cv0 - bv0
+            pct = (100.0 * d / bv0) if bv0 != 0.0 else None
+            kind_deltas.append(
+                {
+                    "kind": k,
+                    "base_ms": round(bv0, 3) if bv is not None else None,
+                    "cand_ms": round(cv0, 3) if cv is not None else None,
+                    "delta_ms": round(d, 3),
+                    "delta_pct": round(pct, 2) if pct is not None else None,
+                }
+            )
+        kind_deltas.sort(key=lambda row: abs(row["delta_ms"]), reverse=True)
+
+    # Process-group collective deltas (gracefully empty when either side lacks comm_by_pg)
+    b_pgs = (base_obs.get("comm_overlap") or {}).get("comm_by_pg") or {}
+    c_pgs = (cand_obs.get("comm_overlap") or {}).get("comm_by_pg") or {}
+    comm_pg_deltas: list[dict[str, Any]] = []
+    if isinstance(b_pgs, dict) and isinstance(c_pgs, dict) and (b_pgs or c_pgs):
+        for pg in sorted(set(b_pgs) | set(c_pgs)):
+            br = _safe_float(b_pgs.get(pg), "raw_per_rank_ms")
+            cr = _safe_float(c_pgs.get(pg), "raw_per_rank_ms")
+            bw = _safe_float(b_pgs.get(pg), "barrier_wait_per_rank_ms")
+            cw = _safe_float(c_pgs.get(pg), "barrier_wait_per_rank_ms")
+            comm_pg_deltas.append(
+                {
+                    "pg": pg,
+                    "base_raw_ms": round(br, 3) if br is not None else None,
+                    "cand_raw_ms": round(cr, 3) if cr is not None else None,
+                    "delta_raw_ms": round(cr - br, 3) if (br is not None and cr is not None) else None,
+                    "base_wait_ms": round(bw, 3) if bw is not None else None,
+                    "cand_wait_ms": round(cw, 3) if cw is not None else None,
+                    "delta_wait_ms": round(cw - bw, 3) if (bw is not None and cw is not None) else None,
+                }
+            )
+        comm_pg_deltas.sort(
+            key=lambda row: abs(row["delta_raw_ms"]) if row["delta_raw_ms"] is not None else -1.0,
+            reverse=True,
+        )
+
+    # Kernel-level hotspot deltas (gracefully empty when kernel_hotspots absent)
+    b_klist = (base_obs.get("kernel_hotspots") or {}).get("hotspots") or []
+    c_klist = (cand_obs.get("kernel_hotspots") or {}).get("hotspots") or []
+    b_kmap = {row["name"]: row for row in b_klist if isinstance(row, dict) and "name" in row}
+    c_kmap = {row["name"]: row for row in c_klist if isinstance(row, dict) and "name" in row}
+    kernel_deltas: list[dict[str, Any]] = []
+    if b_kmap or c_kmap:
+        for kname in sorted(set(b_kmap) | set(c_kmap)):
+            br = _safe_float(b_kmap.get(kname), "per_rank_ms")
+            cr = _safe_float(c_kmap.get(kname), "per_rank_ms")
+            br0 = br if br is not None else 0.0
+            cr0 = cr if cr is not None else 0.0
+            d = cr0 - br0
+            pct = (100.0 * d / br0) if br0 != 0.0 else None
+            cat = (c_kmap.get(kname) or b_kmap.get(kname) or {}).get("category", "Other")
+            kernel_deltas.append(
+                {
+                    "name": kname,
+                    "category": cat,
+                    "base_ms": round(br0, 3) if br is not None else None,
+                    "cand_ms": round(cr0, 3) if cr is not None else None,
+                    "delta_ms": round(d, 3),
+                    "delta_pct": round(pct, 2) if pct is not None else None,
+                }
+            )
+        kernel_deltas.sort(key=lambda row: abs(row["delta_ms"]), reverse=True)
+
+    return {
+        "baseline": {
+            "source_kind": base_sum.get("source_kind"),
+            "trace_path": base_sum.get("trace_path"),
+            "rank_count": len(base_ranks),
+        },
+        "candidate": {
+            "source_kind": cand_sum.get("source_kind"),
+            "trace_path": cand_sum.get("trace_path"),
+            "rank_count": len(cand_ranks),
+        },
+        "metrics": metrics,
+        "kind_deltas": kind_deltas,
+        "comm_pg_deltas": comm_pg_deltas,
+        "kernel_deltas": kernel_deltas,
+    }

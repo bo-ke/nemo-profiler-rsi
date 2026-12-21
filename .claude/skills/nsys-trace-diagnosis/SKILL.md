@@ -62,9 +62,30 @@ profiler_rsi analyze attribute <trace.sqlite> --kernel CatArrayBatchedCopy --top
 | **`CatArrayBatchedCopy` 耗时数百 ms** | `torch.cat` 拼接多个非连续或高频小切片张量 | 用 `attribute --kernel CatArrayBatchedCopy` 查调用点，能 `view/reshape` 或融合进上游/下游 kernel 则消除拷贝 |
 | **单卡/多卡出现随机 200–800 ms 抖动气泡** | `mem-alloc-retires > 0`（显存触顶触发缓存池同步整理）或 MoE 路由严重倾斜导致 straggler | 查日志 `mem-alloc-retires`；多 rank session 用 `profiler_rsi analyze --all <session-dir>` 生成 `.rsi-analysis.json`（含 `traceshot.imbalance`）或在 `profiler_rsi view` 中查看跨 rank imbalance |
 
-## 5. 优化前后量化复盘
+## 5. MGraph 离线依赖图深度诊断与 What-If 仿真（多卡 Chrome Trace / SQLite）
 
-每完成一轮重大改动，重新抓同一步数的 `.nsys-rep`，对比优化前后四项核心指标：
+当传统单卡扁平统计看不清 **“通信慢 vs 等慢卡（$w_p$ vs $c_p$）”**、**跨流 `cudaDeviceSynchronize` 击穿异步拷贝**、**单 FIFO D2H 队头阻塞（HoL）**、**`.item()` 微气泡**，或想在改代码前先估算关键路径净收益时，直接用 `profiler_rsi mgraph`（纯 stdlib，支持多卡 `rank-*.json.gz` 目录和 `.sqlite`）：
+
+```bash
+# 1. 全套图观测（关键路径 + Tukey 异常 + 多 PG w_p/c_p + 同步击穿 + DMA/HoL + 核级热点 + sync 微气泡）
+profiler_rsi mgraph analyze <trace_dir_or_sqlite> [--window LO_S HI_S] [--json]
+
+# 2. 多卡慢卡根因回溯（Alg.3 跳过 barrier 等待者，定位源头慢机与 2x2 故障分类）
+profiler_rsi mgraph diagnose <multi_rank_chrome_dir> [--tau-ms 0.1 --theta-ms 2.0]
+
+# 3. 改代码前保间隙 What-If 仿真（强制 <=0.1% 自洽校验，过滤非关键路径伪收益）
+profiler_rsi mgraph simulate <trace> --kernel-pattern '_gqa_bwd_dkv' --factor 0.62
+profiler_rsi mgraph simulate <trace> --hide Memcpy_HtoD,Memcpy_DtoH=0.8
+
+# 4. 优化前后结构化对比（自动输出关键路径、PG w_p/c_p、Top Kernel、同步/DMA 指标 delta）
+profiler_rsi mgraph compare <baseline_trace_or_dir> <candidate_trace_or_dir> [--window LO_S HI_S]
+```
+
+> 关键判读口诀：先看 `comm_by_pg` 的 `wait (w_p)` vs `body (c_p)` 占比——`wait` 占主导先治慢卡/上游负载不均，`body` 暴露占主导再调通信；再看 `device_sync_serialization`、`dma_window_analysis`（HoL 与 DMA-free 计算窗口）和 `sync_bubbles`（`.item()` / `nonzero` 同步气泡），往往能挖出零风险高收益的隐藏串行化瓶颈。
+
+## 6. 优化前后量化复盘
+
+每完成一轮重大改动，重新抓同一步数的 `.nsys-rep` 或多卡 PyTorch Chrome trace，可用 `profiler_rsi mgraph compare` 一键对比，重点核验四项核心指标：
 1. `span_s`（单步墙钟）、`busy_s`（活跃计算）、`idle_s`（气泡）；
 2. `exposed_s`（暴露通信）；
 3. 目标算子的绝对耗时（ms）是否如期下降，以及是否引入了新的次生热点（例如多流 offload 引发 alloc retry 或拷贝膨胀）。
