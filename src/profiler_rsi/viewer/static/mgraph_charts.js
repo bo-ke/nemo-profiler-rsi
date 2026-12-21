@@ -108,8 +108,10 @@
 
   function showTip(ev, html) {
     const tip = getTip();
+    tip.dataset.owner = "mgraph";
     tip.innerHTML = html;
     tip.hidden = false;
+    tip.style.display = "block";
     const pad = 14;
     const vw = window.innerWidth;
     const vh = window.innerHeight;
@@ -124,7 +126,11 @@
 
   function hideTip() {
     const tip = document.getElementById("tip");
-    if (tip) tip.hidden = true;
+    if (tip) {
+      delete tip.dataset.owner;
+      tip.hidden = true;
+      tip.style.display = "none";
+    }
   }
 
   function bindTip(node, htmlFn) {

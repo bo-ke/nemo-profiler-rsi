@@ -1903,6 +1903,92 @@ class TestMGraphCore(unittest.TestCase):
             self.assertEqual(len(raw_gemms), 1)
             self.assertAlmostEqual(raw_gemms[0]["ts"], 0.0, places=2)
 
+    def test_view_mgraph_api_and_chrome_cache_adapter(self):
+        """cache.py & compare.py support Chrome/.mgraph.json non-blockingly, and view.py serves MGraph APIs."""
+        from profiler_rsi import cache as top_cache
+        from profiler_rsi import compare as top_compare
+        from profiler_rsi.mgraph import cache as mcache
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            tr = root / "rank-0.json"
+            tr.write_text(
+                json.dumps(
+                    {
+                        "baseTimeNanoseconds": 1_000_000_000,
+                        "traceEvents": [
+                            {"ph": "X", "cat": "kernel", "name": "gqa_bwd_dkv_kernel", "ts": 1000.0, "dur": 4000.0, "pid": 0, "tid": 7, "args": {"device": 0, "stream": 7}},
+                            {"ph": "X", "cat": "kernel", "name": "ncclDevKernel_SendRecv", "ts": 5500.0, "dur": 1500.0, "pid": 0, "tid": 8, "args": {"device": 0, "stream": 8}},
+                        ],
+                    }
+                ),
+                encoding="utf-8",
+            )
+            manifest = root / "manifest.json"
+            manifest.write_text(
+                json.dumps(
+                    {
+                        "title": "Qwen4 Test Ladder",
+                        "baseline": "qwen4_base",
+                        "strategies": [
+                            {
+                                "id": "qwen4_base",
+                                "label": "Qwen4 Baseline",
+                                "trace": "rank-0.json",
+                                "config": {"model": "qwen4"},
+                                "perf": {"mfu": 0.337},
+                            }
+                        ],
+                    }
+                ),
+                encoding="utf-8",
+            )
+
+            # 1. Before .mgraph.json cache exists, compare.library must NOT block or crash
+            lib0 = top_compare.library(top_compare.load_manifest(manifest), root)
+            self.assertEqual(len(lib0["strategies"]), 1)
+            self.assertTrue(lib0["strategies"][0]["analysis"]["mgraph_uncached"])
+            self.assertFalse(lib0["strategies"][0]["has_mgraph"])
+
+            # 2. Build .mgraph.json cache via top_cache.analyze_all and re-verify compare.library
+            an = top_cache.analyze_all(tr)
+            self.assertEqual(an["source_engine"], "mgraph")
+            self.assertTrue(mcache.default_cache_path(tr).is_file())
+            lib1 = top_compare.library(top_compare.load_manifest(manifest), root)
+            rec = lib1["strategies"][0]
+            self.assertTrue(rec["has_mgraph"])
+            self.assertGreater(rec["analysis"]["launches"], 0)
+            self.assertIn("budget", rec["analysis"])
+
+            # 3. Verify Starlette view.py MGraph endpoints when view extras are installed
+            try:
+                from starlette.testclient import TestClient
+                from profiler_rsi import view as rsi_view
+            except ImportError:
+                return
+
+            app = rsi_view.build_app(root, "http://127.0.0.1:8351", "", manifest)
+            client = TestClient(app)
+            r_list = client.get("/api/mgraph/list")
+            self.assertEqual(r_list.status_code, 200)
+            items = r_list.json()["items"]
+            self.assertTrue(any(it["rel_path"] == "rank-0.json" and it["has_cache"] for it in items))
+
+            r_data = client.get("/api/mgraph/data", params={"path": "rank-0.json"})
+            self.assertEqual(r_data.status_code, 200)
+            d = r_data.json()
+            self.assertEqual(d["status"], "ok")
+            self.assertTrue(d["cached"])
+            self.assertEqual(d["payload"]["schema_version"], mcache.SCHEMA_VERSION)
+
+            r_cmp = client.get("/api/mgraph/compare", params={"base": "rank-0.json", "cand": "rank-0.json"})
+            self.assertEqual(r_cmp.status_code, 200)
+            self.assertEqual(r_cmp.json()["payload"]["compare"]["metrics"]["step_span_ms"]["delta"], 0.0)
+
+            r_rep = client.get("/api/mgraph/report", params={"path": "rank-0.json"})
+            self.assertEqual(r_rep.status_code, 200)
+            self.assertIn("window.MGraphCharts", r_rep.text)
+
 
 if __name__ == "__main__":
     unittest.main()

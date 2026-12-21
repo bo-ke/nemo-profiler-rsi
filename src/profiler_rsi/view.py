@@ -20,11 +20,16 @@ from pathlib import Path
 
 import httpx
 from starlette.applications import Starlette
-from starlette.responses import FileResponse, JSONResponse, PlainTextResponse, Response
+from starlette.concurrency import run_in_threadpool
+from starlette.responses import FileResponse, HTMLResponse, JSONResponse, PlainTextResponse, Response
 from starlette.routing import Mount, Route
 from starlette.staticfiles import StaticFiles
 
 from profiler_rsi import compare
+from profiler_rsi.mgraph import cache as mgraph_cache
+from profiler_rsi.mgraph import cli as mgraph_cli
+from profiler_rsi.mgraph import passes as mgraph_passes
+from profiler_rsi.mgraph import report_html as mgraph_report
 
 # tracelight (the single-trace timeline UI) refuses to be framed: it sends
 # X-Frame-Options: DENY and CSP frame-ancestors 'none'. To embed its timeline in
@@ -113,6 +118,200 @@ async def tl_proxy(request):
                     headers=headers, media_type=r.headers.get("content-type"))
 
 
+def _discover_mgraph_items(base: Path, manifest_path: str) -> list[dict]:
+    """Discover ``.mgraph.json`` caches and supported traces under ``base`` + manifest."""
+    items: list[dict] = []
+    seen_rel: set[str] = set()
+
+    def _add_item(rel: str, label: str, target: Path, *, exp_id: str | None = None) -> None:
+        if rel in seen_rel:
+            return
+        seen_rel.add(rel)
+        cpath = target if mgraph_cache.is_cache_file(target) else mgraph_cache.default_cache_path(target)
+        has_cache = cpath.is_file()
+        meta = {"ranks": [], "span_ms": None, "source_kind": None, "has_what_if": False}
+        if has_cache:
+            try:
+                p = mgraph_cache.load_cache(cpath)
+                summ = (p.get("observe") or {}).get("summary") or {}
+                meta["ranks"] = summ.get("ranks") or []
+                meta["span_ms"] = summ.get("step_span_ms")
+                meta["source_kind"] = summ.get("source_kind")
+                meta["has_what_if"] = bool(p.get("what_if"))
+                if not label:
+                    label = p.get("title") or rel
+            except Exception:
+                has_cache = False
+        items.append({
+            "rel_path": rel,
+            "label": label or rel,
+            "exp_id": exp_id,
+            "has_cache": has_cache,
+            "ranks": meta["ranks"],
+            "rank_count": len(meta["ranks"]),
+            "span_ms": meta["span_ms"],
+            "source_kind": meta["source_kind"],
+            "has_what_if": meta["has_what_if"],
+        })
+
+    # 1. Manifest entries with traces
+    try:
+        m = compare.load_manifest(manifest_path)
+        for s in m.get("strategies", []):
+            tr = s.get("trace")
+            if not tr:
+                continue
+            tp = _safe_target(base, tr)
+            if tp is not None and (tp.exists() or mgraph_cache.default_cache_path(tp).is_file()):
+                _add_item(tr, s.get("label") or s["id"], tp, exp_id=s["id"])
+    except Exception:
+        pass
+
+    # 2. Auto-discover .mgraph.json caches & multi-rank Chrome trace dirs up to depth 4
+    def _walk(cur: Path, depth: int) -> None:
+        if depth > 4 or not cur.is_dir():
+            return
+        try:
+            entries = sorted(cur.iterdir())
+        except OSError:
+            return
+        # Directory-level .mgraph.json cache -> represent the directory itself
+        dir_cache = cur / mgraph_cache.DIR_CACHE_NAME
+        if dir_cache.is_file():
+            rel = str(cur.relative_to(base)) if cur != base else "."
+            _add_item(rel, f"{cur.name} (multi-rank)", cur)
+        for e in entries:
+            if e.is_file() and mgraph_cache.is_cache_file(e) and e.name != mgraph_cache.DIR_CACHE_NAME:
+                # Pair with raw trace if present, else expose the cache file directly
+                raw_name = e.name[: -len(mgraph_cache.CACHE_SUFFIX)]
+                raw_p = e.with_name(raw_name)
+                target = raw_p if raw_p.is_file() else e
+                rel = str(target.relative_to(base))
+                _add_item(rel, target.name, target)
+            elif e.is_file() and (e.name.endswith(".json.gz") or e.name.endswith(".sqlite")):
+                # Only surface top-level or standalone traces if no dir cache already covers them
+                if not dir_cache.is_file() or e.name == "rank-0.json.gz":
+                    rel = str(e.relative_to(base))
+                    _add_item(rel, e.name, e)
+            elif e.is_dir() and not e.name.startswith("."):
+                _walk(e, depth + 1)
+
+    _walk(base, 0)
+    # Prefer cached multi-rank items first
+    items.sort(key=lambda x: (not x["has_cache"], -x["rank_count"], x["rel_path"]))
+    return items
+
+
+def _resolve_mgraph_target(st, rel_path: str | None, exp_id: str | None) -> tuple[Path | None, str]:
+    if exp_id:
+        m = compare.load_manifest(st.manifest_path)
+        for s in m.get("strategies", []):
+            if s["id"] == exp_id and s.get("trace"):
+                rel_path = s["trace"]
+                break
+    if not rel_path:
+        return None, ""
+    target = _safe_target(st.base, rel_path)
+    return target, rel_path
+
+
+def _load_or_compute_mgraph(target: Path, *, compute: bool, what_if: bool) -> dict:
+    if mgraph_cache.is_cache_file(target):
+        return {"status": "ok", "cached": True, "payload": mgraph_cache.load_cache(target)}
+    cpath = mgraph_cache.default_cache_path(target)
+    if cpath.is_file() and not compute:
+        return {"status": "ok", "cached": True, "payload": mgraph_cache.load_cache(cpath)}
+    if not compute:
+        return {
+            "status": "uncached",
+            "path": str(target),
+            "hint": "Click 'Analyze' to build .mgraph.json cache (or run `profiler_rsi mgraph report` via CLI).",
+        }
+    inst = mgraph_cli.load_auto(target)
+    payload = mgraph_cache.build_cache_payload(
+        inst,
+        trace_path=target,
+        run_diagnose=True,
+        what_if_mode="on" if what_if else "auto",
+    )
+    try:
+        mgraph_cache.save_cache(payload, cpath)
+    except OSError:
+        pass
+    return {"status": "ok", "cached": False, "payload": payload}
+
+
+async def api_mgraph_list(request):
+    st = request.app.state
+    items = await run_in_threadpool(_discover_mgraph_items, st.base, st.manifest_path)
+    return JSONResponse({"root": str(st.base), "items": items})
+
+
+async def api_mgraph_data(request):
+    st = request.app.state
+    rel = request.query_params.get("path")
+    exp_id = request.query_params.get("exp")
+    compute = request.query_params.get("compute") in ("1", "true", "yes")
+    what_if = request.query_params.get("what_if") in ("1", "true", "yes")
+    target, resolved_rel = _resolve_mgraph_target(st, rel, exp_id)
+    if target is None or (not target.exists() and not mgraph_cache.default_cache_path(target).is_file()):
+        return JSONResponse({"error": f"trace not found: {resolved_rel or exp_id}"}, status_code=404)
+    try:
+        res = await run_in_threadpool(_load_or_compute_mgraph, target, compute=compute, what_if=what_if)
+    except Exception as e:
+        return JSONResponse({"error": f"{type(e).__name__}: {e}"}, status_code=500)
+    res["rel_path"] = resolved_rel
+    return JSONResponse(res)
+
+
+async def api_mgraph_compare(request):
+    st = request.app.state
+    b_rel = request.query_params.get("base")
+    c_rel = request.query_params.get("cand")
+    b_exp = request.query_params.get("base_exp")
+    c_exp = request.query_params.get("cand_exp")
+    b_target, b_name = _resolve_mgraph_target(st, b_rel, b_exp)
+    c_target, c_name = _resolve_mgraph_target(st, c_rel, c_exp)
+    if b_target is None or c_target is None:
+        return JSONResponse({"error": "both base and cand trace paths are required"}, status_code=400)
+    b_res = await run_in_threadpool(_load_or_compute_mgraph, b_target, compute=False, what_if=False)
+    c_res = await run_in_threadpool(_load_or_compute_mgraph, c_target, compute=False, what_if=False)
+    if b_res["status"] != "ok" or c_res["status"] != "ok":
+        return JSONResponse(
+            {
+                "status": "uncached",
+                "base_status": b_res["status"],
+                "cand_status": c_res["status"],
+                "hint": "Both traces need cached .mgraph.json first.",
+            }
+        )
+    payload = dict(c_res["payload"])
+    payload["compare"] = mgraph_passes.compare_observations(
+        b_res["payload"].get("observe") or {},
+        c_res["payload"].get("observe") or {},
+    )
+    payload["title"] = f"{Path(b_name).name} vs {Path(c_name).name}"
+    return JSONResponse({"status": "ok", "payload": payload})
+
+
+async def api_mgraph_report(request):
+    st = request.app.state
+    rel = request.query_params.get("path")
+    exp_id = request.query_params.get("exp")
+    target, resolved_rel = _resolve_mgraph_target(st, rel, exp_id)
+    if target is None:
+        return PlainTextResponse("not found", status_code=404)
+    res = await run_in_threadpool(_load_or_compute_mgraph, target, compute=False, what_if=False)
+    if res["status"] != "ok":
+        return PlainTextResponse("trace not analyzed yet; analyze first", status_code=409)
+    html_text = mgraph_report.render_html(res["payload"])
+    fname = f"{Path(resolved_rel).name or 'mgraph'}_report.html"
+    return HTMLResponse(
+        html_text,
+        headers={"Content-Disposition": f'attachment; filename="{fname}"'},
+    )
+
+
 async def download(request):
     base: Path = request.app.state.base
     target = _safe_target(base, request.query_params.get("path", ""))
@@ -132,6 +331,10 @@ def build_app(out_dir, public_base, tracelight_url, manifest_path) -> Starlette:
         Route("/api/exp/{id}", api_exp, methods=["GET"]),
         Route("/api/exp", api_add, methods=["POST"]),
         Route("/api/exp/{id}", api_remove, methods=["DELETE"]),
+        Route("/api/mgraph/list", api_mgraph_list),
+        Route("/api/mgraph/data", api_mgraph_data),
+        Route("/api/mgraph/compare", api_mgraph_compare),
+        Route("/api/mgraph/report", api_mgraph_report),
         Route("/download", download),
         Route("/tl/{path:path}", tl_proxy, methods=["GET"]),
         Mount("/static", app=StaticFiles(directory=str(_STATIC)), name="static"),

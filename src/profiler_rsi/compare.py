@@ -76,27 +76,71 @@ def save_manifest(path, manifest: dict) -> None:
 
 
 def _load_analysis(trace, base_dir: Path):
-    """Return the cached analysis dict for a trace, or {'_error':...}. Never raises."""
+    """Return the cached analysis dict for a trace, or {'_error':...}. Never raises.
+
+    For Chrome traces / MGraph directories, only reads an existing ``.mgraph.json`` cache
+    synchronously (returning ``{'_mgraph_uncached': True}`` otherwise) so ``/api/library``
+    never blocks for minutes parsing raw multi-rank JSON traces.
+    """
     if not trace:
         return None
     tp = base_dir / trace
     try:
         if tp.exists():
+            if cache._is_chrome_or_mgraph(tp):
+                from profiler_rsi.mgraph import cache as mgraph_cache
+
+                if mgraph_cache.is_cache_file(tp):
+                    return cache.mgraph_to_analysis_dict(mgraph_cache.load_cache(tp), tp.name)
+                mcp = mgraph_cache.default_cache_path(tp)
+                cached = mgraph_cache.is_cache_fresh(mcp, tp)
+                if cached is not None:
+                    return cache.mgraph_to_analysis_dict(cached, tp.name)
+                if mcp.is_file():
+                    return cache.mgraph_to_analysis_dict(mgraph_cache.load_cache(mcp), tp.name)
+                return {"_mgraph_uncached": True}
             return cache.analyze_all(tp)
         side = base_dir / (trace + ".rsi-analysis.json")
-        return json.loads(side.read_text())
+        if side.is_file():
+            return json.loads(side.read_text())
+        mside = base_dir / (trace + ".mgraph.json")
+        if mside.is_file():
+            from profiler_rsi.mgraph import cache as mgraph_cache
+
+            return cache.mgraph_to_analysis_dict(mgraph_cache.load_cache(mside), Path(trace).name)
+        return None
     except Exception as e:
         return {"_error": f"{type(e).__name__}: {e}"}
+
+
+def _has_mgraph_cache(trace, base_dir: Path) -> bool:
+    if not trace:
+        return False
+    from profiler_rsi.mgraph import cache as mgraph_cache
+
+    tp = base_dir / trace
+    if mgraph_cache.is_cache_file(tp):
+        return tp.is_file()
+    if tp.exists():
+        return mgraph_cache.default_cache_path(tp).is_file()
+    return (base_dir / (trace + ".mgraph.json")).is_file()
 
 
 def _merge_one(s: dict, base_dir: Path, with_kernels: bool) -> dict:
     """Merge a manifest strategy entry with its measured analysis → one record."""
     rec = {"id": s["id"], "label": s.get("label", s["id"]), "sub": s.get("sub", ""),
            "order": s.get("order", 0), "config": s.get("config", {}), "perf": s.get("perf", {}),
-           "trace": s.get("trace"), "has_trace": False, "flags": [], "analysis": None}
+           "trace": s.get("trace"), "has_trace": False,
+           "has_mgraph": _has_mgraph_cache(s.get("trace"), base_dir),
+           "flags": [], "analysis": None}
     a = _load_analysis(s.get("trace"), base_dir)
     if a is None:
         rec["flags"].append("无 trace")
+        return rec
+    if a.get("_mgraph_uncached"):
+        rec["has_trace"] = True
+        rec["flags"].append("待 MGraph 分析")
+        rec["analysis"] = {"mgraph_uncached": True}
         return rec
     if a.get("_error"):
         rec["flags"].append("trace 读取失败")
@@ -130,7 +174,7 @@ def _merge_one(s: dict, base_dir: Path, with_kernels: bool) -> dict:
     if with_kernels:
         an["top_kernels"] = [
             {"name": x["name"], "count": x["count"], "avg_us": x.get("avg_us", 0),
-             "time_pct": x["time_pct"], "cat": _classify_name(x["name"])}
+             "time_pct": x["time_pct"], "cat": x.get("category") or _classify_name(x["name"])}
             for x in (k.get("by_time") or [])[:TOP_KERNELS]]
     rec["analysis"] = an
     if (ov.get("idle_pct") or 0) >= 35:

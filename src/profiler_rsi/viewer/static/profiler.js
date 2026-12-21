@@ -74,11 +74,16 @@ function telemetry(extra){
 }
 
 /* ── router ────────────────────────────────────────────────── */
+function setBusy(on){ const b=$('#busy'); if(b) b.classList.toggle('on', !!on); }
 async function route(){
   META=await api('/api/meta');
   const h=location.hash||'#/';
+  const navLib=$('#nav-lib'), navMg=$('#nav-mgraph');
+  if(navLib) navLib.classList.toggle('active', !h.startsWith('#/mgraph'));
+  if(navMg) navMg.classList.toggle('active', h.startsWith('#/mgraph'));
   try{
-    if(h.startsWith('#/compare')) await renderCompare(new URLSearchParams(h.split('?')[1]||''));
+    if(h.startsWith('#/mgraph')) await renderMGraph(new URLSearchParams(h.split('?')[1]||''));
+    else if(h.startsWith('#/compare')) await renderCompare(new URLSearchParams(h.split('?')[1]||''));
     else if(h.startsWith('#/exp/')) await renderProfile(decodeURIComponent(h.slice(6)));
     else await renderLibrary();
   }catch(e){ view().innerHTML=`<div class=card><div class=empty>加载失败: ${esc(e.message)}</div></div>`; }
@@ -243,7 +248,8 @@ async function renderCompare(q){
     cf+=`</tr>`; }
   cf+=`</tbody></table>`;
   view().innerHTML=`<div class=nav><a class=ghost data-go="#/">← 实验库</a>
-      <span class=t>对比 ${S.length} 个实验</span><span class=sub>基准 = ${esc(base)} · 点列头切换基准</span></div>
+      <span class=t>对比 ${S.length} 个实验</span><span class=sub>基准 = ${esc(base)} · 点列头切换基准</span><span class=grow></span>
+      ${S.length>=2&&S[0].has_mgraph&&S[1].has_mgraph?`<a class=primary data-go="#/mgraph?base=${encodeURIComponent(S[0].trace)}&cand=${encodeURIComponent(S[1].trace)}">MGraph 因果对比瀑布图 →</a>`:''}</div>
     <div class=card><div class=head><h2>核心指标 · 值 + Δ vs 基准</h2></div><div class=scroll style="max-height:none">${mx}</div></div>
     <div class=card><div class=head><h2>墙钟预算对比 · idle / 计算 / 通信（100% = 各自 span）</h2><span class=grow></span><span class="meta dim">每条归一到自己的 span，比的是占比不是绝对墙钟</span></div>
       ${budgetLegend(budMax)}<div class=catwrap>${budrows}</div></div>
@@ -298,9 +304,13 @@ async function renderProfile(id){
     :`<div class=card><div class=empty>这条实验还没有 trace 实测的算子分析</div></div>`;
   view().innerHTML=`<div class=nav><a class=ghost data-go="#/">← 实验库</a>
       <span class=t>${esc(s.label)}</span><span class=sub>${esc(s.sub||'')}</span><span class=grow></span>
-      ${tl?'':'<span class="pill pill-warn">无 trace</span>'}</div>
+      ${s.trace?`<a class=primary data-go="#/mgraph?path=${encodeURIComponent(s.trace)}">全屏 MGraph 诊断 →</a>`:''}
+      ${tl?'':'<span class="pill pill-warn">无 tracelight</span>'}</div>
     <div class=stats>${tiles}</div>
     ${budget}
+    ${s.trace?`<div class=card id=exp-mgraph-card><div class=head><h2>MGraph 依赖图因果诊断</h2><span class=grow></span>
+        <span class="meta dim" id=exp-mg-status>检查缓存…</span></div>
+        <div id=mg-host></div></div>`:''}
     <div class=card><div class=head><h2>时间线 · tracelight（内嵌）</h2><span class=grow></span>
         ${tl?`<a class=ghost target=_blank href="${tl}" style="padding:4px 10px;border-radius:5px">在新窗口打开 ↗</a>`:''}</div>
       ${tl?`<div class=tlbar><span class=path>${esc(s.trace)}</span></div>
@@ -309,10 +319,102 @@ async function renderProfile(id){
     ${opanalysis}
     <div class=card><div class=head><h2>配置参数</h2></div><div class=cfgrid>${cfgrid}</div></div>`;
   view().querySelectorAll('[data-go]').forEach(n=>n.onclick=()=>go(n.dataset.go));
+  if(s.trace && window.MGraphCharts){
+    loadMGraphInto($('#mg-host'), $('#exp-mg-status'), s.trace, null, false);
+  }
+}
+
+/* ── place: MGRAPH (native interactive diagnosis & compare) ── */
+async function loadMGraphInto(hostEl, statusEl, tracePath, compareBase, forceCompute, withWhatIf){
+  if(!hostEl) return;
+  setBusy(true);
+  if(statusEl) statusEl.textContent = forceCompute ? '计算 MGraph 图分析中（大 trace 需 1-2 分钟）…' : '加载缓存…';
+  try{
+    let res;
+    if(compareBase && compareBase !== tracePath){
+      res = await api(`/api/mgraph/compare?base=${encodeURIComponent(compareBase)}&cand=${encodeURIComponent(tracePath)}`);
+    } else {
+      const qs = new URLSearchParams({path: tracePath});
+      if(forceCompute) qs.set('compute', '1');
+      if(withWhatIf) qs.set('what_if', '1');
+      res = await api('/api/mgraph/data?' + qs.toString());
+    }
+    if(res.status === 'ok' && res.payload){
+      if(statusEl) statusEl.textContent = res.cached ? '已命中 .mgraph.json 缓存' : '已实时计算并写入缓存';
+      window.MGraphCharts.renderReport(hostEl, res.payload);
+    } else {
+      if(statusEl) statusEl.textContent = '尚未生成 .mgraph.json 缓存';
+      hostEl.innerHTML = `<div class=empty style="max-width:46em">
+        <div>${esc(res.hint||'该 trace 尚未生成 .mgraph.json 缓存。')}</div>
+        <div class=btns style="margin-top:12px;justify-content:center">
+          <button class=primary id=mg-run-now>立即运行 MGraph 分析并缓存</button>
+          <button id=mg-run-wf>运行分析 + What-If Presets</button>
+        </div></div>`;
+      const b1 = hostEl.querySelector('#mg-run-now');
+      const b2 = hostEl.querySelector('#mg-run-wf');
+      if(b1) b1.onclick = () => loadMGraphInto(hostEl, statusEl, tracePath, null, true, false);
+      if(b2) b2.onclick = () => loadMGraphInto(hostEl, statusEl, tracePath, null, true, true);
+    }
+  }catch(e){
+    if(statusEl) statusEl.textContent = '加载失败';
+    hostEl.innerHTML = `<div class=empty>MGraph 加载失败: ${esc(e.message)}</div>`;
+  }finally{
+    setBusy(false);
+  }
+}
+
+async function renderMGraph(q){
+  const listRes = await api('/api/mgraph/list');
+  const items = listRes.items || [];
+  let curPath = q.get('path') || q.get('cand') || (items[0] && items[0].rel_path) || '';
+  let basePath = q.get('base') || '';
+  telemetry(`<span>MGraph traces <b>${items.length}</b></span><span>cached <b>${items.filter(x=>x.has_cache).length}</b></span>`);
+
+  const optHtml = (sel, allowEmpty) => (allowEmpty ? '<option value="">（单次诊断，不对比）</option>' : '') +
+    items.map(it => {
+      const tag = it.has_cache ? `[${it.rank_count}r · ${it.span_ms!=null?it.span_ms.toFixed(0)+'ms':'cached'}]` : '[未缓存]';
+      return `<option value="${esc(it.rel_path)}" ${it.rel_path===sel?'selected':''}>${esc(it.label)} ${tag}</option>`;
+    }).join('');
+
+  view().innerHTML = `
+    <div class=card>
+      <div class=mg-bar>
+        <label>Trace <select id=mg-sel>${optHtml(curPath, false)}</select></label>
+        <label>A/B 对比基准 <select id=mg-base>${optHtml(basePath, true)}</select></label>
+        <span class=grow></span>
+        <button id=mg-recompute title="重新解析 trace 并刷新缓存">重算</button>
+        <button id=mg-whatif title="运行 What-If 仿真 presets（8 卡需 ~3 分钟）">跑 What-If</button>
+        <a class=primary id=mg-dl href="${curPath?`/api/mgraph/report?path=${encodeURIComponent(curPath)}`:'#'}" style="text-decoration:none">导出离线 HTML ↓</a>
+      </div>
+      <div class=telemetry style="border:0;padding:8px 0 0" id=mg-status-bar>
+        <span>root <b>${esc(listRes.root||'')}</b></span>
+        <span id=mg-status>就绪</span>
+      </div>
+    </div>
+    <div id=mg-host></div>`;
+
+  if(!items.length){
+    $('#mg-host').innerHTML = `<div class=card><div class=empty>在当前 <code>--dir</code> 目录下未发现 Chrome trace（<code>.json.gz</code>）、<code>.sqlite</code> 或 <code>.mgraph.json</code> 缓存。请先用 <code>profiler_rsi mgraph report</code> 分析或将 <code>--dir</code> 指向含 trace 的目录。</div></div>`;
+    return;
+  }
+
+  const selEl = $('#mg-sel'), baseEl = $('#mg-base'), stEl = $('#mg-status'), hostEl = $('#mg-host');
+  const syncRoute = () => {
+    const p = selEl.value, b = baseEl.value;
+    if(b && b !== p) go(`#/mgraph?base=${encodeURIComponent(b)}&cand=${encodeURIComponent(p)}`);
+    else go(`#/mgraph?path=${encodeURIComponent(p)}`);
+  };
+  selEl.onchange = syncRoute;
+  baseEl.onchange = syncRoute;
+  $('#mg-recompute').onclick = () => loadMGraphInto(hostEl, stEl, selEl.value, null, true, false);
+  $('#mg-whatif').onclick = () => loadMGraphInto(hostEl, stEl, selEl.value, null, true, true);
+
+  await loadMGraphInto(hostEl, stEl, curPath, basePath || null, false, false);
 }
 
 /* ── tooltip + chrome ──────────────────────────────────────── */
 document.addEventListener('mousemove',e=>{const t=e.target,tip=$('#tip');
+  if(!tip || tip.dataset.owner==='mgraph') return;
   if(t.classList&&t.classList.contains('seg')&&t.dataset.pct){
     tip.innerHTML=`<b>${esc(t.dataset.s||'')}</b><br>${esc(t.dataset.cat)}<br>${t.dataset.pct}% of GPU-active`;
     tip.style.display='block'; tip.style.left=Math.min(e.clientX+14,innerWidth-330)+'px'; tip.style.top=(e.clientY+16)+'px';}

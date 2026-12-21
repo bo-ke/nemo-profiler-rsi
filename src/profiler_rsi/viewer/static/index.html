@@ -7,6 +7,7 @@
 <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Cg fill='none' stroke='%233987e5' stroke-width='1.3'%3E%3Ccircle cx='8' cy='8' r='5.2'/%3E%3Cpath d='M8 .8v3.4M8 11.8v3.4M.8 8h3.4M11.8 8h3.4'/%3E%3C/g%3E%3C/svg%3E">
 <link rel="stylesheet" href="/static/base.css">
 <link rel="stylesheet" href="/static/profiler.css">
+<script defer src="/static/mgraph_charts.js"></script>
 <script defer src="/static/profiler.js"></script>
 </head>
 <body>
@@ -16,7 +17,11 @@
      stroke="var(--accent)" stroke-width="1.3"><circle cx="8" cy="8" r="5.2"/>
      <path d="M8 .8v3.4M8 11.8v3.4M.8 8h3.4M11.8 8h3.4"/></g></svg>
   <h1>profiler_rsi</h1>
-  <span class="meta dim trunc" id="rootmeta" style="max-width:52ch">loading…</span>
+  <nav class="topnav">
+    <a href="#/" id="nav-lib" class="ghost">实验库</a>
+    <a href="#/mgraph" id="nav-mgraph" class="ghost">MGraph 诊断</a>
+  </nav>
+  <span class="meta dim trunc" id="rootmeta" style="max-width:44ch">loading…</span>
   <span class="sep"></span>
   <button id="refresh" class="ghost" title="刷新 (r)">⟳</button>
   <button id="theme" class="ghost" title="明暗切换">◐</button>
