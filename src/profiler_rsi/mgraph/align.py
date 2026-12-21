@@ -875,7 +875,12 @@ def load_chrome_trace(
     inst.metadata["trace_path"] = parsed["path"]
     inst.metadata["source_kind"] = "chrome_trace"
     inst.metadata["rank_trace_paths"] = {rank: parsed["path"]}
-    inst.metadata["rank_ts_offset_us"] = {rank: -float(inst.metadata.get("trace_t0_us", 0.0))}
+    t0_val = float(inst.metadata.get("trace_t0_us", 0.0))
+    inst.metadata["rank_ts_offset_us"] = {rank: -t0_val}
+    if parsed["phase_ranges"]:
+        inst.metadata["phase_ranges_by_rank"] = {
+            rank: [(s - t0_val, e - t0_val, nm) for s, e, nm in parsed["phase_ranges"]]
+        }
     return inst
 
 
@@ -983,6 +988,7 @@ def load_chrome_traces(
     per_rank_comm_by_op: dict[int, dict[str, list[OpNode]]] = {r: defaultdict(list) for r in ranks}
     rank_trace_paths: dict[int, str] = {}
     rank_ts_offset_us: dict[int, float] = {}
+    phase_ranges_by_rank: dict[int, list[tuple[float, float, str]]] = {}
 
     for item in parsed_list:
         r = int(item["rank"])
@@ -992,6 +998,8 @@ def load_chrome_traces(
         t0_r = global_t0 if global_t0 is not None else min(k.start_us for k in raw_kernels)
         rank_trace_paths[r] = str(item["path"])
         rank_ts_offset_us[r] = float(item.get("clock_shift_us", 0.0)) - float(t0_r)
+        if item["phase_ranges"]:
+            phase_ranges_by_rank[r] = [(s - t0_r, e - t0_r, nm) for s, e, nm in item["phase_ranges"]]
         sub = _build_operation_ir_from_kernels(
             raw_kernels,
             rank=r,
@@ -1195,6 +1203,7 @@ def load_chrome_traces(
             "device_sync_events_us": all_syncs,
             "stream_sync_events_us": all_stream_syncs,
             "cpu_op_spans_by_rank": cpu_op_spans_by_rank,
+            "phase_ranges_by_rank": phase_ranges_by_rank,
             "primary_launch_tid_by_rank": primary_launch_tid_by_rank,
         },
     )

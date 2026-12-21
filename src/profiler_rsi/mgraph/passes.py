@@ -2315,6 +2315,422 @@ def per_rank_summary(
     return rows
 
 
+# ---------- Pass 11: Exact Wall-Clock Overlap + Phase & Module GPU Breakdown ----------
+
+def _intersect_merged(
+    a: list[tuple[float, float]], b: list[tuple[float, float]]
+) -> list[tuple[float, float]]:
+    """Return sorted disjoint intersection of two merged interval lists in O(|a|+|b|)."""
+    out: list[tuple[float, float]] = []
+    i = j = 0
+    na, nb = len(a), len(b)
+    while i < na and j < nb:
+        s = max(a[i][0], b[j][0])
+        e = min(a[i][1], b[j][1])
+        if e > s:
+            out.append((s, e))
+        if a[i][1] < b[j][1]:
+            i += 1
+        else:
+            j += 1
+    return out
+
+
+def _subtract_merged(
+    a: list[tuple[float, float]], b: list[tuple[float, float]]
+) -> list[tuple[float, float]]:
+    """Return sorted disjoint difference ``a \\ b`` of two merged interval lists in O(|a|+|b|)."""
+    if not a or not b:
+        return list(a)
+    out: list[tuple[float, float]] = []
+    j = 0
+    nb = len(b)
+    for sa, ea in a:
+        cur = sa
+        while j < nb and b[j][1] <= cur:
+            j += 1
+        k = j
+        while k < nb and b[k][0] < ea:
+            if b[k][0] > cur:
+                out.append((cur, b[k][0]))
+            cur = max(cur, b[k][1])
+            if cur >= ea:
+                break
+            k += 1
+        if cur < ea:
+            out.append((cur, ea))
+    return out
+
+
+def _intervals_len(ivs: list[tuple[float, float]]) -> float:
+    return sum(e - s for s, e in ivs)
+
+
+def _classify_phase_from_scopes(scopes: list[str], kname_low: str, kcat: str) -> str:
+    joined = " | ".join(s.lower() for s in scopes)
+    if (
+        "optimizer.step" in joined
+        or "muon" in joined
+        or "fusedadam" in joined
+        or "multi_tensor_adam" in kname_low
+        or "muon" in kname_low
+    ):
+        return "Optimizer Step"
+    if (
+        "checkpointfunctionbackward" in joined
+        or "autograd::engine" in joined
+        or "backward" in joined
+        or "_bwd" in kname_low
+        or "bwd_" in kname_low
+    ):
+        return "Backward (incl. Recompute)"
+    if (
+        "checkpointfunction" in joined
+        or "forward" in joined
+        or "_fwd" in kname_low
+        or "fwd_" in kname_low
+    ):
+        return "Forward"
+    if kcat in ("Memcpy_DtoH", "Memcpy_HtoD"):
+        return "Offload / DMA"
+    return "Other / Unattributed"
+
+
+def _classify_module_from_kernel(scopes: list[str], kname: str, kcat: str, is_comm: bool, is_memcpy: bool, pg_hint: str) -> str:
+    joined = " | ".join(s.lower() for s in scopes)
+    kl = kname.lower()
+    pgl = pg_hint.lower()
+
+    if "optimizer.step" in joined or "muon" in joined or "fusedadam" in joined or "multi_tensor_adam" in kl or "muon" in kl:
+        return "Optimizer (Muon / Adam)"
+    if "qsa" in joined or "gqa_" in kl or "qsa_" in kl or "indexer" in kl or kcat == "QSA/Attn":
+        return "QSA / Sparse Attention"
+    if "gdn" in joined or "fla" in joined or "gdn" in kl or "fla" in kl or kcat == "GDN/FLA":
+        return "GDN / Linear Attention"
+    if (
+        "sonicsortedexperts" in joined
+        or "dedup" in joined
+        or "moe" in joined
+        or "expert" in pgl
+        or kcat == "MoE"
+        or "sonic" in kl
+        or "dedup" in kl
+        or "quack" in kl
+    ):
+        return "MoE Experts & A2A"
+    if "engram" in joined or "engram" in kl:
+        return "Engram"
+    if "fusedgr" in joined or "gatedresidual" in joined or kcat == "Norm":
+        return "GatedResidual / Norm"
+    if kcat == "CrossEntropy" or "cross_entropy" in kl:
+        return "Loss / CrossEntropy"
+    if is_comm or kcat == "Comm":
+        if "context_parallel" in pgl:
+            return "CP Collective Comm"
+        if "data_parallel" in pgl:
+            return "DP Grad Sync Comm"
+        return "Collective Comm (Other)"
+    if is_memcpy or kcat in ("Memcpy_DtoH", "Memcpy_HtoD", "Memcpy_DtoD", "Memset"):
+        return "Offload / Memory Copy (DMA)"
+    if kcat == "GEMM/FP8":
+        return "Dense GEMM / Linear"
+    if kcat == "Elementwise/Mem":
+        return "Elementwise / Memory"
+    return "Other"
+
+
+def _pick_display_cpu_scope(scopes: list[str]) -> str | None:
+    """Pick the most informative enclosing PyTorch module / autograd scope."""
+    if not scopes:
+        return None
+    # Prefer autograd / custom module / optimizer scopes over generic aten:: wrappers
+    for s in reversed(scopes):
+        sl = s.lower()
+        if sl.startswith(("aten::", "c10d::", "cuda", "record_param_comms")):
+            continue
+        if sl.startswith("profilerstep#"):
+            continue
+        return s
+    for s in reversed(scopes):
+        if not s.lower().startswith("profilerstep#"):
+            return s
+    return scopes[-1]
+
+
+def module_and_overlap_breakdown(
+    inst: ExecutionInstance,
+    *,
+    window_s: tuple[float, float] | None = None,
+    cp_node_ids: set[str] | None = None,
+) -> dict[str, Any]:
+    """Compute 100%-conserved wall-clock overlap partition + phase & module GPU breakdown.
+
+    All wall-clock partitions are computed via per-``(rank, device_id)`` exact interval
+    algebra so ``compute_only + compute_comm_overlap + compute_dma_overlap +
+    comm_only_exposed + dma_only_exposed + gpu_idle == span_ms`` strictly holds.
+    """
+    if not inst.kernels:
+        return {
+            "applicable": False,
+            "wall_overlap": {},
+            "phase_breakdown": [],
+            "module_breakdown": [],
+            "cpu_scope_breakdown": [],
+            "note": "no KernelIR events present",
+        }
+
+    t_min = min(k.start_us for k in inst.kernels)
+    t_max = max(k.end_us for k in inst.kernels)
+    if window_s is not None:
+        lo_us = t_min + float(window_s[0]) * 1e6
+        hi_us = t_min + float(window_s[1]) * 1e6
+    else:
+        lo_us = t_min
+        hi_us = t_max
+    span_us = max(0.0, hi_us - lo_us)
+    if span_us <= 0.0:
+        return {
+            "applicable": False,
+            "wall_overlap": {},
+            "phase_breakdown": [],
+            "module_breakdown": [],
+            "cpu_scope_breakdown": [],
+            "note": "empty window span",
+        }
+
+    # Build fast per-(rank, tid) enclosing CPU-op & phase-range lookup (sorted by start_us)
+    cpu_spans_raw = inst.metadata.get("cpu_op_spans_by_rank") or {}
+    phase_raw = inst.metadata.get("phase_ranges_by_rank") or {}
+    # Index spans per rank (all threads) & per (rank, tid) using prefix max end for O(log M) containment
+    spans_by_rt: dict[tuple[int, str], tuple[list[float], list[float], list[tuple[float, float, str]]]] = {}
+    spans_by_r: dict[int, tuple[list[float], list[float], list[tuple[float, float, str]]]] = {}
+
+    for r_key, slist in cpu_spans_raw.items():
+        r = int(r_key)
+        by_t: dict[str, list[tuple[float, float, str]]] = defaultdict(list)
+        all_r: list[tuple[float, float, str]] = []
+        for entry in slist:
+            s, e, nm, cat, tk = entry
+            if cat not in ("cpu_op", "user_annotation"):
+                continue
+            item = (float(s), float(e), str(nm))
+            all_r.append(item)
+            if tk is not None:
+                by_t[str(tk)].append(item)
+        # Merge phase_ranges (e.g. Optimizer.step) into rank-level spans too
+        for ps, pe, pnm in phase_raw.get(r, phase_raw.get(str(r), [])):
+            all_r.append((float(ps), float(pe), str(pnm)))
+        for tk, items in by_t.items():
+            # Also include phase_ranges so optimizer.step is visible on the launch thread
+            items = items + [(float(ps), float(pe), str(pnm)) for ps, pe, pnm in phase_raw.get(r, phase_raw.get(str(r), []))]
+            items.sort(key=lambda x: (x[0], -(x[1] - x[0])))
+            starts = [x[0] for x in items]
+            pmax: list[float] = []
+            mx = -1e30
+            for x in items:
+                if x[1] > mx:
+                    mx = x[1]
+                pmax.append(mx)
+            spans_by_rt[(r, tk)] = (starts, pmax, items)
+        if all_r:
+            all_r.sort(key=lambda x: (x[0], -(x[1] - x[0])))
+            starts = [x[0] for x in all_r]
+            pmax = []
+            mx = -1e30
+            for x in all_r:
+                if x[1] > mx:
+                    mx = x[1]
+                pmax.append(mx)
+            spans_by_r[r] = (starts, pmax, all_r)
+
+    def _enclosing_scopes(rank: int, tid: str | None, launch_us: float | None) -> list[str]:
+        if launch_us is None:
+            return []
+        idx_pack = spans_by_rt.get((rank, tid)) if tid is not None else None
+        if idx_pack is None:
+            idx_pack = spans_by_r.get(rank)
+        if idx_pack is None:
+            return []
+        starts, pmax, items = idx_pack
+        hi = bisect.bisect_right(starts, launch_us) - 1
+        found: list[tuple[float, str]] = []
+        i = hi
+        scanned = 0
+        while i >= 0 and pmax[i] >= launch_us and scanned < 128:
+            s, e, nm = items[i]
+            if s <= launch_us <= e:
+                found.append((e - s, nm))
+            i -= 1
+            scanned += 1
+        found.sort(key=lambda x: x[0], reverse=True)  # outermost -> innermost
+        return [nm for _, nm in found]
+
+    # Part A intervals per (rank, device_id)
+    dev_comp: dict[tuple[int, int], list[tuple[float, float]]] = defaultdict(list)
+    dev_comm: dict[tuple[int, int], list[tuple[float, float]]] = defaultdict(list)
+    dev_dma: dict[tuple[int, int], list[tuple[float, float]]] = defaultdict(list)
+    dev_sum_dur: dict[tuple[int, int], float] = defaultdict(float)
+    devices_seen: set[tuple[int, int]] = set()
+    ranks_seen: set[int] = set()
+
+    # Part B/C accumulators: [total_us, comp_us, comm_us, dma_us, cp_us, count]
+    phase_acc: dict[str, list[float]] = defaultdict(lambda: [0.0, 0.0, 0.0, 0.0, 0.0, 0.0])
+    mod_acc: dict[str, list[float]] = defaultdict(lambda: [0.0, 0.0, 0.0, 0.0, 0.0, 0.0])
+    scope_acc: dict[str, list[float]] = defaultdict(lambda: [0.0, 0.0, 0.0, 0.0, 0.0, 0.0])
+    total_gpu_us = 0.0
+
+    for k in inst.kernels:
+        if k.end_us <= lo_us or k.start_us >= hi_us:
+            continue
+        cs = max(k.start_us, lo_us)
+        ce = min(k.end_us, hi_us)
+        dur = ce - cs
+        if dur <= 0.0:
+            continue
+        dk = (k.rank, k.device_id if k.device_id is not None else 0)
+        devices_seen.add(dk)
+        ranks_seen.add(k.rank)
+        dev_sum_dur[dk] += dur
+        total_gpu_us += dur
+
+        if k.is_comm:
+            dev_comm[dk].append((cs, ce))
+        elif k.is_memcpy:
+            dev_dma[dk].append((cs, ce))
+        else:
+            dev_comp[dk].append((cs, ce))
+
+        on_cp = bool(cp_node_ids and k.op_node_id and k.op_node_id in cp_node_ids)
+        cp_add = dur if on_cp else 0.0
+
+        node = inst.nodes.get(k.op_node_id) if k.op_node_id else None
+        pg_hint = str((node.comm_scope or node.meta.get("pg_domain") or "") if node else "")
+        scopes = _enclosing_scopes(k.rank, k.host_tid, k.host_launch_us)
+        phase = _classify_phase_from_scopes(scopes, k.name.lower(), k.category)
+        mod = _classify_module_from_kernel(scopes, k.name, k.category, k.is_comm, k.is_memcpy, pg_hint)
+        disp_scope = _pick_display_cpu_scope(scopes) or f"[{k.category}]"
+
+        c_add = 0.0 if (k.is_comm or k.is_memcpy) else dur
+        cm_add = dur if k.is_comm else 0.0
+        dm_add = dur if k.is_memcpy else 0.0
+
+        for acc_map, key in ((phase_acc, phase), (mod_acc, mod), (scope_acc, disp_scope)):
+            a = acc_map[key]
+            a[0] += dur
+            a[1] += c_add
+            a[2] += cm_add
+            a[3] += dm_add
+            a[4] += cp_add
+            a[5] += 1.0
+
+    if not devices_seen:
+        return {
+            "applicable": False,
+            "wall_overlap": {},
+            "phase_breakdown": [],
+            "module_breakdown": [],
+            "cpu_scope_breakdown": [],
+            "note": "no kernels in requested window",
+        }
+
+    # Exact Venn partition averaged across all (rank, device_id) slots
+    n_devs = float(len(devices_seen))
+    n_ranks = float(max(1, len(ranks_seen)))
+    comp_only_sum = 0.0
+    comp_comm_sum = 0.0
+    comp_dma_sum = 0.0
+    comm_exp_sum = 0.0
+    dma_exp_sum = 0.0
+    idle_sum = 0.0
+    comm_union_sum = 0.0
+    dma_union_sum = 0.0
+    dma_ov_all_sum = 0.0
+    conc_sum = 0.0
+
+    for dk in devices_seen:
+        mc = _merge_intervals(dev_comp.get(dk, []))
+        mn = _merge_intervals(dev_comm.get(dk, []))
+        md = _merge_intervals(dev_dma.get(dk, []))
+        m_nd = _merge_intervals(mn + md)
+        m_cn = _merge_intervals(mc + mn)
+        m_all = _merge_intervals(mc + mn + md)
+
+        c_only = _intervals_len(_subtract_merged(mc, m_nd))
+        c_n = _intervals_len(_intersect_merged(mc, mn))
+        c_d_no_n = _intervals_len(_subtract_merged(_intersect_merged(mc, md), mn))
+        n_exp = _intervals_len(_subtract_merged(mn, mc))
+        d_exp = _intervals_len(_subtract_merged(md, m_cn))
+        act_len = _intervals_len(m_all)
+        idle_len = max(0.0, span_us - act_len)
+
+        comp_only_sum += c_only
+        comp_comm_sum += c_n
+        comp_dma_sum += c_d_no_n
+        comm_exp_sum += n_exp
+        dma_exp_sum += d_exp
+        idle_sum += idle_len
+        comm_union_sum += _intervals_len(mn)
+        dma_union_sum += _intervals_len(md)
+        dma_ov_all_sum += _intervals_len(_intersect_merged(mc, md))
+        conc_sum += dev_sum_dur[dk] / span_us
+
+    span_ms = span_us / 1e3
+    def _to_ms(u: float) -> float:
+        return round((u / n_devs) / 1e3, 3)
+
+    def _to_pct(u: float) -> float:
+        return round(100.0 * (u / n_devs) / span_us, 2) if span_us > 0 else 0.0
+
+    wall_overlap = {
+        "span_ms": round(span_ms, 3),
+        "device_count": int(n_devs),
+        "compute_only_ms": _to_ms(comp_only_sum),
+        "compute_only_pct": _to_pct(comp_only_sum),
+        "compute_comm_overlap_ms": _to_ms(comp_comm_sum),
+        "compute_comm_overlap_pct": _to_pct(comp_comm_sum),
+        "compute_dma_overlap_ms": _to_ms(comp_dma_sum),
+        "compute_dma_overlap_pct": _to_pct(comp_dma_sum),
+        "comm_only_exposed_ms": _to_ms(comm_exp_sum),
+        "comm_only_exposed_pct": _to_pct(comm_exp_sum),
+        "dma_only_exposed_ms": _to_ms(dma_exp_sum),
+        "dma_only_exposed_pct": _to_pct(dma_exp_sum),
+        "gpu_idle_ms": _to_ms(idle_sum),
+        "gpu_idle_pct": _to_pct(idle_sum),
+        "gpu_busy_pct": round(100.0 - _to_pct(idle_sum), 2),
+        "comm_total_union_ms": _to_ms(comm_union_sum),
+        "comm_overlap_ratio_pct": round(100.0 * comp_comm_sum / comm_union_sum, 2) if comm_union_sum > 0 else 0.0,
+        "dma_total_union_ms": _to_ms(dma_union_sum),
+        "dma_overlap_ratio_pct": round(100.0 * dma_ov_all_sum / dma_union_sum, 2) if dma_union_sum > 0 else 0.0,
+        "stream_concurrency_x": round(conc_sum / n_devs, 2),
+    }
+
+    def _format_rows(acc: dict[str, list[float]], key_name: str, limit: int | None = None) -> list[dict[str, Any]]:
+        denom = max(total_gpu_us, 1e-6)
+        rows = []
+        for name, v in sorted(acc.items(), key=lambda kv: kv[1][0], reverse=True):
+            rows.append(
+                {
+                    key_name: name,
+                    "per_rank_ms": round((v[0] / n_ranks) / 1e3, 3),
+                    "pct_of_gpu": round(100.0 * v[0] / denom, 2),
+                    "compute_ms": round((v[1] / n_ranks) / 1e3, 3),
+                    "comm_ms": round((v[2] / n_ranks) / 1e3, 3),
+                    "dma_ms": round((v[3] / n_ranks) / 1e3, 3),
+                    "on_cp_ms": round((v[4] / n_ranks) / 1e3, 3),
+                    "count": int(v[5]),
+                }
+            )
+        return rows[:limit] if limit is not None else rows
+
+    return {
+        "applicable": True,
+        "wall_overlap": wall_overlap,
+        "phase_breakdown": _format_rows(phase_acc, "phase"),
+        "module_breakdown": _format_rows(mod_acc, "module"),
+        "cpu_scope_breakdown": _format_rows(scope_acc, "scope", limit=18),
+    }
+
+
 # ---------- Unified observation bundle ----------
 
 def observe(
@@ -2368,6 +2784,9 @@ def observe(
         "dma_window_analysis": dma_window_analysis(inst, window_s=eff_window_s),
         "kernel_hotspots": kernel_hotspot_summary(
             inst, window_s=eff_window_s, top_k=top_k, cp_node_ids=cp_ids
+        ),
+        "module_overlap": module_and_overlap_breakdown(
+            inst, window_s=eff_window_s, cp_node_ids=cp_ids
         ),
         "sync_bubbles": sync_bubble_analysis(inst, window_s=eff_window_s),
         "load_duration": load_duration_correlation(inst),

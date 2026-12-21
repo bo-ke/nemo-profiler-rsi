@@ -1989,6 +1989,68 @@ class TestMGraphCore(unittest.TestCase):
             self.assertEqual(r_rep.status_code, 200)
             self.assertIn("window.MGraphCharts", r_rep.text)
 
+    def test_module_and_overlap_breakdown_exact_wall_conservation(self):
+        """Wall-clock overlap partition must conserve 100% of span and attribute phases/modules."""
+        from profiler_rsi.mgraph import passes as mpasses
+
+        with tempfile.TemporaryDirectory() as tmp:
+            p = Path(tmp) / "rank-0.json"
+            p.write_text(
+                json.dumps(
+                    {
+                        "baseTimeNanoseconds": 1_000_000_000,
+                        "traceEvents": [
+                            # CPU scopes: Forward [0, 1000], Backward [1000, 2200], Optimizer [2200, 3000]
+                            {"ph": "X", "cat": "cpu_op", "name": "CheckpointFunction", "ts": 1000.0, "dur": 1000.0, "pid": 1, "tid": 1},
+                            {"ph": "X", "cat": "cpu_op", "name": "CheckpointFunctionBackward", "ts": 2000.0, "dur": 1200.0, "pid": 1, "tid": 1},
+                            {"ph": "X", "cat": "user_annotation", "name": "Optimizer.step#Muon.step", "ts": 3200.0, "dur": 800.0, "pid": 1, "tid": 1},
+                            # Launches
+                            {"ph": "X", "cat": "cuda_runtime", "name": "cudaLaunchKernel", "ts": 1050.0, "dur": 10.0, "pid": 1, "tid": 1, "args": {"correlation": 1}},
+                            {"ph": "X", "cat": "cuda_runtime", "name": "cudaLaunchKernel", "ts": 2050.0, "dur": 10.0, "pid": 1, "tid": 1, "args": {"correlation": 2}},
+                            {"ph": "X", "cat": "cuda_runtime", "name": "cudaLaunchKernel", "ts": 2100.0, "dur": 10.0, "pid": 1, "tid": 1, "args": {"correlation": 3}},
+                            {"ph": "X", "cat": "cuda_runtime", "name": "cudaMemcpyAsync", "ts": 3300.0, "dur": 10.0, "pid": 1, "tid": 1, "args": {"correlation": 4}},
+                            # GPU timeline [1000, 4000] = 3.0ms span:
+                            # [1000, 2000] compute only (QSA fwd, 1.0ms)
+                            # [2000, 2600] compute (0.6ms) overlapped with comm [2200, 3000] -> overlap=0.4ms, comm_exp=0.4ms
+                            # [3000, 3500] idle (0.5ms)
+                            # [3500, 4000] DMA D2H exposed (0.5ms, in Optimizer)
+                            {"ph": "X", "cat": "kernel", "name": "_gqa_fwd_v2_kernel", "ts": 1000.0, "dur": 1000.0, "pid": 0, "tid": 7, "args": {"device": 0, "stream": 7, "correlation": 1}},
+                            {"ph": "X", "cat": "kernel", "name": "_gqa_bwd_dkv_kernel", "ts": 2000.0, "dur": 600.0, "pid": 0, "tid": 7, "args": {"device": 0, "stream": 7, "correlation": 2}},
+                            {"ph": "X", "cat": "kernel", "name": "ncclDevKernel_SendRecv", "ts": 2200.0, "dur": 800.0, "pid": 0, "tid": 8, "args": {"device": 0, "stream": 8, "correlation": 3}},
+                            {"ph": "X", "cat": "gpu_memcpy", "name": "Memcpy DtoH (Device -> Pinned)", "ts": 3500.0, "dur": 500.0, "pid": 0, "tid": 9, "args": {"device": 0, "stream": 9, "correlation": 4}},
+                        ],
+                    }
+                ),
+                encoding="utf-8",
+            )
+            inst = load_chrome_trace(p)
+            mo = mpasses.module_and_overlap_breakdown(inst)
+            self.assertTrue(mo["applicable"])
+            wo = mo["wall_overlap"]
+            self.assertAlmostEqual(wo["span_ms"], 3.0, places=3)
+            self.assertAlmostEqual(wo["compute_only_ms"], 1.2, places=3)
+            self.assertAlmostEqual(wo["compute_comm_overlap_ms"], 0.4, places=3)
+            self.assertAlmostEqual(wo["comm_only_exposed_ms"], 0.4, places=3)
+            self.assertAlmostEqual(wo["dma_only_exposed_ms"], 0.5, places=3)
+            self.assertAlmostEqual(wo["gpu_idle_ms"], 0.5, places=3)
+            self.assertAlmostEqual(wo["comm_overlap_ratio_pct"], 50.0, places=1)
+            # Strict 100% wall-clock conservation check
+            total_ms = (
+                wo["compute_only_ms"]
+                + wo["compute_comm_overlap_ms"]
+                + wo["compute_dma_overlap_ms"]
+                + wo["comm_only_exposed_ms"]
+                + wo["dma_only_exposed_ms"]
+                + wo["gpu_idle_ms"]
+            )
+            self.assertAlmostEqual(total_ms, wo["span_ms"], places=2)
+            # Phase & module attribution
+            phases = {r["phase"]: r for r in mo["phase_breakdown"]}
+            self.assertAlmostEqual(phases["Forward"]["compute_ms"], 1.0, places=3)
+            self.assertAlmostEqual(phases["Backward (incl. Recompute)"]["compute_ms"], 0.6, places=3)
+            self.assertAlmostEqual(phases["Backward (incl. Recompute)"]["comm_ms"], 0.8, places=3)
+            self.assertAlmostEqual(phases["Optimizer Step"]["dma_ms"], 0.5, places=3)
+
 
 if __name__ == "__main__":
     unittest.main()

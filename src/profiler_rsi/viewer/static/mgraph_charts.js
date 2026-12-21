@@ -220,6 +220,239 @@
     return grid;
   }
 
+  // ---------- 1.5 NEW View 0A: Wall-Clock Compute / Comm / DMA Overlap ----------
+  function renderWallOverlapCard(obs) {
+    const mo = obs.module_overlap || {};
+    const wo = mo.wall_overlap || {};
+    if (!mo.applicable || !wo.span_ms) return null;
+
+    const co = obs.comm_overlap || {};
+    const commRec = (co.comm_by_kind && Object.values(co.comm_by_kind)[0]) || null;
+    const bodyCovPct = commRec ? Number(commRec.coverage_pct || 0) : null;
+    const waitMs = commRec ? Number(commRec.barrier_wait_per_rank_ms || 0) : 0;
+    const memcpyMap = co.memcpy_by_kind || {};
+    const h2dCov = memcpyMap.Memcpy_HtoD ? Number(memcpyMap.Memcpy_HtoD.coverage_pct || 0) : null;
+    const d2hCov = memcpyMap.Memcpy_DtoH ? Number(memcpyMap.Memcpy_DtoH.coverage_pct || 0) : null;
+
+    const card = el("section", { class: "card" });
+    card.appendChild(
+      el("div", { class: "head" }, [
+        el("h2", { text: "计算 · 通信 · DMA Overlap 墙钟总览（100% 墙钟守恒）" }),
+        el("span", { class: "grow" }),
+        el("span", {
+          class: "meta",
+          text: `Span ${fmtMs(wo.span_ms, 1)} · 多流并发度 ${fmtNum(wo.stream_concurrency_x, 2)}× · GPU Busy ${fmtNum(wo.gpu_busy_pct, 1)}%`,
+        }),
+      ])
+    );
+
+    const segs = [
+      { k: "纯计算 (Compute Only)", ms: wo.compute_only_ms, pct: wo.compute_only_pct, c: "var(--s1)" },
+      { k: "计算∩通信重叠 (Overlap)", ms: wo.compute_comm_overlap_ms, pct: wo.compute_comm_overlap_pct, c: "var(--s3)" },
+      { k: "计算∩DMA重叠 (Overlap)", ms: wo.compute_dma_overlap_ms, pct: wo.compute_dma_overlap_pct, c: "#14b8a6" },
+      { k: "暴露通信 (Exposed Comm)", ms: wo.comm_only_exposed_ms, pct: wo.comm_only_exposed_pct, c: "var(--s8)" },
+      { k: "暴露DMA (Exposed DMA)", ms: wo.dma_only_exposed_ms, pct: wo.dma_only_exposed_pct, c: "var(--s2)" },
+      { k: "GPU 空闲 (Idle)", ms: wo.gpu_idle_ms, pct: wo.gpu_idle_pct, c: "var(--pad-span)" },
+    ];
+
+    const bar = el("div", { class: "catbar", style: "height:30px" });
+    const legend = el("div", { class: "mg-legend" });
+    for (const s of segs) {
+      const pct = Number(s.pct || 0);
+      const ms = Number(s.ms || 0);
+      if (pct > 0.05) {
+        const seg = el("div", { class: "seg", style: `width:${pct.toFixed(2)}%;background:${s.c}` });
+        bindTip(seg, `<b>${esc(s.k)}</b><br>${fmtMs(ms, 2)} (${pct.toFixed(2)}% of step span)`);
+        bar.appendChild(seg);
+      }
+      legend.appendChild(
+        el("span", { class: "mg-leg-item" }, [
+          el("i", { class: "kdot", style: `background:${s.c}` }),
+          `${s.k}: ${fmtMs(ms, 1)} (${pct.toFixed(1)}%)`,
+        ])
+      );
+    }
+    card.append(bar, legend);
+
+    // 3 dedicated Overlap Efficiency Cards
+    const ovGrid = el("div", { class: "stats", style: "margin-top:12px" });
+    ovGrid.append(
+      el("div", { class: "stat" + (Number(wo.comm_overlap_ratio_pct || 0) < 20 && Number(wo.comm_total_union_ms || 0) > 50 ? " flag" : "") }, [
+        el("div", { class: "k", text: "算通重叠率 (Compute ∩ Comm)" }),
+        el("div", { class: "v", text: `${fmtNum(wo.comm_overlap_ratio_pct, 1)}%` }),
+        el("div", {
+          class: "sub",
+          text: `重叠 ${fmtMs(wo.compute_comm_overlap_ms, 1)} / 通信并集 ${fmtMs(wo.comm_total_union_ms, 1)}` +
+            (bodyCovPct != null ? ` · 扣 wait(${fmtMs(waitMs, 0)}) 后传输重叠 ${bodyCovPct.toFixed(1)}%` : ""),
+        }),
+        el("div", { class: "meter" }, [el("i", { style: `width:${Math.min(100, Number(wo.comm_overlap_ratio_pct || 0)).toFixed(1)}%` })]),
+      ]),
+      el("div", { class: "stat" + (Number(wo.dma_overlap_ratio_pct || 0) < 35 && Number(wo.dma_total_union_ms || 0) > 50 ? " flag" : "") }, [
+        el("div", { class: "k", text: "计算-DMA 重叠率 (Compute ∩ DMA)" }),
+        el("div", { class: "v", text: `${fmtNum(wo.dma_overlap_ratio_pct, 1)}%` }),
+        el("div", {
+          class: "sub",
+          text: `DMA 并集 ${fmtMs(wo.dma_total_union_ms, 1)} · 暴露 ${fmtMs(wo.dma_only_exposed_ms, 1)}` +
+            (h2dCov != null || d2hCov != null ? ` · H2D ${fmtNum(h2dCov, 0)}% / D2H ${fmtNum(d2hCov, 0)}%` : ""),
+        }),
+        el("div", { class: "meter" }, [el("i", { style: `width:${Math.min(100, Number(wo.dma_overlap_ratio_pct || 0)).toFixed(1)}%` })]),
+      ]),
+      el("div", { class: "stat" }, [
+        el("div", { class: "k", text: "多流并发度 & 有效计算占比" }),
+        el("div", { class: "v", text: `${fmtNum(wo.stream_concurrency_x, 2)}×` }),
+        el("div", {
+          class: "sub",
+          text: `计算总覆盖 ${fmtNum(Number(wo.compute_only_pct || 0) + Number(wo.compute_comm_overlap_pct || 0) + Number(wo.compute_dma_overlap_pct || 0), 1)}% · 暴露阻塞(通+DMA) ${fmtMs(Number(wo.comm_only_exposed_ms || 0) + Number(wo.dma_only_exposed_ms || 0), 1)}`,
+        }),
+      ])
+    );
+    card.appendChild(ovGrid);
+    return card;
+  }
+
+  // ---------- 1.6 NEW View 0B: Phase & Module Breakdown (Compute / Comm / DMA) ----------
+  function renderModulePhaseCard(obs) {
+    const mo = obs.module_overlap || {};
+    if (!mo.applicable) return null;
+    const phases = mo.phase_breakdown || [];
+    const mods = mo.module_breakdown || [];
+    const scopes = mo.cpu_scope_breakdown || [];
+    if (!phases.length && !mods.length) return null;
+
+    const card = el("section", { class: "card" });
+    let modView = "module"; // "module" | "scope"
+    const btnMod = el("button", { class: "primary", text: "按功能模块" });
+    const btnScope = el("button", { text: "按 PyTorch Autograd/Op Scope" });
+    const btnBar = el("div", { class: "btns" }, [btnMod, btnScope]);
+
+    card.appendChild(
+      el("div", { class: "head" }, [
+        el("h2", { text: "训练阶段 & 模块耗时拆解（每卡 GPU 时间：计算 | 通信 | DMA）" }),
+        el("span", { class: "grow" }),
+        btnBar,
+      ])
+    );
+
+    card.appendChild(
+      el("div", { class: "mg-legend", style: "margin-top:0;margin-bottom:10px" }, [
+        el("span", { class: "mg-leg-item" }, [el("i", { class: "kdot", style: "background:var(--s1)" }), "计算 (Compute)"]),
+        el("span", { class: "mg-leg-item" }, [el("i", { class: "kdot", style: "background:var(--s8)" }), "通信 (Comm)"]),
+        el("span", { class: "mg-leg-item" }, [el("i", { class: "kdot", style: "background:var(--s2)" }), "拷贝 (DMA H2D/D2H)"]),
+      ])
+    );
+
+    // Phase breakdown strip
+    if (phases.length) {
+      const pWrap = el("div", { class: "mg-subpanel", style: "margin-bottom:12px" });
+      pWrap.appendChild(
+        el("div", { class: "mg-subhead" }, [
+          el("b", { text: "训练阶段耗时（Forward / Backward 含重算 / Optimizer）" }),
+          el("span", { class: "hint", text: "按 host launch 所在 PyTorch 阶段归因每卡 GPU kernel 耗时" }),
+        ])
+      );
+      const maxP = Math.max(...phases.map((r) => Number(r.per_rank_ms || 0)), 1e-6);
+      const pList = el("div", { class: "mg-bars" });
+      for (const r of phases) {
+        const tot = Number(r.per_rank_ms || 0);
+        const wC = (100 * Number(r.compute_ms || 0)) / maxP;
+        const wCm = (100 * Number(r.comm_ms || 0)) / maxP;
+        const wD = (100 * Number(r.dma_ms || 0)) / maxP;
+        const sb = el("div", { class: "mg-stackbar" }, [
+          wC > 0 ? el("span", { style: `width:${wC.toFixed(2)}%;background:var(--s1)` }) : null,
+          wCm > 0 ? el("span", { style: `width:${wCm.toFixed(2)}%;background:var(--s8)` }) : null,
+          wD > 0 ? el("span", { style: `width:${wD.toFixed(2)}%;background:var(--s2)` }) : null,
+        ]);
+        const row = el("div", { class: "mg-brow", style: "grid-template-columns:210px 1fr 170px" }, [
+          el("div", { class: "mg-blab trunc", title: r.phase, text: r.phase }),
+          sb,
+          el("div", { class: "mg-bval", text: `${fmtMs(tot, 1)} (${fmtNum(r.pct_of_gpu, 1)}%)` }),
+        ]);
+        bindTip(
+          row,
+          `<b>${esc(r.phase)}</b><br>Total: ${fmtMs(tot, 2)} (${fmtNum(r.pct_of_gpu, 2)}% of GPU time)<br>` +
+          `Compute: ${fmtMs(r.compute_ms, 2)} · Comm: ${fmtMs(r.comm_ms, 2)} · DMA: ${fmtMs(r.dma_ms, 2)}<br>` +
+          `On Critical Path: ${fmtMs(r.on_cp_ms, 2)} · Kernels: ${r.count}`
+        );
+        pList.appendChild(row);
+      }
+      pWrap.appendChild(pList);
+      card.appendChild(pWrap);
+    }
+
+    // Module / Scope table
+    const tblHost = el("div", { class: "scroll", style: "max-height:360px" });
+    card.appendChild(tblHost);
+
+    function drawModTable() {
+      tblHost.innerHTML = "";
+      const rows = modView === "module" ? mods : scopes;
+      const key = modView === "module" ? "module" : "scope";
+      const maxM = Math.max(...rows.map((r) => Number(r.per_rank_ms || 0)), 1e-6);
+
+      const tbl = el("table");
+      tbl.appendChild(
+        el("thead", null, [
+          el("tr", null, [
+            el("th", { text: modView === "module" ? "功能模块" : "PyTorch Autograd / CPU Scope" }),
+            el("th", { style: "width:34%", text: "计算 | 通信 | DMA (ms/rk)" }),
+            el("th", { class: "num", text: "总耗时" }),
+            el("th", { class: "num", text: "占比%" }),
+            el("th", { class: "num", text: "计算" }),
+            el("th", { class: "num", text: "通信" }),
+            el("th", { class: "num", text: "DMA" }),
+            el("th", { class: "num", text: "CP ms" }),
+          ]),
+        ])
+      );
+      const tb = el("tbody");
+      for (const r of rows) {
+        const wC = (100 * Number(r.compute_ms || 0)) / maxM;
+        const wCm = (100 * Number(r.comm_ms || 0)) / maxM;
+        const wD = (100 * Number(r.dma_ms || 0)) / maxM;
+        const sb = el("div", { class: "mg-stackbar" }, [
+          wC > 0 ? el("span", { style: `width:${wC.toFixed(2)}%;background:var(--s1)` }) : null,
+          wCm > 0 ? el("span", { style: `width:${wCm.toFixed(2)}%;background:var(--s8)` }) : null,
+          wD > 0 ? el("span", { style: `width:${wD.toFixed(2)}%;background:var(--s2)` }) : null,
+        ]);
+        const tr = el("tr", null, [
+          el("td", { class: "knm", title: r[key], text: r[key] }),
+          el("td", null, [sb]),
+          el("td", { class: "num", style: "font-weight:600", text: fmtNum(r.per_rank_ms, 1) }),
+          el("td", { class: "num", text: fmtNum(r.pct_of_gpu, 1) + "%" }),
+          el("td", { class: "num", text: fmtNum(r.compute_ms, 1) }),
+          el("td", { class: "num", style: Number(r.comm_ms || 0) > 100 ? "color:var(--s8)" : "", text: fmtNum(r.comm_ms, 1) }),
+          el("td", { class: "num", style: Number(r.dma_ms || 0) > 100 ? "color:var(--s2)" : "", text: fmtNum(r.dma_ms, 1) }),
+          el("td", { class: "num", text: fmtNum(r.on_cp_ms, 1) }),
+        ]);
+        bindTip(
+          tr,
+          `<b>${esc(r[key])}</b><br>Total: ${fmtMs(r.per_rank_ms, 2)} (${fmtNum(r.pct_of_gpu, 2)}%)<br>` +
+          `Compute: ${fmtMs(r.compute_ms, 2)} · Comm: ${fmtMs(r.comm_ms, 2)} · DMA: ${fmtMs(r.dma_ms, 2)}<br>` +
+          `On Critical Path: ${fmtMs(r.on_cp_ms, 2)} · Kernels: ${r.count}`
+        );
+        tb.appendChild(tr);
+      }
+      tbl.appendChild(tb);
+      tblHost.appendChild(tbl);
+    }
+
+    btnMod.addEventListener("click", () => {
+      modView = "module";
+      btnMod.classList.add("primary");
+      btnScope.classList.remove("primary");
+      drawModTable();
+    });
+    btnScope.addEventListener("click", () => {
+      modView = "scope";
+      btnScope.classList.add("primary");
+      btnMod.classList.remove("primary");
+      drawModTable();
+    });
+
+    drawModTable();
+    return card;
+  }
+
   // ---------- 2. View 1: Step Anatomy + Idle Causal Attribution + Per-Rank Strip ----------
   function renderStepAnatomy(obs) {
     const card = el("section", { class: "card" });
@@ -1309,6 +1542,10 @@
     if (cmp) {
       container.appendChild(renderCompareSection(cmp));
     }
+    const ovCard = renderWallOverlapCard(obs);
+    if (ovCard) container.appendChild(ovCard);
+    const modCard = renderModulePhaseCard(obs);
+    if (modCard) container.appendChild(modCard);
     container.appendChild(renderStepAnatomy(obs));
     container.appendChild(renderCommBreakdown(obs));
     container.appendChild(renderKernelQuadrant(obs));
