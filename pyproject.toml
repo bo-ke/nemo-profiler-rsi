@@ -18,3 +18,7 @@ view = ["starlette", "uvicorn", "httpx"]
 
 [tool.setuptools.packages.find]
 where = ["src"]
+include = ["profiler_rsi*"]
+
+[tool.setuptools.package-data]
+profiler_rsi = ["viewer/static/*", "examples/*"]

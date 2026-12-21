@@ -16,29 +16,6 @@ from typing import Any
 _STATIC_DIR = Path(__file__).resolve().parent.parent / "viewer" / "static"
 
 _EXTRA_CSS = """
-/* MGraph report layout extensions on top of base.css + profiler.css */
-.mg-grid-2 { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; }
-@media (max-width: 960px) { .mg-grid-2 { grid-template-columns: 1fr; } }
-.mg-subpanel { background: var(--plane); border: 1px solid var(--hair); border-radius: 7px; padding: 10px 12px; }
-.mg-subhead { display: flex; align-items: baseline; justify-content: space-between; gap: 10px; margin-bottom: 8px; flex-wrap: wrap; }
-.mg-subhead b { font-size: 12.5px; color: var(--ink); }
-.mg-legend { display: flex; flex-wrap: wrap; gap: 6px 14px; margin-top: 9px; font: 11px/1.4 var(--mono); color: var(--ink-2); }
-.mg-leg-item { display: inline-flex; align-items: center; }
-.mg-bars { display: flex; flex-direction: column; gap: 6px; }
-.mg-brow { display: grid; grid-template-columns: 170px 1fr 78px; align-items: center; gap: 8px; font-size: 11.5px; }
-.mg-blab { font-family: var(--mono); color: var(--ink-2); }
-.mg-btrack { height: 9px; border-radius: 4px; background: var(--grid); overflow: hidden; }
-.mg-btrack > i { display: block; height: 100%; border-radius: 4px; }
-.mg-bval { font-family: var(--mono); font-variant-numeric: tabular-nums; text-align: right; color: var(--ink); }
-.mg-stackbar { display: flex; height: 14px; border-radius: 3px; overflow: hidden; background: var(--plane); border: 1px solid var(--hair); min-width: 140px; }
-.mg-stackbar > span { display: block; height: 100%; }
-.mg-svg-host { width: 100%; overflow-x: auto; }
-.mg-svg { width: 100%; height: auto; display: block; }
-.mg-kdetail { margin-top: 10px; padding: 9px 12px; background: var(--accent-wash); border: 1px solid var(--accent); border-radius: 7px; }
-.mg-kd-top { display: flex; align-items: center; gap: 8px; margin-bottom: 5px; }
-.mg-kd-bot { display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; }
-.mg-zoombar { margin-top: 8px; padding: 7px 10px; background: var(--plane); border: 1px solid var(--hair); border-radius: 6px; font-size: 11.5px; overflow-x: auto; white-space: nowrap; }
-.mg-zoombar code { font-family: var(--mono); color: var(--accent); user-select: all; }
 .mg-footer { margin-top: 10px; text-align: center; font: 11px var(--mono); color: var(--ink-3); }
 """
 

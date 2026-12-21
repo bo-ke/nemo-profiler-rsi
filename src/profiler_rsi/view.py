@@ -15,8 +15,11 @@ serve-files-on-patched-host skill).
 """
 
 import argparse
+import atexit
 import os
 from pathlib import Path
+import subprocess
+import time
 
 import httpx
 from starlette.applications import Starlette
@@ -25,7 +28,7 @@ from starlette.responses import FileResponse, HTMLResponse, JSONResponse, PlainT
 from starlette.routing import Mount, Route
 from starlette.staticfiles import StaticFiles
 
-from profiler_rsi import compare
+from profiler_rsi import compare, tools
 from profiler_rsi.mgraph import cache as mgraph_cache
 from profiler_rsi.mgraph import cli as mgraph_cli
 from profiler_rsi.mgraph import export_trace as mgraph_export
@@ -395,6 +398,40 @@ def _port_open(port: int, host: str = "127.0.0.1") -> bool:
         return False
 
 
+def _maybe_start_managed_tracelight(out_dir: str, public_host: str, port: int = 8737) -> str:
+    """Auto-launch external ``tracelight serve`` as a managed child process if installed."""
+    if _port_open(port):
+        return f"http://{public_host}:{port}"
+    tl_bin = tools.find_tool("tracelight")
+    if not tl_bin:
+        return ""
+    try:
+        proc = subprocess.Popen(
+            [tl_bin, "serve", "--root", str(Path(out_dir).resolve()), "--host", "127.0.0.1", "--port", str(port)],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+    except OSError:
+        return ""
+
+    def _stop() -> None:
+        if proc.poll() is None:
+            proc.terminate()
+            try:
+                proc.wait(timeout=3)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+
+    atexit.register(_stop)
+    for _ in range(15):
+        if _port_open(port):
+            return f"http://127.0.0.1:{port}"
+        if proc.poll() is not None:
+            return ""
+        time.sleep(0.15)
+    return ""
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(prog="profiler_rsi.view")
     ap.add_argument("--dir", default="/root/paddlejob/workspace/env_run/outputs/profiler_rsi",
@@ -404,11 +441,17 @@ def main(argv=None):
     ap.add_argument("--public-host", default=os.environ.get("PROFILER_RSI_VIEW_HOST") or _default_host())
     ap.add_argument("--port", type=int, default=int(os.environ.get("PROFILER_RSI_VIEW_PORT", "8351")))
     ap.add_argument("--tracelight-url", default=os.environ.get("PROFILER_RSI_TRACELIGHT_URL", ""))
+    ap.add_argument("--no-auto-tracelight", action="store_true", help="Do not auto-spawn local tracelight binary")
     args = ap.parse_args(argv)
 
     import uvicorn
     public = f"http://{args.public_host}:{args.port}"
-    tl = args.tracelight_url or (f"http://{args.public_host}:8737" if _port_open(8737) else "")
+    if args.tracelight_url:
+        tl = args.tracelight_url
+    elif not args.no_auto_tracelight:
+        tl = _maybe_start_managed_tracelight(args.dir, args.public_host, 8737)
+    else:
+        tl = ""
     print(f"[profiler_rsi.view] {public} · manifest {args.manifest} · dir {args.dir} · tracelight {tl or 'off'}")
     uvicorn.run(build_app(args.dir, public, tl, args.manifest), host=args.host, port=args.port, log_level="warning")
 

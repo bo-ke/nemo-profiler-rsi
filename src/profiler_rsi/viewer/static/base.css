@@ -2,58 +2,79 @@
    a rank), a sequential ramp for magnitude, neutral ink for annotation. */
 :root {
   color-scheme: light;
-  --surface: #fcfcfb;      /* card / chart surface */
-  --plane: #f9f9f7;        /* page behind the cards */
-  --ink: #0b0b0b;
-  --ink-2: #52514e;
-  --ink-3: #706e68;   /* 4.97:1 on --surface — it labels data, not decoration */
-  --grid: #e1e0d9;
-  --rule: #c3c2b7;
-  --hair: rgba(11, 11, 11, .10);
-  --accent: #2a78d6;
-  --accent-wash: #eef4fd;
+  /* Aligned with Cauldron / EDF lab console design language */
+  --surface: #ffffff;      /* card / panel surface */
+  --plane: #f7f7f4;        /* warm alabaster page background */
+  --panel2: #f3f3ee;
+  --panel3: #eae9e2;
+  --ink: #18181b;
+  --ink-2: #52525b;
+  --ink-3: #8a8a93;
+  --grid: #e4e3dc;
+  --rule: #d5d4cc;
+  --hair: rgba(24, 24, 27, .09);
+  --accent: #0d7a5f;
+  --accent-hi: #0a614b;
+  --accent-wash: rgba(13, 122, 95, 0.09);
+  --accent-bd: rgba(13, 122, 95, 0.25);
   --warn: #b45309;
   --pin: #b45309;
+  --blue: #1d5fa7;
+  --amber: #b45309;
+  --crimson: #c23333;
+  --shadow: 0 1px 2px rgba(24, 24, 27, 0.04);
 
-  /* Categorical: source or rank identity. Order is the CVD-safety mechanism. */
-  --s1: #2a78d6; --s2: #eb6834; --s3: #1baf7a; --s4: #eda100;
-  --s5: #e87ba4; --s6: #008300; --s7: #4a3aa7; --s8: #e34948;
-  --s-other: #898781;
+  /* Categorical: CVD-safe palette harmonized with Cauldron emerald/steel/amber/crimson */
+  --s1: #1d5fa7; --s2: #d97706; --s3: #0d7a5f; --s4: #b45309;
+  --s5: #be4b82; --s6: #0f766e; --s7: #5b4bb7; --s8: #c23333;
+  --s-other: #8a8a93;
 
-  /* Sequential: fraction of a bucket that trains, fraction of a run done. */
-  --loss-0: #f1f0ed; --loss-1: #a7dfc3; --loss-2: #6ecfa0;
-  --loss-3: #1baf7a; --loss-4: #158a60; --loss-5: #0e5c40;
+  /* Sequential: emerald magnitude ramp */
+  --loss-0: #f3f3ee; --loss-1: #a7dfc3; --loss-2: #5cc49a;
+  --loss-3: #0d7a5f; --loss-4: #0a614b; --loss-5: #074736;
 
-  --pad-span: #cbd5e1; --pad-tail: #94a3b8;
-  --mono: ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, monospace;
-  --sans: system-ui, -apple-system, "Segoe UI", Roboto,
-          "Noto Sans SC", "PingFang SC", "Microsoft YaHei", sans-serif;
+  --pad-span: #d4d4d8; --pad-tail: #a1a1aa;
+  --mono: "JetBrains Mono", "SF Mono", ui-monospace, Menlo, Consolas, monospace;
+  --sans: "SF Pro Display", -apple-system, BlinkMacSystemFont, "PingFang SC",
+          "Noto Sans SC", "Segoe UI", sans-serif;
 }
 @media (prefers-color-scheme: dark) {
   :root:where(:not([data-theme="light"])) {
     color-scheme: dark;
-    --surface: #1a1a19; --plane: #0d0d0d;
-    --ink: #ffffff; --ink-2: #c3c2b7; --ink-3: #898781;
-    --grid: #2c2c2a; --rule: #383835; --hair: rgba(255, 255, 255, .10);
-    --accent: #3987e5; --accent-wash: #16243a; --warn: #fab219; --pin: #fab219;
-    --s1: #3987e5; --s2: #d95926; --s3: #199e70; --s4: #c98500;
-    --s5: #d55181; --s6: #008300; --s7: #9085e9; --s8: #e66767;
-    --loss-0: #232322; --loss-1: #0e5c40; --loss-2: #158a60;
-    --loss-3: #199e70; --loss-4: #4cc294; --loss-5: #8ad9b6;
-    --pad-span: #3f4a57; --pad-tail: #64748b;
+    --surface: #131519; --plane: #0c0d0f;
+    --panel2: #191c22; --panel3: #22262f;
+    --ink: #eceef2; --ink-2: #9aa2b1; --ink-3: #676f7e;
+    --grid: #232731; --rule: #2e3442; --hair: rgba(255, 255, 255, .08);
+    --accent: #22c58b; --accent-hi: #1aa372;
+    --accent-wash: rgba(34, 197, 139, 0.12); --accent-bd: rgba(34, 197, 139, 0.32);
+    --warn: #f59e0b; --pin: #f59e0b;
+    --blue: #60a5fa; --amber: #f59e0b; --crimson: #f06565;
+    --shadow: 0 1px 2px rgba(0, 0, 0, 0.32);
+    --s1: #60a5fa; --s2: #fb923c; --s3: #22c58b; --s4: #f59e0b;
+    --s5: #f472b6; --s6: #2dd4bf; --s7: #a78bfa; --s8: #f06565;
+    --s-other: #676f7e;
+    --loss-0: #191c22; --loss-1: #0e4a38; --loss-2: #147a5a;
+    --loss-3: #22c58b; --loss-4: #4fd9a8; --loss-5: #8ae8c5;
+    --pad-span: #2a303d; --pad-tail: #4b5563;
   }
 }
 :root[data-theme="dark"] {
   color-scheme: dark;
-  --surface: #1a1a19; --plane: #0d0d0d;
-  --ink: #ffffff; --ink-2: #c3c2b7; --ink-3: #898781;
-  --grid: #2c2c2a; --rule: #383835; --hair: rgba(255, 255, 255, .10);
-  --accent: #3987e5; --accent-wash: #16243a; --warn: #fab219; --pin: #fab219;
-  --s1: #3987e5; --s2: #d95926; --s3: #199e70; --s4: #c98500;
-  --s5: #d55181; --s6: #008300; --s7: #9085e9; --s8: #e66767;
-  --loss-0: #232322; --loss-1: #0e5c40; --loss-2: #158a60;
-  --loss-3: #199e70; --loss-4: #4cc294; --loss-5: #8ad9b6;
-  --pad-span: #3f4a57; --pad-tail: #64748b;
+  --surface: #131519; --plane: #0c0d0f;
+  --panel2: #191c22; --panel3: #22262f;
+  --ink: #eceef2; --ink-2: #9aa2b1; --ink-3: #676f7e;
+  --grid: #232731; --rule: #2e3442; --hair: rgba(255, 255, 255, .08);
+  --accent: #22c58b; --accent-hi: #1aa372;
+  --accent-wash: rgba(34, 197, 139, 0.12); --accent-bd: rgba(34, 197, 139, 0.32);
+  --warn: #f59e0b; --pin: #f59e0b;
+  --blue: #60a5fa; --amber: #f59e0b; --crimson: #f06565;
+  --shadow: 0 1px 2px rgba(0, 0, 0, 0.32);
+  --s1: #60a5fa; --s2: #fb923c; --s3: #22c58b; --s4: #f59e0b;
+  --s5: #f472b6; --s6: #2dd4bf; --s7: #a78bfa; --s8: #f06565;
+  --s-other: #676f7e;
+  --loss-0: #191c22; --loss-1: #0e4a38; --loss-2: #147a5a;
+  --loss-3: #22c58b; --loss-4: #4fd9a8; --loss-5: #8ae8c5;
+  --pad-span: #2a303d; --pad-tail: #4b5563;
 }
 
 * { box-sizing: border-box; }
@@ -61,7 +82,8 @@
    hidden place stays on screen. */
 [hidden] { display: none !important; }
 body { margin: 0; background: var(--plane); color: var(--ink);
-       font: 13.5px/1.55 var(--sans); }
+       font: 13.5px/1.52 var(--sans); -webkit-font-smoothing: antialiased;
+       -webkit-text-size-adjust: 100%; }
 main { max-width: 1560px; margin: 0 auto; padding: 16px 22px 72px;
        display: flex; flex-direction: column; gap: 14px; }
 h1 { font: 600 14px/1 var(--sans); margin: 0; letter-spacing: .01em; }
@@ -130,8 +152,8 @@ kbd { font: 11px var(--mono); background: var(--surface);
          padding: 20px 6px; text-align: center; line-height: 1.7;
          text-wrap: balance; }
 
-.card { background: var(--surface); border: 1px solid var(--hair);
-        border-radius: 8px; padding: 13px 15px; }
+.card { background: var(--surface); border: 1px solid var(--grid);
+        border-radius: 10px; padding: 14px 16px; box-shadow: var(--shadow); }
 .card + .card { margin-top: 13px; }
 /* A card that folds. Closed it must still say what is inside it, so the
    summary carries a digest that the open state hides. */
@@ -174,6 +196,8 @@ table.pick tbody tr { cursor: pointer; }
 table.pick tbody tr:hover { background: var(--plane); }
 table.pick tbody tr.on { background: var(--accent-wash);
                          box-shadow: inset 2px 0 0 var(--accent); }
+table.pick tbody tr.sel { background: var(--accent-wash);
+                          box-shadow: inset 3px 0 0 var(--loss-3); }
 .scroll { max-height: 420px; overflow: auto; }
 .num { text-align: right; }
 

@@ -2731,6 +2731,359 @@ def module_and_overlap_breakdown(
     }
 
 
+# ---------- Pass 12: NVIDIA-Style Multi-Stream / Multi-Rank Overlap Swimlane ----------
+
+def _merge_tagged_spans(
+    spans: list[tuple[float, float, int]],
+    gap_us: float,
+    max_spans: int,
+) -> list[list[float | int]]:
+    """Coalesce adjacent same-tag intervals within ``gap_us`` and cap count by adaptive gap."""
+    if not spans:
+        return []
+    ordered = sorted(spans, key=lambda x: (x[0], x[1]))
+
+    def _coalesce(g: float) -> list[tuple[float, float, int]]:
+        out: list[tuple[float, float, int]] = [ordered[0]]
+        for s, e, tag in ordered[1:]:
+            ps, pe, ptag = out[-1]
+            if tag == ptag and s <= pe + g:
+                if e > pe:
+                    out[-1] = (ps, e, ptag)
+            elif s < pe:
+                # Overlapping different-tag span: keep earlier dominant end or append tail
+                if e > pe:
+                    out.append((pe, e, tag))
+            else:
+                out.append((s, e, tag))
+        return out
+
+    cur_gap = max(0.0, gap_us)
+    merged = _coalesce(cur_gap)
+    # Adaptively widen merge gap only if count exceeds budget (keeps JSON compact <100 KB)
+    while len(merged) > max_spans and cur_gap < 250_000.0:
+        cur_gap = max(cur_gap * 2.0, 200.0)
+        # First drop ultra-tiny sub-visual slivers (< cur_gap * 0.15)
+        min_keep = cur_gap * 0.15
+        filt = [x for x in merged if (x[1] - x[0]) >= min_keep]
+        if not filt:
+            break
+        # Merge adjacent intervals within cur_gap
+        nxt: list[tuple[float, float, int]] = [filt[0]]
+        for s, e, tag in filt[1:]:
+            ps, pe, ptag = nxt[-1]
+            if tag == ptag and s <= pe + cur_gap:
+                if e > pe:
+                    nxt[-1] = (ps, e, ptag)
+            elif s <= pe + cur_gap * 0.25 and (e - s) < (pe - ps) * 0.25:
+                if e > pe:
+                    nxt[-1] = (ps, e, ptag)
+            else:
+                nxt.append((s, e, tag))
+        if len(nxt) >= len(merged):
+            break
+        merged = nxt
+
+    return [[round(s / 1e3, 2), round(e / 1e3, 2), int(tag)] for s, e, tag in merged[:max_spans]]
+
+
+def _merge_plain_spans(
+    spans: list[tuple[float, float]],
+    gap_us: float,
+    max_spans: int,
+) -> list[list[float]]:
+    if not spans:
+        return []
+    merged = _merge_intervals(spans)
+    cur_gap = max(0.0, gap_us)
+
+    def _join(ivs: list[tuple[float, float]], g: float) -> list[tuple[float, float]]:
+        out: list[tuple[float, float]] = [ivs[0]]
+        for s, e in ivs[1:]:
+            ps, pe = out[-1]
+            if s <= pe + g:
+                out[-1] = (ps, max(pe, e))
+            else:
+                out.append((s, e))
+        return out
+
+    merged = _join(merged, cur_gap)
+    while len(merged) > max_spans and cur_gap < 250_000.0:
+        cur_gap = max(cur_gap * 2.0, 200.0)
+        merged = _join(merged, cur_gap)
+    return [[round(s / 1e3, 2), round(e / 1e3, 2)] for s, e in merged[:max_spans]]
+
+
+def _build_overlap_strip(
+    mc: list[tuple[float, float]],
+    mn_wait: list[tuple[float, float]],
+    mn_body: list[tuple[float, float]],
+    md: list[tuple[float, float]],
+    lo_us: float,
+    max_spans: int = 500,
+) -> list[list[float | int]]:
+    """Build exact 1D non-overlapping timeline projection:
+      0 = Pure Compute
+      1 = Compute ∩ Comm Overlap
+      2 = Compute ∩ DMA Overlap
+      3 = Exposed Comm Body
+      4 = Exposed Comm Barrier Wait
+      5 = Exposed DMA
+    """
+    pts: set[float] = set()
+    for ivs in (mc, mn_wait, mn_body, md):
+        for s, e in ivs:
+            pts.add(s)
+            pts.add(e)
+    if len(pts) < 2:
+        return []
+    xs = sorted(pts)
+
+    def _active_flags(ivs: list[tuple[float, float]]) -> list[bool]:
+        flags = [False] * (len(xs) - 1)
+        idx = 0
+        n_seg = len(flags)
+        for s, e in ivs:
+            while idx < n_seg and xs[idx + 1] <= s:
+                idx += 1
+            j = idx
+            while j < n_seg and xs[j] < e:
+                if xs[j + 1] > s:
+                    flags[j] = True
+                j += 1
+        return flags
+
+    fc = _active_flags(mc)
+    fw = _active_flags(mn_wait)
+    fb = _active_flags(mn_body)
+    fd = _active_flags(md)
+
+    tagged: list[tuple[float, float, int]] = []
+    for i in range(len(xs) - 1):
+        c, w, b, d = fc[i], fw[i], fb[i], fd[i]
+        if not (c or w or b or d):
+            continue
+        if c and (w or b):
+            st = 1
+        elif c and d:
+            st = 2
+        elif c:
+            st = 0
+        elif b:
+            st = 3
+        elif w:
+            st = 4
+        else:
+            st = 5
+        tagged.append((xs[i] - lo_us, xs[i + 1] - lo_us, st))
+
+    return _merge_tagged_spans(tagged, gap_us=150.0, max_spans=max_spans)
+
+
+def overlap_swimlane(
+    inst: ExecutionInstance,
+    *,
+    window_s: tuple[float, float] | None = None,
+    max_spans_per_lane: int = 380,
+) -> dict[str, Any]:
+    """Build compact NVIDIA-style multi-stream & multi-rank overlap swimlane data (<90 KB JSON).
+
+    Each rank gets parallel time-aligned lanes over ``[0, span_ms]``:
+      - ``compute``: ``[s_ms, e_ms, cat_idx]``
+      - ``comm_wait``: ``[s_ms, e_ms, pg_idx]`` (rendezvous barrier wait ``w_p``)
+      - ``comm_body``: ``[s_ms, e_ms, pg_idx]`` (actual transfer ``c_p``)
+      - ``h2d`` / ``d2h``: ``[s_ms, e_ms]``
+      - ``overlap``: ``[s_ms, e_ms, state]`` (exact vertical overlap projection)
+    Plus cross-rank collective ``barriers`` and ``syncs`` vertical markers.
+    """
+    if not inst.kernels and not inst.nodes:
+        return {"applicable": False, "note": "no events present"}
+
+    if inst.kernels:
+        t_min = min(k.start_us for k in inst.kernels)
+        t_max = max(k.end_us for k in inst.kernels)
+    else:
+        vnodes = [n for n in inst.nodes.values() if n.is_valid]
+        if not vnodes:
+            return {"applicable": False, "note": "no valid nodes"}
+        t_min = min(n.start_us for n in vnodes)  # type: ignore[type-var]
+        t_max = max(n.end_us for n in vnodes)  # type: ignore[type-var]
+
+    if window_s is not None:
+        lo_us = t_min + float(window_s[0]) * 1e6
+        hi_us = t_min + float(window_s[1]) * 1e6
+    else:
+        lo_us = t_min
+        hi_us = t_max
+    span_us = max(0.0, hi_us - lo_us)
+    if span_us <= 0.0:
+        return {"applicable": False, "note": "empty window"}
+
+    ranks = sorted({n.rank for n in inst.nodes.values()} | {k.rank for k in inst.kernels})
+    cat_list = [
+        "QSA/Attn",
+        "GEMM/FP8",
+        "GDN/FLA",
+        "MoE",
+        "Norm",
+        "Elementwise/Mem",
+        "CrossEntropy",
+        "Other",
+    ]
+    cat_to_idx = {c: i for i, c in enumerate(cat_list)}
+
+    pg_names: list[str] = []
+    pg_to_idx: dict[str, int] = {}
+
+    def _pg_idx(name: str) -> int:
+        nm = name or "Comm"
+        if nm not in pg_to_idx:
+            pg_to_idx[nm] = len(pg_names)
+            pg_names.append(nm)
+        return pg_to_idx[nm]
+
+    # Collect per-rank compute/dma intervals from KernelIR
+    r_comp: dict[int, list[tuple[float, float, int]]] = defaultdict(list)
+    r_comp_raw: dict[int, list[tuple[float, float]]] = defaultdict(list)
+    r_h2d: dict[int, list[tuple[float, float]]] = defaultdict(list)
+    r_d2h: dict[int, list[tuple[float, float]]] = defaultdict(list)
+    r_dma_raw: dict[int, list[tuple[float, float]]] = defaultdict(list)
+
+    for k in inst.kernels:
+        if k.end_us <= lo_us or k.start_us >= hi_us:
+            continue
+        cs = max(k.start_us, lo_us)
+        ce = min(k.end_us, hi_us)
+        if ce <= cs:
+            continue
+        if k.is_comm:
+            continue
+        if k.is_memcpy:
+            r_dma_raw[k.rank].append((cs, ce))
+            if k.memcpy_dir == "HtoD":
+                r_h2d[k.rank].append((cs - lo_us, ce - lo_us))
+            elif k.memcpy_dir == "DtoH":
+                r_d2h[k.rank].append((cs - lo_us, ce - lo_us))
+        else:
+            cidx = cat_to_idx.get(k.category, cat_to_idx["Other"])
+            r_comp[k.rank].append((cs - lo_us, ce - lo_us, cidx))
+            r_comp_raw[k.rank].append((cs, ce))
+
+    # Collect per-rank comm wait / comm body from OperationIR (has exact rendezvous_us!)
+    r_cwait: dict[int, list[tuple[float, float, int]]] = defaultdict(list)
+    r_cbody: dict[int, list[tuple[float, float, int]]] = defaultdict(list)
+    r_cwait_raw: dict[int, list[tuple[float, float]]] = defaultdict(list)
+    r_cbody_raw: dict[int, list[tuple[float, float]]] = defaultdict(list)
+
+    for n in inst.nodes.values():
+        if not n.is_valid or not n.comm_semantics.carries_comm():
+            continue
+        ns = float(n.start_us or 0.0)
+        ne = float(n.end_us or 0.0)
+        if ne <= lo_us or ns >= hi_us:
+            continue
+        rv = float(n.rendezvous_us) if n.rendezvous_us is not None else ns
+        rv = max(ns, min(ne, rv))
+        pg = str(n.comm_scope or n.meta.get("pg_domain") or n.op or "Comm")
+        pidx = _pg_idx(pg)
+        if rv > ns + 1.0:
+            ws, we = max(ns, lo_us), min(rv, hi_us)
+            if we > ws:
+                r_cwait[n.rank].append((ws - lo_us, we - lo_us, pidx))
+                r_cwait_raw[n.rank].append((ws, we))
+        if ne > rv + 1.0:
+            bs, be = max(rv, lo_us), min(ne, hi_us)
+            if be > bs:
+                r_cbody[n.rank].append((bs - lo_us, be - lo_us, pidx))
+                r_cbody_raw[n.rank].append((bs, be))
+
+    # Cross-rank collective rendezvous barriers (top 120 by max wait + body impact)
+    barriers_raw: list[tuple[float, float, int, str, float, float, int]] = []
+    for cid, members in inst.collectives.items():
+        vmem = [inst.nodes[m] for m in members if m in inst.nodes and inst.nodes[m].is_valid]
+        if len(vmem) < 2:
+            continue
+        rv_us = max(float(m.start_us or 0.0) for m in vmem)
+        if rv_us < lo_us or rv_us > hi_us:
+            continue
+        max_wait = max(float(m.barrier_wait_us or 0.0) for m in vmem)
+        mean_body = sum(float(m.comm_body_us or 0.0) for m in vmem) / len(vmem)
+        straggler = max(vmem, key=lambda m: float(m.start_us or 0.0)).rank
+        sample = vmem[0]
+        pg = str(sample.comm_scope or sample.meta.get("pg_domain") or "Comm")
+        score = max_wait * 1.5 + mean_body
+        barriers_raw.append(
+            (score, (rv_us - lo_us) / 1e3, _pg_idx(pg), str(sample.op), max_wait / 1e3, mean_body / 1e3, int(straggler))
+        )
+    barriers_raw.sort(key=lambda x: x[0], reverse=True)
+    barriers = [
+        [round(rv_ms, 2), pidx, op, round(mw, 2), round(mb, 2), strag]
+        for _, rv_ms, pidx, op, mw, mb, strag in sorted(barriers_raw[:120], key=lambda x: x[1])
+    ]
+
+    # Sync vertical markers (cudaDeviceSynchronize + top stream-syncs)
+    sync_markers: list[list[Any]] = []
+    for ev in inst.metadata.get("device_sync_events_us") or []:
+        ts = float(ev.get("start_us", 0.0))
+        dur = float(ev.get("dur_us", 0.0))
+        if ts < lo_us or ts > hi_us or dur < 50.0:
+            continue
+        sync_markers.append([round((ts - lo_us) / 1e3, 2), round(dur / 1e3, 2), int(ev.get("rank", 0)), "cudaDeviceSync"])
+    sync_markers.sort(key=lambda x: x[1], reverse=True)
+    sync_markers = sorted(sync_markers[:60], key=lambda x: x[0])
+
+    # Phase bookmarks (for quick zoom presets: Forward / Backward / Optimizer)
+    phase_bookmarks: list[dict[str, Any]] = []
+    p_raw = inst.metadata.get("phase_ranges_by_rank") or {}
+    r0_phases = p_raw.get(ranks[0], p_raw.get(str(ranks[0]), [])) if ranks else []
+    for ps, pe, pnm in r0_phases:
+        cs, ce = max(float(ps), lo_us), min(float(pe), hi_us)
+        if ce - cs >= 50_000.0:  # >= 50ms
+            phase_bookmarks.append({
+                "name": str(pnm),
+                "start_ms": round((cs - lo_us) / 1e3, 2),
+                "end_ms": round((ce - lo_us) / 1e3, 2),
+            })
+
+    # Per-rank adaptive lane budget (keep total JSON compact even for 8+ ranks)
+    lane_cap = max(140, min(max_spans_per_lane, int(2200 / max(1, len(ranks)))))
+    base_gap_us = max(200.0, span_us / 6000.0)
+    per_rank_lanes: dict[str, dict[str, Any]] = {}
+    for r in ranks:
+        mc = _merge_intervals(r_comp_raw.get(r, []))
+        mw = _merge_intervals(r_cwait_raw.get(r, []))
+        mb = _merge_intervals(r_cbody_raw.get(r, []))
+        md = _merge_intervals(r_dma_raw.get(r, []))
+        per_rank_lanes[str(r)] = {
+            "compute": _merge_tagged_spans(r_comp.get(r, []), base_gap_us, lane_cap),
+            "comm_wait": _merge_tagged_spans(r_cwait.get(r, []), base_gap_us * 0.5, lane_cap),
+            "comm_body": _merge_tagged_spans(r_cbody.get(r, []), base_gap_us * 0.5, lane_cap),
+            "h2d": _merge_plain_spans(r_h2d.get(r, []), base_gap_us, max(80, lane_cap // 2)),
+            "d2h": _merge_plain_spans(r_d2h.get(r, []), base_gap_us, max(80, lane_cap // 2)),
+            "overlap": _build_overlap_strip(mc, mw, mb, md, lo_us, max_spans=lane_cap),
+        }
+
+    return {
+        "applicable": True,
+        "span_ms": round(span_us / 1e3, 3),
+        "ranks": ranks,
+        "categories": cat_list,
+        "pg_names": pg_names,
+        "overlap_states": [
+            "Pure Compute",
+            "Compute ∩ Comm",
+            "Compute ∩ DMA",
+            "Exposed Comm Body",
+            "Barrier Wait (w_p)",
+            "Exposed DMA",
+        ],
+        "lanes": per_rank_lanes,
+        "barriers": barriers,
+        "syncs": sync_markers,
+        "phase_bookmarks": phase_bookmarks[:12],
+    }
+
+
 # ---------- Unified observation bundle ----------
 
 def observe(
@@ -2793,6 +3146,7 @@ def observe(
     }
     if include_timeline:
         out["timeline_buckets"] = timeline_buckets(inst, num_bins=num_bins, window_s=eff_window_s)
+        out["overlap_swimlane"] = overlap_swimlane(inst, window_s=eff_window_s)
     return out
 
 

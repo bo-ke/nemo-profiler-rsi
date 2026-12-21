@@ -2051,6 +2051,50 @@ class TestMGraphCore(unittest.TestCase):
             self.assertAlmostEqual(phases["Backward (incl. Recompute)"]["comm_ms"], 0.8, places=3)
             self.assertAlmostEqual(phases["Optimizer Step"]["dma_ms"], 0.5, places=3)
 
+    def test_overlap_swimlane_multirank_barriers_and_states(self):
+        """overlap_swimlane emits Compute/CommWait/CommBody/DMA lanes, overlap states, and barriers."""
+        from profiler_rsi.mgraph import passes as mpasses
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tdir = Path(tmp) / "swim"
+            tdir.mkdir()
+            # Rank 0 finishes compute at 2.0ms and enters AllReduce early (waits 1.5ms for Rank 1)
+            # Rank 1 finishes compute at 3.5ms (straggler!) and both execute 1.0ms comm body [3.5, 4.5ms]
+            for r, comp_dur, comm_start, comm_dur in (
+                (0, 2000.0, 2000.0, 2500.0),
+                (1, 3500.0, 3500.0, 1000.0),
+            ):
+                (tdir / f"rank-{r}.json").write_text(
+                    json.dumps(
+                        {
+                            "baseTimeNanoseconds": 5_000_000_000,
+                            "traceEvents": [
+                                {"ph": "X", "cat": "kernel", "name": "_gqa_fwd_v2_kernel", "ts": 1000.0, "dur": comp_dur, "pid": 0, "tid": 7, "args": {"device": 0, "stream": 7}},
+                                {"ph": "X", "cat": "kernel", "name": "ncclDevKernel_AllReduce_RING_LL", "ts": 1000.0 + comm_start, "dur": comm_dur, "pid": 0, "tid": 8, "args": {"device": 0, "stream": 8}},
+                                {"ph": "X", "cat": "gpu_memcpy", "name": "Memcpy DtoH (Device -> Pinned)", "ts": 1500.0, "dur": 1000.0, "pid": 0, "tid": 9, "args": {"device": 0, "stream": 9}},
+                            ],
+                        }
+                    ),
+                    encoding="utf-8",
+                )
+            inst = load_chrome_traces([tdir / "rank-0.json", tdir / "rank-1.json"])
+            sw = mpasses.overlap_swimlane(inst)
+            self.assertTrue(sw["applicable"])
+            self.assertEqual(sw["ranks"], [0, 1])
+            self.assertAlmostEqual(sw["span_ms"], 4.5, places=2)
+            # Rank 0 must have comm_wait (waiting on straggler rank 1) + comm_body + d2h + overlap
+            r0 = sw["lanes"]["0"]
+            self.assertGreaterEqual(len(r0["compute"]), 1)
+            self.assertGreaterEqual(len(r0["comm_wait"]), 1)
+            self.assertGreaterEqual(len(r0["comm_body"]), 1)
+            self.assertGreaterEqual(len(r0["d2h"]), 1)
+            self.assertGreaterEqual(len(r0["overlap"]), 1)
+            # Cross-rank barrier must identify rank 1 as straggler at rendezvous ~3.5ms
+            self.assertGreaterEqual(len(sw["barriers"]), 1)
+            b0 = sw["barriers"][0]
+            self.assertAlmostEqual(b0[0], 3.5, places=1)
+            self.assertEqual(b0[5], 1)
+
 
 if __name__ == "__main__":
     unittest.main()

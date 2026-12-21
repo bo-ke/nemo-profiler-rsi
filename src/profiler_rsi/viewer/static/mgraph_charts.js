@@ -15,12 +15,70 @@
     "Norm": "var(--s5)",
     "Elementwise/Mem": "var(--s6)",
     "Memcpy_DtoH": "var(--s2)",
-    "Memcpy_HtoD": "#0ea5e9",
-    "Memcpy_DtoD": "#64748b",
-    "Memset": "#94a3b8",
-    "CrossEntropy": "#a855f7",
+    "Memcpy_HtoD": "var(--s6)",
+    "Memcpy_DtoD": "var(--s-other)",
+    "Memset": "var(--pad-tail)",
+    "CrossEntropy": "var(--s5)",
     "Other": "var(--s-other)",
   };
+
+  function readCssTokens() {
+    if (typeof getComputedStyle !== "function" || !document.documentElement) {
+      return {
+        plane: "#f7f7f4", surface: "#ffffff", panel2: "#f3f3ee", grid: "#e4e3dc", rule: "#d5d4cc",
+        ink: "#18181b", ink2: "#52525b", ink3: "#8a8a93", accent: "#0d7a5f", accentWash: "rgba(13,122,95,0.12)",
+        blue: "#1d5fa7", amber: "#b45309", crimson: "#c23333",
+        s1: "#1d5fa7", s2: "#d97706", s3: "#0d7a5f", s4: "#b45309",
+        s5: "#be4b82", s6: "#0f766e", s7: "#5b4bb7", s8: "#c23333", other: "#8a8a93",
+        mono: "monospace", sans: "sans-serif",
+      };
+    }
+    const cs = getComputedStyle(document.documentElement);
+    const g = (k, fb) => (cs.getPropertyValue(k) || "").trim() || fb;
+    return {
+      plane: g("--plane", "#f7f7f4"),
+      surface: g("--surface", "#ffffff"),
+      panel2: g("--panel2", "#f3f3ee"),
+      grid: g("--grid", "#e4e3dc"),
+      rule: g("--rule", "#d5d4cc"),
+      ink: g("--ink", "#18181b"),
+      ink2: g("--ink-2", "#52525b"),
+      ink3: g("--ink-3", "#8a8a93"),
+      accent: g("--accent", "#0d7a5f"),
+      accentWash: g("--accent-wash", "rgba(13,122,95,0.12)"),
+      blue: g("--blue", "#1d5fa7"),
+      amber: g("--amber", "#b45309"),
+      crimson: g("--crimson", "#c23333"),
+      s1: g("--s1", "#1d5fa7"),
+      s2: g("--s2", "#d97706"),
+      s3: g("--s3", "#0d7a5f"),
+      s4: g("--s4", "#b45309"),
+      s5: g("--s5", "#be4b82"),
+      s6: g("--s6", "#0f766e"),
+      s7: g("--s7", "#5b4bb7"),
+      s8: g("--s8", "#c23333"),
+      other: g("--s-other", "#8a8a93"),
+      mono: g("--mono", "monospace"),
+      sans: g("--sans", "sans-serif"),
+    };
+  }
+
+  function makeHatchPattern(ctx, bg, stripe) {
+    const p = document.createElement("canvas");
+    p.width = 8;
+    p.height = 8;
+    const pc = p.getContext("2d");
+    if (!pc) return bg;
+    pc.fillStyle = bg;
+    pc.fillRect(0, 0, 8, 8);
+    pc.strokeStyle = stripe;
+    pc.lineWidth = 1.6;
+    pc.beginPath();
+    pc.moveTo(-2, 6); pc.lineTo(6, -2);
+    pc.moveTo(2, 10); pc.lineTo(10, 2);
+    pc.stroke();
+    return ctx.createPattern(p, "repeat") || bg;
+  }
 
   function catColor(cat) {
     if (CAT_COLORS[cat]) return CAT_COLORS[cat];
@@ -247,10 +305,10 @@
     );
 
     const segs = [
-      { k: "纯计算 (Compute Only)", ms: wo.compute_only_ms, pct: wo.compute_only_pct, c: "var(--s1)" },
-      { k: "计算∩通信重叠 (Overlap)", ms: wo.compute_comm_overlap_ms, pct: wo.compute_comm_overlap_pct, c: "var(--s3)" },
-      { k: "计算∩DMA重叠 (Overlap)", ms: wo.compute_dma_overlap_ms, pct: wo.compute_dma_overlap_pct, c: "#14b8a6" },
-      { k: "暴露通信 (Exposed Comm)", ms: wo.comm_only_exposed_ms, pct: wo.comm_only_exposed_pct, c: "var(--s8)" },
+      { k: "纯计算 (Compute Only)", ms: wo.compute_only_ms, pct: wo.compute_only_pct, c: "var(--blue)" },
+      { k: "计算∩通信重叠 (Overlap)", ms: wo.compute_comm_overlap_ms, pct: wo.compute_comm_overlap_pct, c: "var(--accent)" },
+      { k: "计算∩DMA重叠 (Overlap)", ms: wo.compute_dma_overlap_ms, pct: wo.compute_dma_overlap_pct, c: "var(--s6)" },
+      { k: "暴露通信 (Exposed Comm)", ms: wo.comm_only_exposed_ms, pct: wo.comm_only_exposed_pct, c: "var(--crimson)" },
       { k: "暴露DMA (Exposed DMA)", ms: wo.dma_only_exposed_ms, pct: wo.dma_only_exposed_pct, c: "var(--s2)" },
       { k: "GPU 空闲 (Idle)", ms: wo.gpu_idle_ms, pct: wo.gpu_idle_pct, c: "var(--pad-span)" },
     ];
@@ -450,6 +508,509 @@
     });
 
     drawModTable();
+    return card;
+  }
+
+  // ---------- 1.7 NVIDIA-Style Interactive Compute / Comm / Barrier Overlap Swimlane ----------
+  function renderOverlapSwimlaneCard(obs, sourceInfo) {
+    const sw = obs.overlap_swimlane || {};
+    if (!sw.applicable || !sw.span_ms || !sw.lanes) return null;
+
+    const ranks = sw.ranks || [];
+    const spanMs = Math.max(Number(sw.span_ms || 0), 1e-3);
+    const cats = sw.categories || [];
+    const pgs = sw.pg_names || [];
+    const barriers = sw.barriers || [];
+    const syncs = sw.syncs || [];
+
+    let mode = ranks.length > 1 ? "multi" : "single"; // "single" | "multi"
+    let curRank = String(ranks[0] != null ? ranks[0] : 0);
+    let showBarriers = true;
+    let viewLo = 0.0;
+    let viewHi = spanMs;
+    let hoverX = null;
+    let hoverY = null;
+    let dragStart = null;
+    let dragCur = null;
+    let panAnchor = null;
+
+    const card = el("section", { class: "card" });
+
+    // Mode switch (Cauldron segmented pill)
+    const btnSingle = el("button", { class: mode === "single" ? "active" : "", text: "单卡多流泳道 (Compute/Comm/DMA)" });
+    const btnMulti = el("button", { class: mode === "multi" ? "active" : "", text: `多卡同步泳道 (${ranks.length} Ranks + Barrier)` });
+    const modeTabs = el("div", { class: "mg-seg-tabs" }, ranks.length > 1 ? [btnSingle, btnMulti] : [btnSingle]);
+
+    const rankSel = el("select");
+    for (const r of ranks) {
+      rankSel.appendChild(el("option", { value: String(r), text: `rank-${r}` }));
+    }
+    const rankWrap = el("label", { style: mode === "single" ? "" : "display:none" }, ["Rank", rankSel]);
+
+    const barChk = el("input", { type: "checkbox", checked: "" });
+    const barLbl = el("label", null, [barChk, "Barrier 竖线"]);
+
+    const btnZIn = el("button", { text: "＋", title: "放大 (+)" });
+    const btnZOut = el("button", { text: "－", title: "缩小 (-)" });
+    const btnReset = el("button", { text: "重置", title: "重置全步 (0)" });
+    const winReadout = el("span", { class: "meta", text: `0.0 – ${spanMs.toFixed(1)} ms` });
+
+    card.appendChild(
+      el("div", { class: "head" }, [
+        el("h2", { text: "计算流 · 通信流 · Barrier Overlap 并发泳道（NVIDIA 风格）" }),
+        el("span", { class: "grow" }),
+        el("span", { class: "hint", html: "<kbd>框选</kbd>放大 · <kbd>滚轮</kbd>缩放 · <kbd>Shift+拖</kbd>平移 · <kbd>双击</kbd>重置" }),
+      ])
+    );
+
+    const ctrl = el("div", { class: "mg-swim-ctrl" }, [
+      modeTabs,
+      rankWrap,
+      barLbl,
+      el("span", { class: "grow" }),
+      winReadout,
+      el("div", { class: "btns" }, [btnZIn, btnZOut, btnReset]),
+    ]);
+    card.appendChild(ctrl);
+
+    const canvas = el("canvas");
+    const canvasWrap = el("div", { class: "mg-canvas-wrap" }, [canvas]);
+    card.appendChild(canvasWrap);
+
+    const legend = el("div", { class: "mg-legend" }, [
+      el("span", { class: "mg-leg-item" }, [el("i", { class: "kdot", style: "background:var(--blue)" }), "计算流 Compute"]),
+      el("span", { class: "mg-leg-item" }, [el("i", { class: "kdot", style: "background:repeating-linear-gradient(-45deg,var(--amber),var(--amber) 2px,transparent 2px,transparent 5px);border:1px solid var(--amber)" }), "Comm Barrier Wait (w_p)"]),
+      el("span", { class: "mg-leg-item" }, [el("i", { class: "kdot", style: "background:var(--crimson)" }), "Comm 真实传输 Body (c_p)"]),
+      el("span", { class: "mg-leg-item" }, [el("i", { class: "kdot", style: "background:var(--accent)" }), "真重叠 (Compute ∩ Comm)"]),
+      el("span", { class: "mg-leg-item" }, [el("i", { class: "kdot", style: "background:var(--s6)" }), "DMA H2D"]),
+      el("span", { class: "mg-leg-item" }, [el("i", { class: "kdot", style: "background:var(--s2)" }), "DMA D2H"]),
+      el("span", { class: "mg-leg-item" }, [el("i", { class: "kdot", style: "background:var(--amber);width:2px;height:10px" }), "Rendezvous Barrier / Sync"]),
+    ]);
+    card.appendChild(legend);
+
+    const zoomBar = el("div", { class: "mg-zoombar" });
+    card.appendChild(zoomBar);
+
+    function updateZoomBar() {
+      const loS = (viewLo / 1000).toFixed(3);
+      const hiS = (viewHi / 1000).toFixed(3);
+      const srcPath = (sourceInfo && sourceInfo.path) || "<trace_dir>";
+      const rArg = mode === "single" ? curRank : String(ranks[0] || 0);
+      winReadout.textContent = `${viewLo.toFixed(1)} – ${viewHi.toFixed(1)} ms (Δ ${(viewHi - viewLo).toFixed(1)} ms)`;
+      zoomBar.innerHTML = `<span class="meta">当前窗口微秒级 Perfetto 导出:</span> <code>profiler_rsi mgraph export-trace "${esc(srcPath)}" --diagnose --window ${loS} ${hiS} --merge-rank ${rArg} -o zoom_${loS}_${hiS}s.json.gz</code>`;
+    }
+
+    const PAD_L = 114;
+    const PAD_R = 16;
+    const PAD_T = 22;
+    const PAD_B = 26;
+
+    function layoutMetrics() {
+      if (mode === "single") {
+        const lanes = [
+          { id: "compute", label: "Compute 流", y: PAD_T, h: 36 },
+          { id: "comm", label: "Comm 流 (NCCL)", y: PAD_T + 44, h: 32 },
+          { id: "h2d", label: "DMA H2D 流", y: PAD_T + 84, h: 20 },
+          { id: "d2h", label: "DMA D2H 流", y: PAD_T + 110, h: 20 },
+          { id: "overlap", label: "Overlap 投影", y: PAD_T + 144, h: 24 },
+        ];
+        return { lanes, totalH: PAD_T + 174 + PAD_B };
+      }
+      const rowH = ranks.length <= 4 ? 38 : 28;
+      const lanes = ranks.map((r, i) => ({
+        id: "rank",
+        rank: String(r),
+        label: `rank-${r}`,
+        y: PAD_T + i * (rowH + 5),
+        h: rowH,
+      }));
+      return { lanes, totalH: PAD_T + ranks.length * (rowH + 5) + PAD_B + 4 };
+    }
+
+    function clampView(lo, hi) {
+      const minSpan = Math.max(2.0, spanMs * 0.001);
+      let s = Math.max(minSpan, Math.min(spanMs, hi - lo));
+      let a = Math.max(0, Math.min(spanMs - s, lo));
+      viewLo = a;
+      viewHi = a + s;
+    }
+
+    function catPalette(tk) {
+      return [tk.s7, tk.s1, tk.s3, tk.s4, tk.s5, tk.s6, tk.s5, tk.other];
+    }
+
+    function overlapPalette(tk) {
+      return [tk.blue, tk.accent, tk.s6, tk.crimson, tk.amber, tk.s2];
+    }
+
+    function draw() {
+      const ctx = canvas.getContext && canvas.getContext("2d");
+      if (!ctx) return;
+      const tk = readCssTokens();
+      const { lanes, totalH } = layoutMetrics();
+      const cssW = Math.max(480, canvasWrap.clientWidth || 920);
+      const dpr = (typeof window !== "undefined" && window.devicePixelRatio) ? Math.min(2, window.devicePixelRatio) : 1;
+      canvas.width = Math.round(cssW * dpr);
+      canvas.height = Math.round(totalH * dpr);
+      canvas.style.height = totalH + "px";
+      ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+
+      const pw = cssW - PAD_L - PAD_R;
+      const vSpan = Math.max(1e-6, viewHi - viewLo);
+      const tx = (ms) => PAD_L + ((ms - viewLo) / vSpan) * pw;
+
+      // Clear background
+      ctx.fillStyle = tk.plane;
+      ctx.fillRect(0, 0, cssW, totalH);
+
+      const hatchWait = makeHatchPattern(ctx, tk.panel2, tk.amber);
+      const catCols = catPalette(tk);
+      const ovCols = overlapPalette(tk);
+
+      // Time axis gridlines + header ticks
+      ctx.font = `10px ${tk.mono}`;
+      ctx.textBaseline = "middle";
+      const nTicks = Math.max(4, Math.min(10, Math.floor(pw / 95)));
+      for (let i = 0; i <= nTicks; i++) {
+        const ms = viewLo + (vSpan * i) / nTicks;
+        const x = tx(ms);
+        ctx.strokeStyle = tk.grid;
+        ctx.lineWidth = 1;
+        ctx.beginPath();
+        ctx.moveTo(x, PAD_T - 4);
+        ctx.lineTo(x, totalH - PAD_B);
+        ctx.stroke();
+
+        ctx.fillStyle = tk.ink3;
+        ctx.textAlign = i === 0 ? "left" : (i === nTicks ? "right" : "center");
+        const lbl = vSpan >= 2000 ? `${(ms / 1000).toFixed(2)}s` : `${ms.toFixed(1)}ms`;
+        ctx.fillText(lbl, x, totalH - PAD_B + 13);
+      }
+
+      function drawSpans(list, y, h, fillFn) {
+        if (!list) return;
+        for (let i = 0; i < list.length; i++) {
+          const item = list[i];
+          const s = item[0], e = item[1];
+          if (e < viewLo || s > viewHi) continue;
+          const x1 = Math.max(PAD_L, tx(s));
+          const x2 = Math.min(PAD_L + pw, tx(e));
+          const w = Math.max(1.0, x2 - x1);
+          ctx.fillStyle = fillFn(item);
+          ctx.fillRect(x1, y, w, h);
+        }
+      }
+
+      if (mode === "single") {
+        const rl = sw.lanes[curRank] || {};
+        // Lane boxes & labels
+        for (const ln of lanes) {
+          ctx.fillStyle = tk.surface;
+          ctx.fillRect(PAD_L, ln.y, pw, ln.h);
+          ctx.strokeStyle = tk.grid;
+          ctx.strokeRect(PAD_L + 0.5, ln.y + 0.5, pw - 1, ln.h - 1);
+
+          ctx.fillStyle = ln.id === "overlap" ? tk.ink : tk.ink2;
+          ctx.font = `${ln.id === "overlap" ? "600 " : ""}11px ${tk.sans}`;
+          ctx.textAlign = "right";
+          ctx.fillText(ln.label, PAD_L - 10, ln.y + ln.h / 2);
+        }
+
+        // Dashed divider above Overlap strip
+        const ovLane = lanes[4];
+        ctx.save();
+        ctx.strokeStyle = tk.rule;
+        ctx.setLineDash([4, 3]);
+        ctx.beginPath();
+        ctx.moveTo(8, ovLane.y - 7);
+        ctx.lineTo(cssW - PAD_R, ovLane.y - 7);
+        ctx.stroke();
+        ctx.restore();
+
+        // Draw stream contents
+        drawSpans(rl.compute, lanes[0].y + 2, lanes[0].h - 4, (it) => catCols[it[2] % catCols.length]);
+        drawSpans(rl.comm_wait, lanes[1].y + 2, lanes[1].h - 4, () => hatchWait);
+        drawSpans(rl.comm_body, lanes[1].y + 2, lanes[1].h - 4, () => tk.crimson);
+        drawSpans(rl.h2d, lanes[2].y + 2, lanes[2].h - 4, () => tk.s6);
+        drawSpans(rl.d2h, lanes[3].y + 2, lanes[3].h - 4, () => tk.s2);
+        drawSpans(rl.overlap, ovLane.y + 2, ovLane.h - 4, (it) => {
+          if (it[2] === 4) return hatchWait;
+          return ovCols[it[2]] || tk.other;
+        });
+
+        // Draw vertical barrier & sync lines
+        if (showBarriers) {
+          const yTop = lanes[0].y;
+          const yBot = lanes[3].y + lanes[3].h;
+          ctx.save();
+          ctx.setLineDash([2, 3]);
+          ctx.lineWidth = 1;
+          for (const b of barriers) {
+            const rv = b[0];
+            if (rv < viewLo || rv > viewHi) continue;
+            const bx = tx(rv);
+            ctx.strokeStyle = tk.amber;
+            ctx.globalAlpha = 0.55;
+            ctx.beginPath();
+            ctx.moveTo(bx, lanes[1].y - 2);
+            ctx.lineTo(bx, lanes[1].y + lanes[1].h + 2);
+            ctx.stroke();
+          }
+          for (const sy of syncs) {
+            if (String(sy[2]) !== curRank) continue;
+            const st = sy[0];
+            if (st < viewLo || st > viewHi) continue;
+            const sx = tx(st);
+            ctx.strokeStyle = tk.crimson;
+            ctx.globalAlpha = 0.72;
+            ctx.beginPath();
+            ctx.moveTo(sx, yTop);
+            ctx.lineTo(sx, yBot);
+            ctx.stroke();
+          }
+          ctx.restore();
+        }
+      } else {
+        // Multi-rank synchronized swimlanes: each rank shows Compute/DMA (top) + Comm Wait/Body (bottom)
+        for (const ln of lanes) {
+          const rl = sw.lanes[ln.rank] || {};
+          ctx.fillStyle = tk.surface;
+          ctx.fillRect(PAD_L, ln.y, pw, ln.h);
+          ctx.strokeStyle = tk.grid;
+          ctx.strokeRect(PAD_L + 0.5, ln.y + 0.5, pw - 1, ln.h - 1);
+
+          ctx.fillStyle = tk.ink2;
+          ctx.font = `11px ${tk.mono}`;
+          ctx.textAlign = "right";
+          ctx.fillText(ln.label, PAD_L - 10, ln.y + ln.h / 2);
+
+          const hComp = Math.floor((ln.h - 4) * 0.56);
+          const hComm = (ln.h - 4) - hComp - 1;
+          const yComp = ln.y + 2;
+          const yComm = yComp + hComp + 1;
+
+          // Compute + DMA on top sub-strip
+          drawSpans(rl.compute, yComp, hComp, () => tk.blue);
+          drawSpans(rl.d2h, yComp, Math.max(3, Math.floor(hComp * 0.45)), () => tk.s2);
+          drawSpans(rl.h2d, yComp + Math.floor(hComp * 0.55), Math.max(3, Math.floor(hComp * 0.45)), () => tk.s6);
+          // Comm Wait (hatched) + Comm Body (solid crimson) on bottom sub-strip
+          drawSpans(rl.comm_wait, yComm, hComm, () => hatchWait);
+          drawSpans(rl.comm_body, yComm, hComm, () => tk.crimson);
+        }
+
+        // Cross-rank vertical rendezvous barrier lines + straggler dots!
+        if (showBarriers && lanes.length) {
+          const yTop = lanes[0].y;
+          const yBot = lanes[lanes.length - 1].y + lanes[lanes.length - 1].h;
+          const rankY = Object.fromEntries(lanes.map((l) => [l.rank, l.y + l.h / 2]));
+          ctx.save();
+          ctx.setLineDash([3, 3]);
+          ctx.lineWidth = 1;
+          for (const b of barriers) {
+            const rv = b[0], strag = String(b[5]);
+            if (rv < viewLo || rv > viewHi) continue;
+            const bx = tx(rv);
+            ctx.strokeStyle = tk.amber;
+            ctx.globalAlpha = 0.52;
+            ctx.beginPath();
+            ctx.moveTo(bx, yTop);
+            ctx.lineTo(bx, yBot);
+            ctx.stroke();
+            if (rankY[strag] != null) {
+              ctx.globalAlpha = 0.95;
+              ctx.fillStyle = tk.crimson;
+              ctx.beginPath();
+              ctx.arc(bx, rankY[strag], 3.0, 0, Math.PI * 2);
+              ctx.fill();
+            }
+          }
+          ctx.restore();
+        }
+      }
+
+      // Active drag-to-zoom selection brush
+      if (dragStart != null && dragCur != null) {
+        const x1 = Math.max(PAD_L, Math.min(dragStart, dragCur));
+        const x2 = Math.min(PAD_L + pw, Math.max(dragStart, dragCur));
+        ctx.fillStyle = tk.accentWash;
+        ctx.fillRect(x1, PAD_T, x2 - x1, totalH - PAD_T - PAD_B);
+        ctx.strokeStyle = tk.accent;
+        ctx.lineWidth = 1.2;
+        ctx.strokeRect(x1, PAD_T, x2 - x1, totalH - PAD_T - PAD_B);
+      }
+
+      // Hover crosshair
+      if (hoverX != null && hoverX >= PAD_L && hoverX <= PAD_L + pw) {
+        ctx.save();
+        ctx.strokeStyle = tk.ink;
+        ctx.globalAlpha = 0.55;
+        ctx.lineWidth = 1;
+        ctx.beginPath();
+        ctx.moveTo(hoverX, PAD_T);
+        ctx.lineTo(hoverX, totalH - PAD_B);
+        ctx.stroke();
+        ctx.restore();
+      }
+      updateZoomBar();
+    }
+
+    function findSpan(list, tMs) {
+      if (!list) return null;
+      for (let i = 0; i < list.length; i++) {
+        if (list[i][0] <= tMs && tMs <= list[i][1]) return list[i];
+      }
+      return null;
+    }
+
+    function handleHover(ev) {
+      const rect = canvas.getBoundingClientRect();
+      const x = ev.clientX - rect.left;
+      const y = ev.clientY - rect.top;
+      hoverX = x;
+      hoverY = y;
+      const pw = rect.width - PAD_L - PAD_R;
+      if (x < PAD_L || x > PAD_L + pw) {
+        hideTip();
+        draw();
+        return;
+      }
+      const tMs = viewLo + ((x - PAD_L) / pw) * (viewHi - viewLo);
+      const { lanes } = layoutMetrics();
+      const ln = lanes.find((l) => y >= l.y && y <= l.y + l.h);
+
+      let html = `<b>t = ${tMs.toFixed(2)} ms</b> (${(tMs / 1000).toFixed(4)} s)`;
+      if (ln) {
+        const rk = mode === "single" ? curRank : ln.rank;
+        const rl = sw.lanes[rk] || {};
+        html += ` · <b>${esc(ln.label)}</b>`;
+        const cHit = findSpan(rl.compute, tMs);
+        const wHit = findSpan(rl.comm_wait, tMs);
+        const bHit = findSpan(rl.comm_body, tMs);
+        const hHit = findSpan(rl.h2d, tMs);
+        const dHit = findSpan(rl.d2h, tMs);
+        const oHit = findSpan(rl.overlap, tMs);
+        if (cHit) html += `<br>Compute: <b>${esc(cats[cHit[2]] || "Compute")}</b> [${cHit[0]}–${cHit[1]} ms]`;
+        if (wHit) html += `<br>Comm WAIT (w_p): <b>${esc(pgs[wHit[2]] || "Comm")}</b> [${wHit[0]}–${wHit[1]} ms]`;
+        if (bHit) html += `<br>Comm BODY (c_p): <b>${esc(pgs[bHit[2]] || "Comm")}</b> [${bHit[0]}–${bHit[1]} ms]`;
+        if (hHit) html += `<br>DMA H2D: [${hHit[0]}–${hHit[1]} ms]`;
+        if (dHit) html += `<br>DMA D2H: [${dHit[0]}–${dHit[1]} ms]`;
+        if (oHit && sw.overlap_states) html += `<br>Overlap 状态: <b>${esc(sw.overlap_states[oHit[2]] || "")}</b>`;
+      }
+      // Check nearest barrier within 6px
+      const tolMs = (6 / Math.max(1, pw)) * (viewHi - viewLo);
+      const nearB = showBarriers ? barriers.find((b) => Math.abs(b[0] - tMs) <= tolMs) : null;
+      if (nearB) {
+        html += `<br><b>Barrier @ ${nearB[0]} ms</b> · ${esc(pgs[nearB[1]] || "")} ${esc(nearB[2])}<br>max wait=${nearB[3]}ms · body=${nearB[4]}ms · straggler=<b>rank-${nearB[5]}</b>`;
+      }
+      showTip(ev, html);
+      draw();
+    }
+
+    canvas.addEventListener("mousemove", (ev) => {
+      const rect = canvas.getBoundingClientRect();
+      const x = ev.clientX - rect.left;
+      const pw = rect.width - PAD_L - PAD_R;
+      if (panAnchor != null) {
+        const dt = -((x - panAnchor.x) / Math.max(1, pw)) * (panAnchor.hi - panAnchor.lo);
+        clampView(panAnchor.lo + dt, panAnchor.hi + dt);
+        draw();
+        return;
+      }
+      if (dragStart != null) {
+        dragCur = x;
+        draw();
+        return;
+      }
+      handleHover(ev);
+    });
+    canvas.addEventListener("mousedown", (ev) => {
+      const rect = canvas.getBoundingClientRect();
+      const x = ev.clientX - rect.left;
+      if (ev.shiftKey) {
+        panAnchor = { x, lo: viewLo, hi: viewHi };
+      } else if (x >= PAD_L && x <= rect.width - PAD_R) {
+        dragStart = x;
+        dragCur = x;
+      }
+    });
+    const finishDrag = () => {
+      if (panAnchor != null) { panAnchor = null; return; }
+      if (dragStart != null && dragCur != null) {
+        const rect = canvas.getBoundingClientRect();
+        const pw = Math.max(1, rect.width - PAD_L - PAD_R);
+        const x1 = Math.max(PAD_L, Math.min(dragStart, dragCur));
+        const x2 = Math.min(PAD_L + pw, Math.max(dragStart, dragCur));
+        if (x2 - x1 >= 8) {
+          const nLo = viewLo + ((x1 - PAD_L) / pw) * (viewHi - viewLo);
+          const nHi = viewLo + ((x2 - PAD_L) / pw) * (viewHi - viewLo);
+          clampView(nLo, nHi);
+        }
+      }
+      dragStart = null;
+      dragCur = null;
+      draw();
+    };
+    canvas.addEventListener("mouseup", finishDrag);
+    canvas.addEventListener("mouseleave", () => {
+      if (dragStart == null && panAnchor == null) {
+        hoverX = null;
+        hideTip();
+        draw();
+      } else {
+        finishDrag();
+      }
+    });
+    canvas.addEventListener("dblclick", () => { clampView(0, spanMs); draw(); });
+    canvas.addEventListener("wheel", (ev) => {
+      ev.preventDefault();
+      const rect = canvas.getBoundingClientRect();
+      const pw = Math.max(1, rect.width - PAD_L - PAD_R);
+      const frac = Math.max(0, Math.min(1, (ev.clientX - rect.left - PAD_L) / pw));
+      const pivot = viewLo + frac * (viewHi - viewLo);
+      const factor = ev.deltaY > 0 ? 1.35 : 1 / 1.35;
+      const newSpan = (viewHi - viewLo) * factor;
+      clampView(pivot - frac * newSpan, pivot + (1 - frac) * newSpan);
+      draw();
+    }, { passive: false });
+
+    btnSingle.addEventListener("click", () => {
+      mode = "single";
+      btnSingle.classList.add("active");
+      btnMulti.classList.remove("active");
+      rankWrap.style.display = "";
+      draw();
+    });
+    btnMulti.addEventListener("click", () => {
+      mode = "multi";
+      btnMulti.classList.add("active");
+      btnSingle.classList.remove("active");
+      rankWrap.style.display = "none";
+      draw();
+    });
+    rankSel.addEventListener("change", () => { curRank = rankSel.value; draw(); });
+    barChk.addEventListener("change", () => { showBarriers = barChk.checked; draw(); });
+    btnZIn.addEventListener("click", () => {
+      const mid = (viewLo + viewHi) / 2, half = (viewHi - viewLo) * 0.3;
+      clampView(mid - half, mid + half);
+      draw();
+    });
+    btnZOut.addEventListener("click", () => {
+      const mid = (viewLo + viewHi) / 2, half = (viewHi - viewLo) * 0.85;
+      clampView(mid - half, mid + half);
+      draw();
+    });
+    btnReset.addEventListener("click", () => { clampView(0, spanMs); draw(); });
+
+    // Re-draw on resize & light/dark theme toggle
+    if (typeof ResizeObserver === "function") {
+      new ResizeObserver(() => draw()).observe(canvasWrap);
+    }
+    if (typeof MutationObserver === "function" && document.documentElement) {
+      new MutationObserver(() => draw()).observe(document.documentElement, { attributes: true, attributeFilter: ["data-theme"] });
+    }
+    if (typeof requestAnimationFrame === "function") requestAnimationFrame(draw);
+    else draw();
+
     return card;
   }
 
@@ -1193,7 +1754,7 @@
         const h2dH = h2d * (hDma / 2 - 2);
         const d2hH = d2h * (hDma / 2 - 2);
         if (h2dH > 0.3) {
-          svg.appendChild(svgEl("rect", { x: x.toFixed(2), y: (yDmaMid - h2dH).toFixed(2), width: w.toFixed(2), height: h2dH.toFixed(2), fill: "#0ea5e9", opacity: "0.9" }));
+          svg.appendChild(svgEl("rect", { x: x.toFixed(2), y: (yDmaMid - h2dH).toFixed(2), width: w.toFixed(2), height: h2dH.toFixed(2), fill: "var(--s6)", opacity: "0.9" }));
         }
         if (d2hH > 0.3) {
           svg.appendChild(svgEl("rect", { x: x.toFixed(2), y: yDmaMid.toFixed(2), width: w.toFixed(2), height: d2hH.toFixed(2), fill: "var(--s2)", opacity: "0.9" }));
@@ -1258,7 +1819,7 @@
       el("div", { class: "mg-legend", style: "margin-bottom:8px" }, [
         el("span", { class: "mg-leg-item" }, [el("i", { class: "kdot", style: "background:var(--s1)" }), "Compute"]),
         el("span", { class: "mg-leg-item" }, [el("i", { class: "kdot", style: "background:var(--s8)" }), "Comm"]),
-        el("span", { class: "mg-leg-item" }, [el("i", { class: "kdot", style: "background:#0ea5e9" }), "H2D ↑"]),
+        el("span", { class: "mg-leg-item" }, [el("i", { class: "kdot", style: "background:var(--s6)" }), "H2D ↑"]),
         el("span", { class: "mg-leg-item" }, [el("i", { class: "kdot", style: "background:var(--s2)" }), "D2H ↓"]),
         el("span", { class: "mg-leg-item" }, [el("i", { class: "kdot", style: "background:var(--loss-2)" }), "DMA-Free Window"]),
         el("span", { class: "mg-leg-item" }, [el("i", { class: "kdot", style: "background:var(--s4)" }), "Sync Bubble"]),
@@ -1528,6 +2089,30 @@
     return card;
   }
 
+  // Helper: wrap deep diagnostic card in Cauldron/EDF <details class="card fold">
+  function wrapFold(title, digest, innerCard, defaultOpen) {
+    if (!innerCard) return null;
+    const det = el("details", { class: "card fold" });
+    if (defaultOpen) det.setAttribute("open", "");
+    const sum = el("summary", { class: "head" }, [
+      el("h2", { text: title }),
+      el("span", { class: "grow" }),
+      el("span", { class: "meta dim", id: "f-sum", text: digest || "" }),
+    ]);
+    det.appendChild(sum);
+    // Strip outer card wrapper chrome so fold isn't double-bordered
+    const body = el("div", { class: "fold-body" });
+    while (innerCard.firstChild) body.appendChild(innerCard.firstChild);
+    // Remove duplicate first .head if it repeats title
+    if (body.firstChild && body.firstChild.className === "head") {
+      const h = body.firstChild;
+      const h2 = h.querySelector && h.querySelector("h2");
+      if (h2) h2.textContent = "";
+    }
+    det.appendChild(body);
+    return det;
+  }
+
   // ---------- Main Entrypoint ----------
   function renderReport(container, payload) {
     container.innerHTML = "";
@@ -1542,17 +2127,71 @@
     if (cmp) {
       container.appendChild(renderCompareSection(cmp));
     }
+    const swimCard = renderOverlapSwimlaneCard(obs, src);
+    if (swimCard) container.appendChild(swimCard);
     const ovCard = renderWallOverlapCard(obs);
     if (ovCard) container.appendChild(ovCard);
     const modCard = renderModulePhaseCard(obs);
     if (modCard) container.appendChild(modCard);
-    container.appendChild(renderStepAnatomy(obs));
-    container.appendChild(renderCommBreakdown(obs));
-    container.appendChild(renderKernelQuadrant(obs));
-    container.appendChild(renderTemporalStrip(obs, diag, src));
+
+    // Compact EDF-style collapsible panels for deeper passes
+    const co = obs.comm_overlap || {};
+    const kh = obs.kernel_hotspots || {};
+    const cp = obs.critical_path || {};
+    const hs = obs.host_submission_stalls || {};
+
+    const commFold = wrapFold(
+      "多卡集合通信 (Wait vs Body) & DMA 重叠明细",
+      `exposed_comm=${fmtMs(co.total_exposed_comm_ms, 1)} · exposed_dma=${fmtMs(co.total_exposed_memcpy_ms, 1)}`,
+      renderCommBreakdown(obs),
+      true
+    );
+    if (commFold) container.appendChild(commFold);
+
+    const kernFold = wrapFold(
+      `Kernel 热点 × 关键路径 × 偏斜四象限 (${(kh.hotspots || []).length}/${kh.unique_kernels || 0})`,
+      `on_cp=${fmtMs(kh.total_on_critical_path_ms, 1)}`,
+      renderKernelQuadrant(obs),
+      true
+    );
+    if (kernFold) container.appendChild(kernFold);
+
+    const anatFold = wrapFold(
+      "关键路径构成 & Host/Sync Idle 因果归因",
+      `|P|=${fmtMs(cp.path_length_ms, 1)} · host_stall=${fmtMs(hs.host_submission_stall_ms, 1)}`,
+      renderStepAnatomy(obs),
+      false
+    );
+    if (anatFold) container.appendChild(anatFold);
+
+    const tempFold = wrapFold(
+      "250-Bin 宏观时间密度带 & 异常锚点",
+      `span=${fmtMs((obs.timeline_buckets || {}).span_ms, 1)}`,
+      renderTemporalStrip(obs, diag, src),
+      false
+    );
+    if (tempFold) container.appendChild(tempFold);
+
     const diagCard = renderDiagnosePanel(diag);
-    if (diagCard) container.appendChild(diagCard);
-    container.appendChild(renderWhatIfPanel(whatIf, whatIfMeta, src));
+    if (diagCard) {
+      container.appendChild(
+        wrapFold(
+          "慢节点根因回溯 & 2×2 故障定位 (Alg. 3)",
+          `blocking=${diag.blocking_count || 0} · root_causes=${diag.root_cause_count || 0}`,
+          diagCard,
+          (diag.root_cause_count || 0) > 0
+        )
+      );
+    }
+
+    container.appendChild(
+      wrapFold(
+        "What-If 仿真收益排行 (Alg. 4 保间隙重放)",
+        whatIf.length ? `${whatIf.length} presets · top=${fmtSigned(-(whatIf[0].saved_ms || 0), "ms", 1)}` : "按需运行",
+        renderWhatIfPanel(whatIf, whatIfMeta, src),
+        whatIf.length > 0
+      )
+    );
   }
 
   global.MGraphCharts = {
