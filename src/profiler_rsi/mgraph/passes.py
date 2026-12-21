@@ -843,11 +843,11 @@ def diagnose(
             frontier.update(_entry(nid))
 
     blocking: set[str] = set()
-    while True:
-        pending = frontier - blocking
-        if not pending:
-            break
-        v_id = next(iter(pending))
+    worklist: list[str] = list(frontier)
+    while worklist:
+        v_id = worklist.pop()
+        if v_id in blocking:
+            continue
         blocking.add(v_id)
         v = valid_nodes[v_id]
         r_v = v.ready_us if v.ready_us is not None else v.start_us
@@ -856,19 +856,28 @@ def diagnose(
                 continue
             u = valid_nodes[u_id]
             if r_v is not None and u.end_us is not None and (r_v - u.end_us) <= tau_us:
-                frontier.update(_entry(u_id))
+                for nxt in _entry(u_id):
+                    if nxt not in blocking:
+                        worklist.append(nxt)
 
-    # Step 2: self-inclusive peer reference N(v)
-    peers_by_key: dict[tuple[int, int, int, str, int], list[OpNode]] = defaultdict(list)
+    # Step 2: self-inclusive peer reference N(v) (pre-aggregated in O(N))
+    peer_stats_by_key: dict[tuple[int, int, int, str, int], list[float]] = {}
     for n in valid_nodes.values():
-        peers_by_key[(*n.semantic_id, n.pp_stage)].append(n)
+        key = (*n.semantic_id, n.pp_stage)
+        acc = peer_stats_by_key.get(key)
+        if acc is None:
+            peer_stats_by_key[key] = [n.duration_us or 0.0, n.start_gap_us or 0.0, 1.0]
+        else:
+            acc[0] += n.duration_us or 0.0
+            acc[1] += n.start_gap_us or 0.0
+            acc[2] += 1.0
 
     anomalous: dict[str, dict[str, float]] = {}
     for v_id in blocking:
         v = valid_nodes[v_id]
-        peers = peers_by_key[(*v.semantic_id, v.pp_stage)]
-        d_peer = statistics.mean(p.duration_us or 0.0 for p in peers)
-        g_peer = statistics.mean(p.start_gap_us or 0.0 for p in peers)
+        sum_d, sum_g, cnt = peer_stats_by_key[(*v.semantic_id, v.pp_stage)]
+        d_peer = sum_d / cnt
+        g_peer = sum_g / cnt
         dd = (v.duration_us or 0.0) - d_peer
         dg = (v.start_gap_us or 0.0) - g_peer
         # For late-entering comm nodes (v in E), d_v is shorter than waiting peers so dd+dg cancels;
@@ -879,7 +888,7 @@ def diagnose(
                 "delta_d_us": dd,
                 "delta_g_us": dg,
                 "local_delay_us": local_delay,
-                "peer_count": float(len(peers)),
+                "peer_count": cnt,
             }
 
     # Step 3: isolate root causes R
