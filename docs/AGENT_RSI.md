@@ -75,7 +75,7 @@ Emits **`schema_version = "rsi.brief.v1"`** (guaranteed valid JSON within `--max
     {
       "rank": 1,
       "id": "compute:qsa_bwd_dkv",
-      "kind": "compute_kernel | comm_wait_straggler | comm_body_exposed | device_sync_serialization | dma_hol_blocking | host_submission_stall",
+      "kind": "compute_kernel | comm_wait_straggler | comm_body_exposed | device_sync_serialization | dma_hol_blocking | dma_exposed_offload | host_submission_stall",
       "title": "...",
       "target_symbol": "...",
       "current_ms": 2777.858,
@@ -94,6 +94,8 @@ Emits **`schema_version = "rsi.brief.v1"`** (guaranteed valid JSON within `--max
       "raw_name": "...",
       "l1": "attn",
       "total_ms": 2777.858,
+      "calls_per_rank": 320,
+      "mean_us": 8680.81,
       "pct_gpu": 12.68,
       "cp_share": 15.0,
       "skew": 1.05,
@@ -124,10 +126,29 @@ Emits **`schema_version = "rsi.query.v1"`** directly over `.rsi/timeline.sqlite`
 ### 3.4 `profiler_rsi diff <base> <cand> [--json | --md] [--gate-pct 0.80] [--cache-dir DIR] [--ingest]`
 Emits **`schema_version = "rsi.diff.v1"`** (supports cross-format `.nsys-rep` vs `.json.gz`):
 - `verdict`: `{base_step_ms, cand_step_ms, delta_step_ms, speedup_pct, gate_pct, passes_gate, summary}`
-- `causal_waterfall`: `{delta_compute_ms, delta_comm_wait_ms, delta_comm_body_ms, delta_dma_ms, delta_idle_ms}`
+- `causal_waterfall`: `{delta_compute_ms, delta_overlap_ms, delta_exposed_comm_ms, delta_dma_ms, delta_idle_ms}` (strictly conserves `delta_step_ms` within `<= 0.1 ms`), plus total-comm sub-attribution metadata `{delta_comm_wait_ms, delta_comm_body_ms}`.
 - `wins[]`: top negative-delta improvements across kernels, L1 categories, comm PGs, and system stalls/syncs
 - `regressions[]`: top positive-delta regressions (catches hidden sync/DMA/memory side effects immediately)
 - `caveats[]`: flags rank-count mismatch, cross-format comparisons, step-span ratio skew, clock alignment gaps, high GPU idle, or stale caches.
+
+### 3.5 Bidirectional Human ↔ Agent-RSI Deep-Link URLs (`profiler_rsi view`)
+
+Both the Web UI (`profiler_rsi view`) and Agent-RSI CLI share an identical step-relative coordinate space `[0, step_span_ms]` so humans and agents can hand off exact time windows losslessly:
+
+```text
+#/exp/{id}?lo=<lo_ms>&hi=<hi_ms>&rank=<r>&mode=<single|multi>&spot=<op_pattern>
+```
+
+| Query Param | Meaning |
+|---|---|
+| `lo`, `hi` | Swimlane viewport bounds in step-relative milliseconds (`[lo, hi]`) |
+| `rank` | Selected rank index (`0..N-1`) in `single` mode |
+| `mode` | Swimlane layout: `multi` (all-rank overview) or `single` (per-rank CUDA/NCCL/DMA streams) |
+| `spot` | Optional kernel/op substring or regex to highlight on the swimlane |
+
+- **UI → Agent**: Click **复制 RSI Probe** on the swimlane toolbar / caliper / inspector to copy a runnable `profiler_rsi query <target> --window <lo> <hi> [--rank <r>] [--lane ...] [--op ...] --json` command, or **复制链接** to share the exact deep-link URL.
+- **Agent → UI**: Construct `#/exp/{id}?lo=<w0>&hi=<w1>&mode=multi` directly from any `opportunity.window_ms` or `query` event interval.
+- **Module invocation**: `python3 -m profiler_rsi {ingest|brief|query|diff|...}` is supported identically to the `profiler_rsi` console script.
 
 ## 4. Anti-Hallucination Rules for RSI Agents
 

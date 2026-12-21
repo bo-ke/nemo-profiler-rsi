@@ -555,6 +555,57 @@ def comm_overlap(inst: ExecutionInstance) -> dict[str, Any]:
     by_comm_pg = {
         k: _fmt_comm(v) for k, v in sorted(comm_pg_acc.items(), key=lambda kv: kv[1]["raw_us"], reverse=True)
     }
+    # Compute worst steady-state collective barrier per PG (deprioritizing <1% / >98% step boundary artifacts)
+    if (
+        by_comm_pg
+        and inst.collectives
+        and not inst.flags.get("clock_unaligned_no_rendezvous")
+        and not inst.flags.get("single_rank_no_rendezvous")
+    ):
+        if inst.kernels:
+            origin_us = min(k.start_us for k in inst.kernels)
+            end_max_us = max(k.end_us for k in inst.kernels)
+        else:
+            vnodes = [n for n in inst.nodes.values() if n.is_valid]
+            origin_us = min(float(n.start_us or 0.0) for n in vnodes) if vnodes else 0.0
+            end_max_us = max(float(n.end_us or 0.0) for n in vnodes) if vnodes else 0.0
+        span_us = max(0.0, end_max_us - origin_us)
+        best_wb_by_pg: dict[str, tuple[tuple[int, float], dict[str, Any]]] = {}
+        for _cid, members in inst.collectives.items():
+            vmem = [inst.nodes[m] for m in members if m in inst.nodes and inst.nodes[m].is_valid]
+            if len(vmem) < 2:
+                continue
+            sample = vmem[0]
+            pg_key = str(sample.meta.get("pg_label") or sample.comm_scope or "")
+            if not pg_key or pg_key not in by_comm_pg:
+                continue
+            strag_node = max(vmem, key=lambda m: (float(m.start_us or 0.0), -m.rank))
+            rv_us = float(strag_node.start_us or 0.0)
+            earliest_us = min(float(m.start_us or 0.0) for m in vmem)
+            end_us = max(float(m.end_us or rv_us) for m in vmem)
+            max_wait = max(float(m.barrier_wait_us or 0.0) for m in vmem)
+            mean_body = sum(float(m.comm_body_us or 0.0) for m in vmem) / len(vmem)
+            rel_rv_us = rv_us - origin_us
+            is_steady = 1 if (span_us > 0.0 and 0.01 * span_us <= rel_rv_us <= 0.98 * span_us) else 0
+            score = max_wait * 1.5 + mean_body
+            cand_key = (is_steady, score)
+            prev = best_wb_by_pg.get(pg_key)
+            if prev is None or cand_key > prev[0]:
+                best_wb_by_pg[pg_key] = (
+                    cand_key,
+                    {
+                        "t_ms": round(max(0.0, rel_rv_us) / 1e3, 3),
+                        "start_ms": round(max(0.0, earliest_us - origin_us) / 1e3, 3),
+                        "end_ms": round(max(0.0, end_us - origin_us) / 1e3, 3),
+                        "wait_ms": round(max_wait / 1e3, 3),
+                        "dur_ms": round(mean_body / 1e3, 3),
+                        "straggler_rank": int(strag_node.rank),
+                    },
+                )
+        for pg_key, row in by_comm_pg.items():
+            if pg_key in best_wb_by_pg:
+                row["worst_barrier"] = best_wb_by_pg[pg_key][1]
+
     by_memcpy_kind = {
         k: _fmt_mem(v) for k, v in sorted(memcpy_acc.items(), key=lambda kv: kv[1]["exp_us"], reverse=True)
     }
@@ -783,6 +834,8 @@ def host_submission_stalls(
     merged_all = {rd: _merge_intervals(ivs) for rd, ivs in clipped_intervals_by_rd.items()}
     gpu_busy_us = sum(sum(e - s for s, e in ivs) for ivs in merged_all.values())
     gpu_span_us = gpu_busy_us + gpu_idle_us
+    n_devs = max(1, len(clipped_intervals_by_rd))
+    n_ranks = max(1, len({r for r, _ in clipped_intervals_by_rd}))
 
     top_cats = [
         {"category": c, "host_stall_ms": round(u / 1e3, 3), "count": int(cnt)}
@@ -797,6 +850,7 @@ def host_submission_stalls(
             "op": rec["op"],
             "cat": rec["cat"],
             "stall_ms": round(rec["us"] / 1e3, 3),
+            "stall_per_rank_ms": round(rec["us"] / n_devs / 1e3, 3),
             "count": int(rec["count"]),
             "mean_ms": round(rec["us"] / max(rec["count"], 1) / 1e3, 3),
             "max_ms": round(rec["max_us"] / 1e3, 3),
@@ -807,16 +861,21 @@ def host_submission_stalls(
 
     return {
         "applicable": True,
+        "rank_count": n_ranks,
+        "device_count": n_devs,
         "has_host_launch_timestamps": has_host,
         "has_cpu_op_attribution": bool(cpu_index_by_rank),
         "gpu_span_ms": round(gpu_span_us / 1e3, 3),
         "gpu_busy_ms": round(gpu_busy_us / 1e3, 3),
         "gpu_busy_pct": round(100.0 * gpu_busy_us / gpu_span_us, 2) if gpu_span_us > 0 else 0.0,
         "gpu_idle_ms": round(gpu_idle_us / 1e3, 3),
+        "gpu_idle_per_rank_ms": round(gpu_idle_us / n_devs / 1e3, 3),
         "gpu_idle_pct": round(100.0 * gpu_idle_us / gpu_span_us, 2) if gpu_span_us > 0 else 0.0,
         "host_submission_stall_ms": round(host_stall_us / 1e3, 3),
+        "host_submission_stall_per_rank_ms": round(host_stall_us / n_devs / 1e3, 3),
         "host_submission_stall_pct_of_span": round(100.0 * host_stall_us / gpu_span_us, 2) if gpu_span_us > 0 else 0.0,
         "device_sync_idle_ms": round(device_wait_us / 1e3, 3),
+        "device_sync_idle_per_rank_ms": round(device_wait_us / n_devs / 1e3, 3),
         "unattributed_idle_ms": round(unattributed_idle_us / 1e3, 3),
         "cpu_attributed_idle_ms": round(cpu_attributed_idle_us / 1e3, 3),
         "host_stall_by_category": top_cats,
@@ -1117,11 +1176,14 @@ def device_sync_serialization(
     empty_res: dict[str, Any] = {
         "applicable": False,
         "note": "no cudaDeviceSynchronize runtime events recorded",
+        "rank_count": 0,
         "total_sync_count": 0,
         "blocking_sync_count": 0,
         "unresolved_device_sync_count": 0,
         "total_device_sync_ms": 0.0,
+        "total_device_sync_per_rank_ms": 0.0,
         "serialized_async_ms": 0.0,
+        "serialized_async_per_rank_ms": 0.0,
         "primary_stream_by_rank": {},
         "primary_stream_by_device": {},
         "side_stream_breakdown": [],
@@ -1346,13 +1408,18 @@ def device_sync_serialization(
         )
     side_breakdown.sort(key=lambda row: row["serialized_ms"], reverse=True)
 
+    n_devs = max(1, len(primary_stream_by_rd))
+    n_ranks = max(1, len(primary_stream_by_rank) or len(devs_by_rank))
     return {
         "applicable": True,
+        "rank_count": n_ranks,
         "total_sync_count": total_sync_count,
         "blocking_sync_count": blocking_count,
         "unresolved_device_sync_count": unresolved_device_sync_count,
         "total_device_sync_ms": round(total_sync_us / 1e3, 3),
+        "total_device_sync_per_rank_ms": round(total_sync_us / n_devs / 1e3, 3),
         "serialized_async_ms": round(serialized_async_us / 1e3, 3),
+        "serialized_async_per_rank_ms": round(serialized_async_us / n_devs / 1e3, 3),
         "primary_stream_by_rank": primary_stream_by_rank,
         "primary_stream_by_device": primary_stream_by_device,
         "side_stream_breakdown": side_breakdown,
@@ -1394,12 +1461,17 @@ def dma_window_analysis(
     """
     empty_payload = {
         "applicable": False,
+        "rank_count": 0,
         "total_h2d_ms": 0.0,
+        "total_h2d_per_rank_ms": 0.0,
         "total_d2h_ms": 0.0,
+        "total_d2h_per_rank_ms": 0.0,
         "total_side_d2h_ms": 0.0,
         "bidir_dma_overlap_ms": 0.0,
+        "bidir_dma_overlap_per_rank_ms": 0.0,
         "bidir_dma_overlap_pct_of_min": 0.0,
         "hol_blocked_ms": 0.0,
+        "hol_blocked_per_rank_ms": 0.0,
         "hol_blocked_count": 0,
         "hol_unattributable_count": 0,
         "d2h_free_window_count": 0,
@@ -1673,14 +1745,21 @@ def dma_window_analysis(
     d2h_free_windows_all.sort(key=lambda x: x["dur_ms"], reverse=True)
     h2d_free_windows_all.sort(key=lambda x: x["dur_ms"], reverse=True)
 
+    n_devs = max(1, len(per_device))
+    n_ranks = max(1, len({d["rank"] for d in per_device}))
     return {
         "applicable": True,
+        "rank_count": n_ranks,
         "total_h2d_ms": round(total_h2d_us / 1e3, 3),
+        "total_h2d_per_rank_ms": round(total_h2d_us / n_devs / 1e3, 3),
         "total_d2h_ms": round(total_d2h_us / 1e3, 3),
+        "total_d2h_per_rank_ms": round(total_d2h_us / n_devs / 1e3, 3),
         "total_side_d2h_ms": round(total_side_d2h_us / 1e3, 3),
         "bidir_dma_overlap_ms": round(total_bidir_us / 1e3, 3),
+        "bidir_dma_overlap_per_rank_ms": round(total_bidir_us / n_devs / 1e3, 3),
         "bidir_dma_overlap_pct_of_min": round(100.0 * total_bidir_us / min_dir_us, 2) if min_dir_us > 0.0 else 0.0,
         "hol_blocked_ms": round(total_hol_us / 1e3, 3),
+        "hol_blocked_per_rank_ms": round(total_hol_us / n_devs / 1e3, 3),
         "hol_blocked_count": total_hol_count,
         "hol_unattributable_count": total_hol_unattr,
         "d2h_free_window_count": len(d2h_free_windows_all),
@@ -1750,11 +1829,14 @@ def kernel_hotspot_summary(
     if cp_node_ids is None:
         cp_node_ids = set(critical_path(inst).get("path_node_ids", ()))
 
+    origin_us = win_lo_us if win_lo_us is not None else min(k.start_us for k in inst.kernels)
+
     durs_by_name: dict[str, list[float]] = defaultdict(list)
     total_by_name: dict[str, float] = defaultdict(float)
     cp_by_name: dict[str, float] = defaultdict(float)
     cat_dur_by_name: dict[str, dict[str, float]] = defaultdict(lambda: defaultdict(float))
     per_rank_by_name: dict[str, dict[int, float]] = defaultdict(lambda: defaultdict(float))
+    peak_by_name: dict[str, tuple[float, float, float, int]] = {}  # name -> (dur, ks, ke, rank)
     active_ranks: set[int] = set()
     seen_event_keys: set[tuple[int, int]] = set()
     grand_total_us = 0.0
@@ -1779,6 +1861,9 @@ def kernel_hotspot_summary(
         total_by_name[name] += dur
         cat_dur_by_name[name][k.category] += dur
         per_rank_by_name[name][k.rank] += dur
+        prev_pk = peak_by_name.get(name)
+        if prev_pk is None or dur > prev_pk[0]:
+            peak_by_name[name] = (dur, ks, ke, k.rank)
         active_ranks.add(k.rank)
         grand_total_us += dur
         if k.op_node_id is not None and k.op_node_id in cp_node_ids:
@@ -1808,24 +1893,28 @@ def kernel_hotspot_summary(
             rank_skew = 1.0
         dom_cat = max(cat_dur_by_name[name].items(), key=lambda kv: kv[1])[0]
         cp_us = min(cp_by_name.get(name, 0.0), tot_us)
-        hotspots.append(
-            {
-                "name": name,
-                "category": dom_cat,
-                "count": cnt,
-                "total_ms": round(tot_us / 1e3, 3),
-                "per_rank_ms": round((tot_us / n_active_ranks) / 1e3, 3),
-                "pct_of_total_kernel_ms": round(100.0 * tot_us / grand_total_us, 2),
-                "on_critical_path_ms": round(cp_us / 1e3, 3),
-                "mean_us": round(mean_us, 2),
-                "p50_us": round(_percentile(durs, 0.50), 2),
-                "p95_us": round(_percentile(durs, 0.95), 2),
-                "max_us": round(durs[-1], 2),
-                "cv": round(cv, 4),
-                "rank_skew_ratio": round(rank_skew, 4),
-                "active_ranks": n_active_ranks,
-            }
-        )
+        pk = peak_by_name.get(name)
+        row_out: dict[str, Any] = {
+            "name": name,
+            "category": dom_cat,
+            "count": cnt,
+            "total_ms": round(tot_us / 1e3, 3),
+            "per_rank_ms": round((tot_us / n_active_ranks) / 1e3, 3),
+            "pct_of_total_kernel_ms": round(100.0 * tot_us / grand_total_us, 2),
+            "on_critical_path_ms": round(cp_us / 1e3, 3),
+            "mean_us": round(mean_us, 2),
+            "p50_us": round(_percentile(durs, 0.50), 2),
+            "p95_us": round(_percentile(durs, 0.95), 2),
+            "max_us": round(durs[-1], 2),
+            "cv": round(cv, 4),
+            "rank_skew_ratio": round(rank_skew, 4),
+            "active_ranks": n_active_ranks,
+        }
+        if pk is not None:
+            row_out["peak_start_ms"] = round(max(0.0, pk[1] - origin_us) / 1e3, 3)
+            row_out["peak_end_ms"] = round(max(0.0, pk[2] - origin_us) / 1e3, 3)
+            row_out["peak_rank"] = int(pk[3])
+        hotspots.append(row_out)
 
     return {
         "applicable": True,
@@ -1863,12 +1952,16 @@ def sync_bubble_analysis(
     """
     empty: dict[str, Any] = {
         "applicable": False,
+        "rank_count": 0,
         "gpu_idle_ms": 0.0,
+        "gpu_idle_per_rank_ms": 0.0,
         "total_stream_sync_count": 0,
         "bubble_sync_count": 0,
         "unresolved_sync_bubble_count": 0,
         "sync_bubble_ms": 0.0,
+        "sync_bubble_per_rank_ms": 0.0,
         "sync_drain_bubble_ms": 0.0,
+        "sync_drain_bubble_per_rank_ms": 0.0,
         "attributed_bubble_ms": 0.0,
         "attributed_drain_bubble_ms": 0.0,
         "by_cpu_op": [],
@@ -2138,6 +2231,8 @@ def sync_bubble_analysis(
     sync_drain_us = min(sync_drain_us, gpu_idle_us)
     sync_bubble_us = min(sync_bubble_us, sync_drain_us)
 
+    n_devs = max(1, len(all_kernels_by_rd))
+    n_ranks = max(1, len({r for r, _ in all_kernels_by_rd}))
     limit = max(0, int(top_k))
     by_cpu_op = [
         {
@@ -2145,6 +2240,7 @@ def sync_bubble_analysis(
             "cat": rec["cat"],
             "bubble_ms": round(rec["direct_us"] / 1e3, 3),
             "drain_bubble_ms": round(rec["drain_us"] / 1e3, 3),
+            "drain_bubble_per_rank_ms": round(rec["drain_us"] / n_devs / 1e3, 3),
             "count": int(rec["count"]),
             "max_drain_ms": round(rec["max_drain_us"] / 1e3, 3),
             "ranks": sorted(rec["ranks"]),
@@ -2164,12 +2260,16 @@ def sync_bubble_analysis(
 
     return {
         "applicable": True,
+        "rank_count": n_ranks,
         "gpu_idle_ms": round(gpu_idle_us / 1e3, 3),
+        "gpu_idle_per_rank_ms": round(gpu_idle_us / n_devs / 1e3, 3),
         "total_stream_sync_count": in_window_sync_count,
         "bubble_sync_count": bubble_sync_count,
         "unresolved_sync_bubble_count": unresolved_count,
         "sync_bubble_ms": round(sync_bubble_us / 1e3, 3),
+        "sync_bubble_per_rank_ms": round(sync_bubble_us / n_devs / 1e3, 3),
         "sync_drain_bubble_ms": round(sync_drain_us / 1e3, 3),
+        "sync_drain_bubble_per_rank_ms": round(sync_drain_us / n_devs / 1e3, 3),
         "attributed_bubble_ms": round(min(attributed_direct_us, sync_bubble_us) / 1e3, 3),
         "attributed_drain_bubble_ms": round(min(attributed_drain_us, sync_drain_us) / 1e3, 3),
         "by_cpu_op": by_cpu_op,
@@ -2798,7 +2898,8 @@ def module_and_overlap_breakdown(
     mod_acc: dict[str, list[float]] = defaultdict(lambda: [0.0, 0.0, 0.0, 0.0, 0.0, 0.0])
     scope_acc: dict[str, list[float]] = defaultdict(lambda: [0.0, 0.0, 0.0, 0.0, 0.0, 0.0])
     l1_acc: dict[str, list[float]] = {k: [0.0, 0.0] for k in taxonomy.L1_KEYS}  # [dur_us, count]
-    stream_acc: dict[str, list[Any]] = {}  # stream -> [dur_us, count, comm_us, top_dur, top_name]
+    stream_acc: dict[str, list[float]] = {}  # stream -> [dur_us, count, comm_us, dma_us]
+    stream_kernel_dur: dict[str, dict[str, float]] = defaultdict(lambda: defaultdict(float))
     total_gpu_us = 0.0
 
     for k_idx, (k, cs, ce, dur) in enumerate(active_kernels):
@@ -2824,15 +2925,15 @@ def module_and_overlap_breakdown(
 
         srec = stream_acc.get(k.stream)
         if srec is None:
-            stream_acc[k.stream] = [dur, 1, dur if k.is_comm else 0.0, dur, k.name]
+            stream_acc[k.stream] = [dur, 1.0, dur if k.is_comm else 0.0, dur if k.is_memcpy else 0.0]
         else:
             srec[0] += dur
-            srec[1] += 1
+            srec[1] += 1.0
             if k.is_comm:
                 srec[2] += dur
-            if dur > srec[3]:
-                srec[3] = dur
-                srec[4] = k.name
+            if k.is_memcpy:
+                srec[3] += dur
+        stream_kernel_dur[k.stream][k.name] += dur
 
         on_cp = bool(cp_node_ids and k.op_node_id and k.op_node_id in cp_node_ids)
         cp_add = dur if on_cp else 0.0
@@ -2940,17 +3041,20 @@ def module_and_overlap_breakdown(
 
     def _format_rows(acc: dict[str, list[float]], key_name: str, limit: int | None = None) -> list[dict[str, Any]]:
         denom = max(total_gpu_us, 1e-6)
+        step_denom = max(span_us, 1e-6)
         rows = []
         for name, v in sorted(acc.items(), key=lambda kv: kv[1][0], reverse=True):
+            per_rk_us = v[0] / n_ranks
             rows.append(
                 {
                     key_name: name,
-                    "per_rank_ms": round((v[0] / n_ranks) / 1e3, 3),
+                    "per_rank_ms": round(per_rk_us / 1e3, 3),
                     "pct_of_gpu": round(100.0 * v[0] / denom, 2),
+                    "pct_of_step": round(100.0 * per_rk_us / step_denom, 2),
                     "compute_ms": round((v[1] / n_ranks) / 1e3, 3),
                     "comm_ms": round((v[2] / n_ranks) / 1e3, 3),
                     "dma_ms": round((v[3] / n_ranks) / 1e3, 3),
-                    "on_cp_ms": round((v[4] / n_ranks) / 1e3, 3),
+                    "on_cp_ms": round(v[4] / 1e3, 3),
                     "count": int(v[5]),
                 }
             )
@@ -2970,16 +3074,25 @@ def module_and_overlap_breakdown(
         }
         for c in taxonomy.L1_CATEGORIES
     ]
-    streams_out = [
-        {
-            "stream": st,
-            "role": "COMM" if (v[0] > 0 and v[2] >= 0.5 * v[0]) else "compute",
-            "kernels": int(v[1]),
-            "gpu_time_ms": round((v[0] / n_ranks) / 1e3, 3),
-            "top_kernel": str(v[4])[:120],
-        }
-        for st, v in sorted(stream_acc.items(), key=lambda kv: kv[1][0], reverse=True)[:16]
-    ]
+    streams_out = []
+    for st, v in sorted(stream_acc.items(), key=lambda kv: kv[1][0], reverse=True)[:16]:
+        if v[0] > 0.0 and v[2] >= 0.5 * v[0]:
+            st_role = "COMM"
+        elif v[0] > 0.0 and v[3] >= 0.5 * v[0]:
+            st_role = "DMA"
+        else:
+            st_role = "compute"
+        kdurs = stream_kernel_dur.get(st)
+        top_k_name = max(kdurs.items(), key=lambda kv: (kv[1], kv[0]))[0] if kdurs else ""
+        streams_out.append(
+            {
+                "stream": st,
+                "role": st_role,
+                "kernels": int(v[1]),
+                "gpu_time_ms": round((v[0] / n_ranks) / 1e3, 3),
+                "top_kernel": str(top_k_name)[:120],
+            }
+        )
 
     return {
         "applicable": True,
@@ -3504,16 +3617,36 @@ def overlap_swimlane(
         else:
             env_lo_ms, env_hi_ms, env_span_ms = 0.0, span_ms, span_ms
 
-        if 0.0 < env_span_ms <= 420.0:
+        # Prioritize annotated training phase bookmarks (Forward / Backward / Optimizer)
+        train_bms = [
+            bm
+            for bm in phase_bookmarks
+            if str(bm.get("phase") or bm.get("name") or "").lower() in ("forward", "backward", "optimizer")
+            and float(bm.get("end_ms") or 0.0) > float(bm.get("start_ms") or 0.0)
+        ]
+        ph_lo_ms = min(float(bm["start_ms"]) for bm in train_bms) if train_bms else 0.0
+        ph_hi_ms = max(float(bm["end_ms"]) for bm in train_bms) if train_bms else 0.0
+        ph_span_ms = ph_hi_ms - ph_lo_ms
+        ph_has_activity = False
+        if train_bms:
+            pb0 = max(0, min(n_fbins - 1, int(ph_lo_ms / max(f_bin_ms, 1e-6))))
+            pb1 = max(0, min(n_fbins - 1, int(ph_hi_ms / max(f_bin_ms, 1e-6))))
+            ph_has_activity = any(f_active[bi] > 0.0 for bi in range(pb0, pb1 + 1))
+
+        if train_bms and ph_has_activity and 0.0 < ph_span_ms <= 420.0:
+            focus_lo_ms = round(max(0.0, ph_lo_ms), 2)
+            focus_hi_ms = round(min(span_ms, ph_hi_ms), 2)
+            focus_reason = "annotated_phases"
+        elif 0.0 < env_span_ms <= 420.0:
             # Tightly frame compact active core (eliminates empty leading/trailing whitespace)
             pad_ms = min(10.0, max(3.0, env_span_ms * 0.025))
             focus_lo_ms = round(max(0.0, env_lo_ms - pad_ms), 2)
             focus_hi_ms = round(min(span_ms, env_hi_ms + pad_ms), 2)
             focus_reason = "active_core"
         else:
-            # Mark annotated phase bins so we prefer Forward/Backward/Optimizer over unannotated warmup
+            # Mark annotated phase bins so we strongly prefer Forward/Backward/Optimizer over unannotated warmup/teardown
             f_in_phase = [False] * n_fbins
-            for bm in phase_bookmarks:
+            for bm in (train_bms or phase_bookmarks):
                 b0 = max(0, min(n_fbins - 1, int(bm["start_ms"] / max(f_bin_ms, 1e-6))))
                 b1 = max(0, min(n_fbins - 1, int(bm["end_ms"] / max(f_bin_ms, 1e-6))))
                 for bi in range(b0, b1 + 1):
@@ -3529,8 +3662,8 @@ def overlap_swimlane(
                 )
                 if f_active[i] < 0.05:
                     sc -= 0.45
-                if f_in_phase[i] and f_active[i] >= 0.15:
-                    sc += 0.35
+                if f_in_phase[i] and f_active[i] > 0.0:
+                    sc += 0.65
                 bin_scores.append(sc)
 
             def _best_window(width_ms: float) -> tuple[int, int]:
@@ -3657,7 +3790,14 @@ def overlap_swimlane(
             sync_blocked_us=s_blk_us,
         )
 
-    barriers_v2_all.sort(key=lambda x: x[0], reverse=True)
+    # Deprioritize step-boundary artifacts (<1% or >98% of span) whenever steady-state barriers exist
+    barriers_v2_all.sort(
+        key=lambda x: (
+            1 if (span_ms > 0.0 and 0.01 * span_ms <= float(x[1]["t_ms"]) <= 0.98 * span_ms) else 0,
+            x[0],
+        ),
+        reverse=True,
+    )
     minimap_barriers = [
         {
             "t_ms": b["t_ms"],
@@ -3914,6 +4054,8 @@ def build_analysis_compat(obs: dict[str, Any]) -> dict[str, Any]:
         comm_exposed_ms = float(wo.get("comm_only_exposed_ms") or 0.0)
         comm_overlap_pct = float(wo.get("comm_overlap_ratio_pct") or 0.0)
         compute_only_ms = float(wo.get("compute_only_ms") or 0.0)
+        compute_comm_overlap_ms = float(wo.get("compute_comm_overlap_ms") or 0.0)
+        compute_dma_overlap_ms = float(wo.get("compute_dma_overlap_ms") or 0.0)
         dma_exposed_ms = float(wo.get("dma_only_exposed_ms") or 0.0)
     else:
         if prs:
@@ -3937,6 +4079,8 @@ def build_analysis_compat(obs: dict[str, Any]) -> dict[str, Any]:
             else 0.0
         )
         compute_only_ms = max(0.0, gpu_active_ms - comm_exposed_ms)
+        compute_comm_overlap_ms = max(0.0, comm_total_ms - comm_exposed_ms)
+        compute_dma_overlap_ms = 0.0
         dma_exposed_ms = float(co.get("total_exposed_memcpy_ms") or 0.0)
 
     # Canonical 9-slot L1 categories
@@ -3965,21 +4109,25 @@ def build_analysis_compat(obs: dict[str, Any]) -> dict[str, Any]:
         l1 = taxonomy.l1_from_category(cat_raw)
         if l1 == "other" and cat_raw in ("", "Other"):
             l1 = taxonomy.classify_kernel_l1(str(row.get("name") or ""))
-        top_kernels.append(
-            {
-                "name": str(row.get("name") or ""),
-                "short_label": taxonomy.short_kernel_label(str(row.get("name") or ""), cat_raw),
-                "category": cat_raw,
-                "l1": l1,
-                "label_zh": taxonomy.l1_to_zh(l1),
-                "total_ms": float(row.get("total_ms") or 0.0),
-                "per_rank_ms": float(row.get("per_rank_ms") or 0.0),
-                "pct_of_gpu": float(row.get("pct_of_total_kernel_ms") or 0.0),
-                "on_critical_path_ms": float(row.get("on_critical_path_ms") or 0.0),
-                "count": int(row.get("count") or 0),
-                "mean_us": float(row.get("mean_us") or 0.0),
-            }
-        )
+        tk_row: dict[str, Any] = {
+            "name": str(row.get("name") or ""),
+            "short_label": taxonomy.short_kernel_label(str(row.get("name") or ""), cat_raw),
+            "category": cat_raw,
+            "l1": l1,
+            "label_zh": taxonomy.l1_to_zh(l1),
+            "total_ms": float(row.get("total_ms") or 0.0),
+            "per_rank_ms": float(row.get("per_rank_ms") or 0.0),
+            "pct_of_gpu": float(row.get("pct_of_total_kernel_ms") or 0.0),
+            "on_critical_path_ms": float(row.get("on_critical_path_ms") or 0.0),
+            "count": int(row.get("count") or 0),
+            "active_ranks": int(row.get("active_ranks") or max(1, rank_count)),
+            "mean_us": float(row.get("mean_us") or 0.0),
+        }
+        if row.get("peak_start_ms") is not None:
+            tk_row["peak_start_ms"] = float(row["peak_start_ms"])
+            tk_row["peak_end_ms"] = float(row.get("peak_end_ms") or row["peak_start_ms"])
+            tk_row["peak_rank"] = int(row.get("peak_rank") or 0)
+        top_kernels.append(tk_row)
 
     # Top comm (prefer PG breakdown, fall back to op, then kind)
     comm_src = co.get("comm_by_pg") or co.get("comm_by_op") or co.get("comm_by_kind") or {}
@@ -4023,6 +4171,8 @@ def build_analysis_compat(obs: dict[str, Any]) -> dict[str, Any]:
         "comm_exposed_ms": round(comm_exposed_ms, 3),
         "comm_overlap_pct": round(comm_overlap_pct, 2),
         "compute_only_ms": round(compute_only_ms, 3),
+        "compute_comm_overlap_ms": round(compute_comm_overlap_ms, 3),
+        "compute_dma_overlap_ms": round(compute_dma_overlap_ms, 3),
         "dma_exposed_ms": round(dma_exposed_ms, 3),
         "idle_ms": round(idle_ms, 3),
         "rank_count": rank_count,

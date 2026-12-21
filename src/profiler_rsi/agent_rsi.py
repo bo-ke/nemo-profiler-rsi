@@ -57,6 +57,39 @@ _LANE_NAME_TO_CODE = {
 _LANE_CODE_TO_NAME = {v: k for k, v in _LANE_NAME_TO_CODE.items()}
 
 _COMPUTE_EXCLUDED_CATS = frozenset({"Comm", "Memcpy_DtoH", "Memcpy_HtoD", "Memcpy_DtoD", "Memcpy", "Memset"})
+_INIT_TEARDOWN_RE = re.compile(
+    r"(ncclCommInit|cuInit|cudaFree|cudaMalloc|ncclCommDestroy|init_process_group|cudaStreamCreate|cudaEventCreate)",
+    re.IGNORECASE,
+)
+
+
+def _clean_op_regex(raw_name: str, max_len: int = 44) -> str:
+    """Return a clean, token-aligned regex stem matching ``raw_name`` (no mid-word chop)."""
+    s = str(raw_name or "").strip()
+    if not s:
+        return ""
+    # Strip leading C++ qualifiers and template/arg lists to isolate the core symbol stem
+    stem = re.sub(r"^(?:void|__global__|static)\s+", "", s)
+    stem = stem.split("(", 1)[0].split("<", 1)[0].strip()
+    if "::" in stem and len(stem) > max_len:
+        stem = stem.split("::")[-1]
+    if not stem:
+        stem = s
+    if len(stem) > max_len:
+        cut = stem[:max_len]
+        # Prefer trimming at an underscore or whitespace boundary (never mid-word)
+        last_sep = max(cut.rfind("_"), cut.rfind(" "), cut.rfind(":"))
+        if last_sep >= 12:
+            stem = cut[:last_sep]
+        else:
+            stem = cut
+    pat = re.escape(stem)
+    if re.search(pat, s):
+        return pat
+    m = re.search(r"[A-Za-z_][A-Za-z0-9_]{5,}", s)
+    if m:
+        return re.escape(m.group(0)[:max_len])
+    return re.escape(s[:max_len])
 
 
 def _err(msg: str) -> None:
@@ -246,10 +279,16 @@ def _extract_wall_clock_budget(payload: dict[str, Any]) -> dict[str, Any]:
     # Host / sync stall portion of GPU idle (normalized to per-rank scale!)
     host_sync_stall_ms = 0.0
     if hs.get("applicable"):
-        hs_span = float(hs.get("gpu_span_ms") or 0.0)
-        denom = max(1, round(hs_span / step_ms)) if (step_ms > 0 and hs_span > 0) else n_ranks
-        raw_hs = float(hs.get("host_submission_stall_ms") or 0.0) + float(hs.get("device_sync_idle_ms") or 0.0)
-        host_sync_stall_ms = min(idle_ms, raw_hs / denom) if idle_ms > 0 else (raw_hs / denom)
+        if hs.get("host_submission_stall_per_rank_ms") is not None:
+            raw_per_rk = float(hs.get("host_submission_stall_per_rank_ms") or 0.0) + float(
+                hs.get("device_sync_idle_per_rank_ms") or 0.0
+            )
+            host_sync_stall_ms = min(idle_ms, raw_per_rk) if idle_ms > 0 else raw_per_rk
+        else:
+            hs_span = float(hs.get("gpu_span_ms") or 0.0)
+            denom = max(1, round(hs_span / step_ms)) if (step_ms > 0 and hs_span > 0) else n_ranks
+            raw_hs = float(hs.get("host_submission_stall_ms") or 0.0) + float(hs.get("device_sync_idle_ms") or 0.0)
+            host_sync_stall_ms = min(idle_ms, raw_hs / denom) if idle_ms > 0 else (raw_hs / denom)
 
     return {
         "step_ms": _r3(step_ms),
@@ -265,10 +304,47 @@ def _extract_wall_clock_budget(payload: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-def _collect_pg_barriers(obs: dict[str, Any]) -> tuple[dict[str, int | None], dict[str, tuple[float, float]]]:
-    """Return ``(pg -> straggler_rank, pg -> (best_t_ms, wait_ms))`` from swimlane barrier lists."""
+def _collect_pg_barriers(
+    obs: dict[str, Any],
+    *,
+    step_ms: float = 0.0,
+) -> tuple[dict[str, int | None], dict[str, tuple[float, float]]]:
+    """Return ``(pg -> straggler_rank, pg -> (best_t_ms, wait_ms))`` prioritizing steady-state barriers."""
+    co = obs.get("comm_overlap") if isinstance(obs.get("comm_overlap"), dict) else {}
     sw = obs.get("overlap_swimlane") if isinstance(obs.get("overlap_swimlane"), dict) else {}
+    if step_ms <= 0.0:
+        wo = (obs.get("module_overlap") or {}).get("wall_overlap") or {}
+        step_ms = float(wo.get("span_ms") or (obs.get("summary") or {}).get("step_span_ms") or 0.0)
+
+    def _is_steady(t_ms: float) -> int:
+        if step_ms <= 0.0:
+            return 1
+        return 1 if (0.01 * step_ms <= t_ms <= 0.98 * step_ms) else 0
+
     barriers: list[dict[str, Any]] = []
+    # 1. Authoritative per-PG worst_barrier emitted by passes.comm_overlap (already steady-state prioritized)
+    comm_by_pg = co.get("comm_by_pg") if isinstance(co.get("comm_by_pg"), dict) else {}
+    pg_best_key: dict[str, tuple[int, float]] = {}
+    pg_best_t: dict[str, tuple[float, float]] = {}
+    straggler_from_wb: dict[str, int] = {}
+    for pg, row in comm_by_pg.items():
+        if not isinstance(row, dict):
+            continue
+        wb = row.get("worst_barrier")
+        if isinstance(wb, dict) and wb.get("t_ms") is not None:
+            t_val = float(wb["t_ms"])
+            w = float(wb.get("wait_ms") or 0.0)
+            d = float(wb.get("dur_ms") or 0.0)
+            score = w * 1.5 + d
+            pg_best_key[str(pg)] = (_is_steady(t_val), score)
+            pg_best_t[str(pg)] = (t_val, score)
+            if wb.get("straggler_rank") is not None:
+                try:
+                    straggler_from_wb[str(pg)] = int(wb["straggler_rank"])
+                except (TypeError, ValueError):
+                    pass
+
+    # 2. Swimlane minimap & focus barriers (backward compat for caches without worst_barrier)
     mm = sw.get("minimap") if isinstance(sw.get("minimap"), dict) else {}
     if isinstance(mm.get("top_barriers"), list):
         barriers.extend(b for b in mm["top_barriers"] if isinstance(b, dict))
@@ -276,8 +352,8 @@ def _collect_pg_barriers(obs: dict[str, Any]) -> tuple[dict[str, int | None], di
     if isinstance(foc.get("barriers"), list):
         barriers.extend(b for b in foc["barriers"] if isinstance(b, dict))
 
-    pg_rank_weight: dict[str, dict[int, float]] = defaultdict(lambda: defaultdict(float))
-    pg_best_t: dict[str, tuple[float, float]] = {}
+    pg_rank_steady: dict[str, dict[int, float]] = defaultdict(lambda: defaultdict(float))
+    pg_rank_all: dict[str, dict[int, float]] = defaultdict(lambda: defaultdict(float))
     for b in barriers:
         pg = str(b.get("pg") or "")
         if not pg:
@@ -285,22 +361,34 @@ def _collect_pg_barriers(obs: dict[str, Any]) -> tuple[dict[str, int | None], di
         w = float(b.get("wait_ms") or 0.0)
         d = float(b.get("dur_ms") or 0.0)
         score = w * 1.5 + d
+        t_raw = b.get("t_ms")
+        t_val = float(t_raw) if t_raw is not None else -1.0
+        steady = _is_steady(t_val) if t_raw is not None else 1
         sr = b.get("straggler_rank")
         if sr is not None:
             try:
-                pg_rank_weight[pg][int(sr)] += max(score, 0.01)
+                sr_i = int(sr)
+                pg_rank_all[pg][sr_i] += max(score, 0.01)
+                if steady:
+                    pg_rank_steady[pg][sr_i] += max(score, 0.01)
             except (TypeError, ValueError):
                 pass
-        t_ms = b.get("t_ms")
-        if t_ms is not None:
-            prev = pg_best_t.get(pg)
-            if prev is None or score > prev[1]:
-                pg_best_t[pg] = (float(t_ms), score)
+        if t_raw is not None:
+            cand_key = (steady, score)
+            prev_key = pg_best_key.get(pg)
+            if prev_key is None or cand_key > prev_key:
+                pg_best_key[pg] = cand_key
+                pg_best_t[pg] = (t_val, score)
 
     straggler_by_pg: dict[str, int | None] = {}
-    for pg, weights in pg_rank_weight.items():
-        if weights:
+    for pg in set(pg_rank_all) | set(straggler_from_wb):
+        weights = pg_rank_steady.get(pg) or pg_rank_all.get(pg)
+        if pg in straggler_from_wb and not pg_rank_steady.get(pg):
+            straggler_by_pg[pg] = straggler_from_wb[pg]
+        elif weights:
             straggler_by_pg[pg] = max(weights.items(), key=lambda kv: kv[1])[0]
+        elif pg in straggler_from_wb:
+            straggler_by_pg[pg] = straggler_from_wb[pg]
     return straggler_by_pg, pg_best_t
 
 
@@ -347,6 +435,7 @@ def _build_top_kernels(
     obs: dict[str, Any],
     what_if_map: dict[str, dict[str, Any]],
     *,
+    n_ranks: int = 1,
     limit: int = 8,
     max_raw_len: int = 120,
 ) -> list[dict[str, Any]]:
@@ -370,6 +459,12 @@ def _build_top_kernels(
         pct_gpu = float(row.get("pct_of_total_kernel_ms") or 0.0)
         cp_share = _r2(100.0 * on_cp_ms / cp_len_ms) if cp_len_ms > 0 else 0.0
         skew = _r2(float(row.get("rank_skew_ratio") or 1.0))
+        raw_cnt = int(row.get("count") or 0)
+        active_rk = max(1, int(row.get("active_ranks") or n_ranks or 1))
+        calls_per_rank: int | float = (
+            raw_cnt // active_rk if (raw_cnt % active_rk == 0) else round(raw_cnt / active_rk, 1)
+        )
+        mean_us = _r2(float(row.get("mean_us") or 0.0))
 
         # Grounded 2x speedup upper-bound saving on critical path (or scaled from What-If preset)
         wi = _find_kernel_what_if(raw_full, what_if_map)
@@ -388,6 +483,8 @@ def _build_top_kernels(
                 "raw_name": _truncate_str(raw_full, max_raw_len),
                 "l1": l1,
                 "total_ms": _r3(per_rank_ms),
+                "calls_per_rank": calls_per_rank,
+                "mean_us": mean_us,
                 "pct_gpu": _r2(pct_gpu),
                 "cp_share": cp_share,
                 "skew": skew,
@@ -534,7 +631,17 @@ def _build_opportunities(
             est_save = 0.30 * cp_eff
             conf = "high" if on_cp_ms >= 0.7 * per_rank_ms else "medium"
             ev["basis"] = "critical_path_30pct_speedup"
-        op_pat = re.escape(raw_name[:32])
+        op_pat = _clean_op_regex(raw_name)
+        if row.get("peak_start_ms") is not None:
+            pk_s = float(row["peak_start_ms"])
+            pk_e = float(row.get("peak_end_ms") or pk_s)
+            pk_mid = 0.5 * (pk_s + pk_e)
+            pk_half = max(50.0, min(150.0, (pk_e - pk_s) * 2.0 + 40.0))
+            k_win = _clamp_window(pk_mid, pk_half, step_ms)
+            if row.get("peak_rank") is not None:
+                ev["peak_rank"] = int(row["peak_rank"])
+        else:
+            k_win = focus_win
         _add(
             opp_id=f"compute:{short_lbl.lower()}",
             kind="compute_kernel",
@@ -544,7 +651,7 @@ def _build_opportunities(
             save_ms=est_save,
             confidence=conf,
             evidence=ev,
-            window_ms=focus_win,
+            window_ms=k_win,
             next_probe_cmd=f"profiler_rsi query {t_q} --lane compute --op {_shell_quote(op_pat)} --summary --json",
         )
         comp_added += 1
@@ -630,7 +737,16 @@ def _build_opportunities(
     # 3. Cross-stream cudaDeviceSynchronize serialization (strictly only if applicable & > 0!)
     ds = obs.get("device_sync_serialization") if isinstance(obs.get("device_sync_serialization"), dict) else {}
     if ds.get("applicable"):
-        ser_per_rank = float(ds.get("serialized_async_ms") or 0.0) / max(1, n_ranks)
+        ser_per_rank = (
+            float(ds["serialized_async_per_rank_ms"])
+            if ds.get("serialized_async_per_rank_ms") is not None
+            else float(ds.get("serialized_async_ms") or 0.0) / max(1, n_ranks)
+        )
+        tot_ds_per_rank = (
+            float(ds["total_device_sync_per_rank_ms"])
+            if ds.get("total_device_sync_per_rank_ms") is not None
+            else float(ds.get("total_device_sync_ms") or 0.0) / max(1, n_ranks)
+        )
         if ser_per_rank >= min_signal_ms:
             top_ev = (ds.get("top_sync_events") or [None])[0]
             if isinstance(top_ev, dict) and top_ev.get("start_ms") is not None:
@@ -647,7 +763,7 @@ def _build_opportunities(
                 confidence="high",
                 evidence={
                     "blocking_sync_count": int(ds.get("blocking_sync_count") or 0),
-                    "total_device_sync_per_rank_ms": _r3(float(ds.get("total_device_sync_ms") or 0.0) / max(1, n_ranks)),
+                    "total_device_sync_per_rank_ms": _r3(tot_ds_per_rank),
                     "side_streams": (ds.get("side_stream_breakdown") or [])[:3],
                     "basis": "80pct_device_sync_elimination",
                 },
@@ -657,10 +773,15 @@ def _build_opportunities(
 
     # 4. DMA HoL blocking & exposed D2H/H2D offload transfers
     dma = obs.get("dma_window_analysis") if isinstance(obs.get("dma_window_analysis"), dict) else {}
+    hol_per_rank = 0.0
     if dma.get("applicable"):
         per_dev = dma.get("per_device") if isinstance(dma.get("per_device"), list) else []
         n_dev = max(1, len(per_dev) or n_ranks)
-        hol_per_rank = float(dma.get("hol_blocked_ms") or 0.0) / n_dev
+        hol_per_rank = (
+            float(dma["hol_blocked_per_rank_ms"])
+            if dma.get("hol_blocked_per_rank_ms") is not None
+            else float(dma.get("hol_blocked_ms") or 0.0) / n_dev
+        )
         if hol_per_rank >= min_signal_ms:
             top_hol = (dma.get("top_hol_events") or [None])[0]
             if isinstance(top_hol, dict) and top_hol.get("start_ms") is not None:
@@ -685,6 +806,8 @@ def _build_opportunities(
             )
 
     memcpy_map = co.get("memcpy_by_kind") if isinstance(co.get("memcpy_by_kind"), dict) else {}
+    exposed_dma_cap = float(budget.get("exposed_dma_ms") or 0.0)
+    dma_exposed_cands: list[dict[str, Any]] = []
     for mk, lane_name, free_key, wi_key in (
         ("Memcpy_DtoH", "d2h", "d2h_free_window_total_ms", "hide(Memcpy_DtoH@0.85)"),
         ("Memcpy_HtoD", "h2d", "h2d_free_window_total_ms", "hide(Memcpy_HtoD@0.85)"),
@@ -705,6 +828,7 @@ def _build_opportunities(
             "coverage_pct": _r2(float(mrow.get("coverage_pct") or 0.0)),
             "count": int(mrow.get("count") or 0),
             "free_compute_window_ms": _r3(free_per_rank),
+            "wall_exposed_dma_ms": _r3(exposed_dma_cap),
         }
         if wi_m is not None:
             est_save = float(wi_m.get("saved_ms") or 0.0)
@@ -717,21 +841,63 @@ def _build_opportunities(
                 est_save = min(est_save, free_per_rank)
             conf_m = "high" if free_per_rank >= exp_m else "medium"
             ev_m["basis"] = "70pct_async_dma_overlap"
-        top_fw_list = dma.get(f"top_{lane_name}_free_windows") if isinstance(dma, dict) else None
-        if isinstance(top_fw_list, list) and top_fw_list and isinstance(top_fw_list[0], dict):
-            fw0 = top_fw_list[0]
-            win = _clamp_window(float(fw0.get("start_ms") or 0.0), min(150.0, step_ms * 0.1), step_ms)
+        # Prefer peak DMA instance window from hotspots over DMA-free windows
+        dma_hs = next(
+            (
+                h
+                for h in hotspots
+                if isinstance(h, dict)
+                and h.get("peak_start_ms") is not None
+                and (str(h.get("category") or "") == mk or mk.replace("_", " ").lower() in str(h.get("name") or "").lower())
+            ),
+            None,
+        )
+        if dma_hs is not None:
+            ps = float(dma_hs["peak_start_ms"])
+            pe = float(dma_hs.get("peak_end_ms") or ps)
+            win = _clamp_window(0.5 * (ps + pe), max(60.0, min(150.0, (pe - ps) * 2.0 + 40.0)), step_ms)
         else:
             win = focus_win
+        dma_exposed_cands.append(
+            {
+                "mk": mk,
+                "lane_name": lane_name,
+                "exp_m": exp_m,
+                "est_save": est_save,
+                "conf_m": conf_m,
+                "ev_m": ev_m,
+                "win": win,
+            }
+        )
+
+    # Cap combined exposed DMA opportunity current/savings to exact wall-clock Venn wo.dma_only_exposed_ms
+    if dma_exposed_cands and exposed_dma_cap > 0.0:
+        total_raw_exp = sum(c["exp_m"] for c in dma_exposed_cands)
+        if total_raw_exp > exposed_dma_cap:
+            exp_scale = exposed_dma_cap / total_raw_exp
+            for c in dma_exposed_cands:
+                c["ev_m"]["direction_exposed_ms"] = _r3(c["exp_m"])
+                c["exp_m"] = c["exp_m"] * exp_scale
+                c["est_save"] = min(c["est_save"] * exp_scale, c["exp_m"])
+        total_dma_save = sum(c["est_save"] for c in dma_exposed_cands)
+        if total_dma_save > exposed_dma_cap:
+            save_scale = exposed_dma_cap / total_dma_save
+            for c in dma_exposed_cands:
+                c["est_save"] = c["est_save"] * save_scale
+
+    for c in dma_exposed_cands:
+        mk = c["mk"]
+        lane_name = c["lane_name"]
+        win = c["win"]
         _add(
             opp_id=f"dma:exposed_{lane_name}",
-            kind="dma_hol_blocking",
+            kind="dma_exposed_offload",
             title=f"Hide exposed {mk} transfers via async pinned DMA scheduling",
             target_symbol=mk,
-            current_ms=exp_m,
-            save_ms=est_save,
-            confidence=conf_m,
-            evidence=ev_m,
+            current_ms=c["exp_m"],
+            save_ms=c["est_save"],
+            confidence=c["conf_m"],
+            evidence=c["ev_m"],
             window_ms=win,
             next_probe_cmd=f"profiler_rsi query {t_q} --window {win[0]} {win[1]} --lane {lane_name} --json",
         )
@@ -745,7 +911,14 @@ def _build_opportunities(
         denom = max(1, round(hs_span / step_ms)) if (step_ms > 0 and hs_span > 0) else n_ranks
         cpu_causes = hs.get("top_cpu_stall_causes") if isinstance(hs.get("top_cpu_stall_causes"), list) else []
         sb_ops = sb.get("by_cpu_op") if isinstance(sb.get("by_cpu_op"), list) else []
-        sb_drain_per_rank = (float(sb.get("sync_drain_bubble_ms") or 0.0) / denom) if sb.get("applicable") else 0.0
+        if sb.get("applicable"):
+            sb_drain_per_rank = (
+                float(sb["sync_drain_bubble_per_rank_ms"])
+                if sb.get("sync_drain_bubble_per_rank_ms") is not None
+                else float(sb.get("sync_drain_bubble_ms") or 0.0) / denom
+            )
+        else:
+            sb_drain_per_rank = 0.0
 
         top_sym = "host_launch_gap"
         if cpu_causes and isinstance(cpu_causes[0], dict) and cpu_causes[0].get("op"):
@@ -759,33 +932,57 @@ def _build_opportunities(
         else:
             win = focus_win
 
+        hs_per_rank = (
+            float(hs["host_submission_stall_per_rank_ms"])
+            if hs.get("host_submission_stall_per_rank_ms") is not None
+            else float(hs.get("host_submission_stall_ms") or 0.0) / denom
+        )
+        idle_pct = (100.0 * float(budget.get("idle_ms") or 0.0) / step_ms) if step_ms > 0 else 0.0
+        is_init_margin = bool(idle_pct >= 50.0 or _INIT_TEARDOWN_RE.search(top_sym))
+
         ev_h: dict[str, Any] = {
-            "host_stall_ms": _r3(float(hs.get("host_submission_stall_ms") or 0.0) / denom),
+            "host_stall_ms": _r3(hs_per_rank),
             "sync_drain_ms": _r3(sb_drain_per_rank),
             "top_cpu_causes": [
                 {
                     "op": _truncate_str(str(c.get("op") or ""), 36),
-                    "ms": _r3(float(c.get("stall_ms") or 0.0) / denom),
+                    "ms": _r3(
+                        float(c["stall_per_rank_ms"])
+                        if c.get("stall_per_rank_ms") is not None
+                        else float(c.get("stall_ms") or 0.0) / denom
+                    ),
                 }
                 for c in cpu_causes[:2]
                 if isinstance(c, dict)
             ],
-            "basis": "60pct_host_stall_reduction",
+            "basis": "init_teardown_margin_review" if is_init_margin else "60pct_host_stall_reduction",
         }
+        if is_init_margin:
+            ev_h["init_teardown_margin"] = True
         if sb_ops:
             ev_h["top_sync_op"] = {
                 "op": _truncate_str(str(sb_ops[0].get("op") or ""), 36),
-                "drain_ms": _r3(float(sb_ops[0].get("drain_bubble_ms") or 0.0) / denom),
+                "drain_ms": _r3(
+                    float(sb_ops[0]["drain_bubble_per_rank_ms"])
+                    if sb_ops[0].get("drain_bubble_per_rank_ms") is not None
+                    else float(sb_ops[0].get("drain_bubble_ms") or 0.0) / denom
+                ),
             }
         has_attr = bool(hs.get("has_cpu_op_attribution")) and float(hs.get("cpu_attributed_idle_ms") or 0.0) > 0
+        conf_h = "low" if is_init_margin else ("high" if has_attr else "medium")
+        title_h = (
+            f"Verify init/teardown host stall margin (top: {_truncate_str(top_sym, 36)})"
+            if is_init_margin
+            else f"Reduce host submission stalls & sync bubbles (top: {_truncate_str(top_sym, 36)})"
+        )
         _add(
             opp_id="host:submission_stall",
             kind="host_submission_stall",
-            title=f"Reduce host submission stalls & sync bubbles (top: {_truncate_str(top_sym, 36)})",
+            title=title_h,
             target_symbol=_truncate_str(top_sym, 100),
             current_ms=stall_ms,
             save_ms=0.60 * stall_ms,
-            confidence="high" if has_attr else "medium",
+            confidence=conf_h,
             evidence=ev_h,
             window_ms=win,
             next_probe_cmd=f"profiler_rsi query {t_q} --window {win[0]} {win[1]} --lane sync --json",
@@ -905,7 +1102,7 @@ def build_brief(
     allow_straggler = clock_mode not in ("single_rank", "unaligned")
 
     budget = _extract_wall_clock_budget(payload)
-    straggler_by_pg, pg_best_t = _collect_pg_barriers(obs)
+    straggler_by_pg, pg_best_t = _collect_pg_barriers(obs, step_ms=float(budget.get("step_ms") or 0.0))
     what_if_map = _extract_what_if_lookup(payload)
 
     opportunities = _build_opportunities(
@@ -919,7 +1116,7 @@ def build_brief(
         allow_straggler=allow_straggler,
         top_n=top_n,
     )
-    top_kernels = _build_top_kernels(obs, what_if_map, limit=8)
+    top_kernels = _build_top_kernels(obs, what_if_map, n_ranks=n_ranks, limit=8)
     comm_pgs = _build_comm_pgs(obs, straggler_by_pg, allow_straggler=allow_straggler, limit=8)
     caveats = _build_brief_caveats(
         target,
@@ -1033,11 +1230,12 @@ def format_brief_md(brief: dict[str, Any], *, max_chars: int = 8000) -> str:
         if bits:
             lines.append(f"- **Run Meta**: {' | '.join(bits)}")
 
+    tot_comm_ms = float(b.get("comm_wait_ms") or 0.0) + float(b.get("comm_body_ms") or 0.0)
     lines.extend([
         "",
         "## Wall-Clock Budget (100% conserved, per-rank mean)",
         f"- **GPU Busy**: {b['gpu_busy_pct']:.1f}% | **Pure Compute**: {b['pure_compute_ms']:.2f} ms ({pct(b['pure_compute_ms'])}) | **Overlap**: {b['overlap_ms']:.2f} ms ({pct(b['overlap_ms'])})",
-        f"- **Exposed Comm**: {b['exposed_comm_ms']:.2f} ms ({pct(b['exposed_comm_ms'])}) [wait={b['comm_wait_ms']:.2f} ms, body={b['comm_body_ms']:.2f} ms]",
+        f"- **Exposed Comm**: {b['exposed_comm_ms']:.2f} ms ({pct(b['exposed_comm_ms'])}) | **Total Comm**: {tot_comm_ms:.2f} ms (wait={b['comm_wait_ms']:.2f} ms, body={b['comm_body_ms']:.2f} ms)",
         f"- **Exposed DMA**: {b['exposed_dma_ms']:.2f} ms ({pct(b['exposed_dma_ms'])}) | **Idle**: {b['idle_ms']:.2f} ms ({pct(b['idle_ms'])}, host/sync stall={b['host_sync_stall_ms']:.2f} ms)",
     ])
 
@@ -1062,13 +1260,14 @@ def format_brief_md(brief: dict[str, Any], *, max_chars: int = 8000) -> str:
         lines.extend([
             "",
             "## Top Kernels (per-rank ms)",
-            "| Kernel | L1 | ms | %GPU | %CP | Skew | 2x Save |",
-            "|---|---|---:|---:|---:|---:|---:|",
+            "| Kernel | L1 | ms | Calls/rk | Avg µs | %GPU | %CP | Skew | 2x Save |",
+            "|---|---|---:|---:|---:|---:|---:|---:|---:|",
         ])
         for k in ks:
             lines.append(
-                f"| `{k['short_label']}` | {k['l1']} | {k['total_ms']:.2f} | {k['pct_gpu']:.1f}% | "
-                f"{k['cp_share']:.1f}% | {k['skew']:.2f}x | {k['what_if_2x_save_ms']:.2f}ms |"
+                f"| `{k['short_label']}` | {k['l1']} | {k['total_ms']:.2f} | "
+                f"{k.get('calls_per_rank', 0)} | {float(k.get('mean_us') or 0.0):.1f} | "
+                f"{k['pct_gpu']:.1f}% | {k['cp_share']:.1f}% | {k['skew']:.2f}x | {k['what_if_2x_save_ms']:.2f}ms |"
             )
 
     pgs = brief.get("comm_pgs") or []
@@ -1833,10 +2032,12 @@ def build_diff(
 
     causal_waterfall = {
         "delta_compute_ms": _r3(float(c_bud["pure_compute_ms"]) - float(b_bud["pure_compute_ms"])),
-        "delta_comm_wait_ms": _r3(float(c_bud["comm_wait_ms"]) - float(b_bud["comm_wait_ms"])),
-        "delta_comm_body_ms": _r3(float(c_bud["comm_body_ms"]) - float(b_bud["comm_body_ms"])),
+        "delta_overlap_ms": _r3(float(c_bud["overlap_ms"]) - float(b_bud["overlap_ms"])),
+        "delta_exposed_comm_ms": _r3(float(c_bud["exposed_comm_ms"]) - float(b_bud["exposed_comm_ms"])),
         "delta_dma_ms": _r3(float(c_bud["exposed_dma_ms"]) - float(b_bud["exposed_dma_ms"])),
         "delta_idle_ms": _r3(float(c_bud["idle_ms"]) - float(b_bud["idle_ms"])),
+        "delta_comm_wait_ms": _r3(float(c_bud["comm_wait_ms"]) - float(b_bud["comm_wait_ms"])),
+        "delta_comm_body_ms": _r3(float(c_bud["comm_body_ms"]) - float(b_bud["comm_body_ms"])),
     }
 
     cmp = mgraph_passes.compare_observations(b_obs, c_obs)
@@ -1913,10 +2114,30 @@ def build_diff(
         )
 
     # 4. Sync / stall / DMA side-effect deltas (normalized per-rank!)
-    b_sb_drain = _safe_float(b_obs, "sync_bubbles", "sync_drain_bubble_ms") / b_ranks
-    c_sb_drain = _safe_float(c_obs, "sync_bubbles", "sync_drain_bubble_ms") / c_ranks
-    b_ds_ser = _safe_float(b_obs, "device_sync_serialization", "serialized_async_ms") / b_ranks
-    c_ds_ser = _safe_float(c_obs, "device_sync_serialization", "serialized_async_ms") / c_ranks
+    b_sb = b_obs.get("sync_bubbles") if isinstance(b_obs.get("sync_bubbles"), dict) else {}
+    c_sb = c_obs.get("sync_bubbles") if isinstance(c_obs.get("sync_bubbles"), dict) else {}
+    b_ds = b_obs.get("device_sync_serialization") if isinstance(b_obs.get("device_sync_serialization"), dict) else {}
+    c_ds = c_obs.get("device_sync_serialization") if isinstance(c_obs.get("device_sync_serialization"), dict) else {}
+    b_sb_drain = (
+        float(b_sb["sync_drain_bubble_per_rank_ms"])
+        if b_sb.get("sync_drain_bubble_per_rank_ms") is not None
+        else _safe_float(b_obs, "sync_bubbles", "sync_drain_bubble_ms") / b_ranks
+    )
+    c_sb_drain = (
+        float(c_sb["sync_drain_bubble_per_rank_ms"])
+        if c_sb.get("sync_drain_bubble_per_rank_ms") is not None
+        else _safe_float(c_obs, "sync_bubbles", "sync_drain_bubble_ms") / c_ranks
+    )
+    b_ds_ser = (
+        float(b_ds["serialized_async_per_rank_ms"])
+        if b_ds.get("serialized_async_per_rank_ms") is not None
+        else _safe_float(b_obs, "device_sync_serialization", "serialized_async_ms") / b_ranks
+    )
+    c_ds_ser = (
+        float(c_ds["serialized_async_per_rank_ms"])
+        if c_ds.get("serialized_async_per_rank_ms") is not None
+        else _safe_float(c_obs, "device_sync_serialization", "serialized_async_ms") / c_ranks
+    )
     for nm, lbl, bv, cv in (
         ("host_sync_stall_ms", "Host/Sync Stall", float(b_bud["host_sync_stall_ms"]), float(c_bud["host_sync_stall_ms"])),
         ("sync_drain_bubble_ms", "Stream-Sync Drain", b_sb_drain, c_sb_drain),
@@ -2006,9 +2227,10 @@ def format_diff_md(rep: dict[str, Any]) -> str:
         f"- **Base**: `{rep['base']['target']}` ({rep['base']['trace_kind']}, {rep['base']['n_ranks']}r, {v['base_step_ms']:.2f} ms)",
         f"- **Cand**: `{rep['cand']['target']}` ({rep['cand']['trace_kind']}, {rep['cand']['n_ranks']}r, {v['cand_step_ms']:.2f} ms)",
         "",
-        "## Causal Waterfall (cand - base, ms)",
-        f"- Compute: `{wf['delta_compute_ms']:+.2f} ms` | Comm Wait: `{wf['delta_comm_wait_ms']:+.2f} ms` | "
-        f"Comm Body: `{wf['delta_comm_body_ms']:+.2f} ms` | Exposed DMA: `{wf['delta_dma_ms']:+.2f} ms` | Idle: `{wf['delta_idle_ms']:+.2f} ms`",
+        "## Causal Waterfall (cand - base, ms; strictly conserved to delta_step_ms)",
+        f"- Compute: `{wf['delta_compute_ms']:+.2f} ms` | Overlap: `{wf['delta_overlap_ms']:+.2f} ms` | "
+        f"Exposed Comm: `{wf['delta_exposed_comm_ms']:+.2f} ms` | Exposed DMA: `{wf['delta_dma_ms']:+.2f} ms` | Idle: `{wf['delta_idle_ms']:+.2f} ms`",
+        f"- Comm Sub-Attribution (total comm): Wait `{wf['delta_comm_wait_ms']:+.2f} ms` | Body `{wf['delta_comm_body_ms']:+.2f} ms`",
     ]
     if rep.get("wins"):
         lines.extend([

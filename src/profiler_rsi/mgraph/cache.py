@@ -457,6 +457,7 @@ def _fallback_build_analysis_compat(obs: dict[str, Any]) -> dict[str, Any]:
         compute_only_ms = float(wo.get("compute_only_ms") or 0.0)
         comm_exposed_ms = float(wo.get("comm_only_exposed_ms") or 0.0)
         comm_overlap_ms = float(wo.get("compute_comm_overlap_ms") or 0.0)
+        dma_overlap_ms = float(wo.get("compute_dma_overlap_ms") or 0.0)
         dma_exposed_ms = float(wo.get("dma_only_exposed_ms") or 0.0)
         comm_total_ms = comm_exposed_ms + comm_overlap_ms
         comm_overlap_pct = float(wo.get("comm_overlap_ratio_pct") or 0.0)
@@ -468,6 +469,8 @@ def _fallback_build_analysis_compat(obs: dict[str, Any]) -> dict[str, Any]:
         comm_total_ms = sum(float(v.get("raw_per_rank_ms") or 0.0) for v in comm_by_kind.values() if isinstance(v, dict))
         comm_exposed_ms = float(co.get("total_exposed_comm_ms") or 0.0)
         comm_cov_ms = sum(float(v.get("covered_per_rank_ms") or 0.0) for v in comm_by_kind.values() if isinstance(v, dict))
+        comm_overlap_ms = max(0.0, comm_total_ms - comm_exposed_ms)
+        dma_overlap_ms = 0.0
         comm_overlap_pct = round(100.0 * comm_cov_ms / comm_total_ms, 2) if comm_total_ms > 0 else 0.0
         compute_only_ms = max(0.0, gpu_active_ms - comm_total_ms)
         dma_exposed_ms = float(co.get("total_exposed_memcpy_ms") or 0.0)
@@ -481,6 +484,8 @@ def _fallback_build_analysis_compat(obs: dict[str, Any]) -> dict[str, Any]:
         "comm_exposed_ms": round(comm_exposed_ms, 3),
         "comm_overlap_pct": round(comm_overlap_pct, 2),
         "compute_only_ms": round(compute_only_ms, 3),
+        "compute_comm_overlap_ms": round(comm_overlap_ms, 3),
+        "compute_dma_overlap_ms": round(dma_overlap_ms, 3),
         "dma_exposed_ms": round(dma_exposed_ms, 3),
         "idle_ms": round(idle_ms, 3),
         "rank_count": n_ranks,

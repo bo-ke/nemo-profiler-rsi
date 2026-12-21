@@ -290,6 +290,149 @@
     node.addEventListener("mouseleave", hideTip);
   }
 
+  // ---------- Shared Analytical & Handoff Helpers ----------
+  function obsRankCount(obs) {
+    const s = (obs && obs.summary) || {};
+    if (Array.isArray(s.ranks) && s.ranks.length) return s.ranks.length;
+    if (obs && Array.isArray(obs.per_rank_summary) && obs.per_rank_summary.length) return obs.per_rank_summary.length;
+    return 1;
+  }
+
+  function perRankMetric(obj, perRankKey, rawKey, nRanks) {
+    if (!obj) return 0;
+    if (perRankKey && obj[perRankKey] != null && isFinite(Number(obj[perRankKey]))) {
+      return Number(obj[perRankKey]);
+    }
+    if (rawKey && obj[rawKey] != null && isFinite(Number(obj[rawKey]))) {
+      const denom = Math.max(1, Number(obj.rank_count || nRanks || 1));
+      return Number(obj[rawKey]) / denom;
+    }
+    return 0;
+  }
+
+  function isInitTeardownOp(name) {
+    return /ncclCommInit|cuInit|cudaFree|cudaHostAlloc|cudaMalloc|ProcessGroupNCCL.*init/i.test(String(name || ""));
+  }
+
+  function cleanOpStem(name) {
+    let s = String(name || "").trim();
+    if (!s) return "";
+    s = s.replace(/^void\s+/, "");
+    // Strip template args & function signatures cleanly without mid-word truncation
+    const parenIdx = s.indexOf("(");
+    if (parenIdx > 0) s = s.slice(0, parenIdx);
+    const ltIdx = s.indexOf("<");
+    if (ltIdx > 0) s = s.slice(0, ltIdx);
+    // Keep last namespace segment if C++ scoped
+    if (s.includes("::")) {
+      const parts = s.split("::").filter(Boolean);
+      s = parts[parts.length - 1] || s;
+    }
+    s = s.trim();
+    const m = /[A-Za-z_][A-Za-z0-9_]{2,}/.exec(s);
+    return m ? m[0] : s.slice(0, 48);
+  }
+
+  function shellQuote(val) {
+    const s = String(val == null ? "" : val);
+    if (/^[A-Za-z0-9_./:@+-]+$/.test(s)) return s;
+    return "'" + s.replace(/'/g, "'\\''") + "'";
+  }
+
+  function buildRsiProbeCmd(target, pOpts) {
+    const o = pOpts || {};
+    const tgt = target || "<trace_path>";
+    const parts = ["profiler_rsi", "query", shellQuote(tgt)];
+    if (o.lo != null && o.hi != null && isFinite(Number(o.lo)) && isFinite(Number(o.hi)) && Number(o.hi) > Number(o.lo)) {
+      parts.push("--window", Number(o.lo).toFixed(2), Number(o.hi).toFixed(2));
+    }
+    if (o.rank != null && o.rank !== "") {
+      parts.push("--rank", String(o.rank));
+    }
+    if (o.lane) {
+      parts.push("--lane", String(o.lane));
+    }
+    if (o.op) {
+      const stem = cleanOpStem(o.op);
+      if (stem) parts.push("--op", shellQuote(stem));
+    }
+    parts.push("--json");
+    return parts.join(" ");
+  }
+
+  function buildDeepLinkUrl(expId, target, params) {
+    const p = params || {};
+    const qs = new URLSearchParams();
+    if (!expId && target) qs.set("target", String(target));
+    if (p.lo != null && isFinite(Number(p.lo))) qs.set("lo", Number(p.lo).toFixed(2));
+    if (p.hi != null && isFinite(Number(p.hi))) qs.set("hi", Number(p.hi).toFixed(2));
+    if (p.rank != null && p.rank !== "") qs.set("rank", String(p.rank));
+    if (p.mode === "single" || p.mode === "multi") qs.set("mode", p.mode);
+    if (p.spot) qs.set("spot", String(p.spot));
+    const hash = expId
+      ? `#/exp/${encodeURIComponent(expId)}${qs.toString() ? "?" + qs.toString() : ""}`
+      : `#/exp?${qs.toString()}`;
+    if (typeof window !== "undefined" && window.location && /^https?:/.test(window.location.protocol)) {
+      return `${window.location.origin}${window.location.pathname}${hash}`;
+    }
+    return hash;
+  }
+
+  function copyToClipboard(text, btn, onToast, toastMsg) {
+    const done = () => {
+      if (btn) {
+        const orig = btn.dataset.origLabel || btn.textContent;
+        btn.dataset.origLabel = orig;
+        btn.textContent = "已复制 ✓";
+        clearTimeout(btn._cpTimer);
+        btn._cpTimer = setTimeout(() => { btn.textContent = orig; }, 1400);
+      }
+      if (typeof onToast === "function") onToast(toastMsg || "已复制到剪贴板");
+    };
+    try {
+      if (typeof navigator !== "undefined" && navigator.clipboard && typeof navigator.clipboard.writeText === "function") {
+        navigator.clipboard.writeText(text).then(done).catch(() => fallbackCopy(text, done));
+        return;
+      }
+    } catch (_) {}
+    fallbackCopy(text, done);
+  }
+
+  function fallbackCopy(text, onDone) {
+    try {
+      const ta = document.createElement("textarea");
+      ta.value = text;
+      ta.style.position = "fixed";
+      ta.style.opacity = "0";
+      document.body.appendChild(ta);
+      ta.select();
+      if (document.execCommand) document.execCommand("copy");
+      document.body.removeChild(ta);
+    } catch (_) {}
+    if (typeof onDone === "function") onDone();
+  }
+
+  function pickWorstBarrier(barriers, spanMs, pgFilter) {
+    if (!Array.isArray(barriers) || !barriers.length) return null;
+    const valid = barriers.filter((b) => {
+      if (!b || b.t_ms == null || !isFinite(Number(b.t_ms))) return false;
+      if (pgFilter && String(b.pg || "") !== String(pgFilter)) return false;
+      return true;
+    });
+    if (!valid.length) return null;
+    const loBound = spanMs * 0.01;
+    const hiBound = spanMs * 0.98;
+    const steady = valid.filter((b) => Number(b.t_ms) >= loBound && Number(b.t_ms) <= hiBound);
+    const pool = steady.length ? steady : valid;
+    let best = null;
+    let bestSc = -1;
+    for (const b of pool) {
+      const sc = Number(b.wait_ms || 0) * 1.5 + Number(b.dur_ms || 0);
+      if (sc > bestSc) { bestSc = sc; best = b; }
+    }
+    return best;
+  }
+
   // ---------- 1. KPI Stat Tiles ----------
   function renderSummaryTiles(obs, diag) {
     const s = obs.summary || {};
@@ -299,21 +442,26 @@
     const ds = obs.device_sync_serialization || {};
     const dma = obs.dma_window_analysis || {};
     const sb = obs.sync_bubbles || {};
+    const wo = (obs.module_overlap && obs.module_overlap.wall_overlap) || {};
     const ranks = s.ranks || [];
+    const nRanks = obsRankCount(obs);
 
-    const spanMs = Number(s.step_span_ms || 0);
+    const spanMs = Number(wo.span_ms || s.step_span_ms || 0);
     const cpMs = Number(cp.path_length_ms || 0);
     const cpPct = spanMs > 0 ? (100 * cpMs / spanMs) : 0;
-    const busyPct = Number(hs.gpu_busy_pct || 0);
+    const busyPct = wo.gpu_busy_pct != null ? Number(wo.gpu_busy_pct) : Number(hs.gpu_busy_pct || 0);
+    const pureCompPct = Number(wo.compute_only_pct || 0);
+    const ovCompPct = Number(wo.compute_comm_overlap_pct || 0) + Number(wo.compute_dma_overlap_pct || 0);
+    const compCovPct = pureCompPct + ovCompPct;
     const commRec = (co.comm_by_kind && Object.values(co.comm_by_kind)[0]) || null;
-    const commExp = Number(co.total_exposed_comm_ms || 0);
+    const commExp = wo.comm_only_exposed_ms != null ? Number(wo.comm_only_exposed_ms) : Number(co.total_exposed_comm_ms || 0);
     const commWait = commRec ? Number(commRec.barrier_wait_per_rank_ms || 0) : 0;
-    const commCov = commRec ? Number(commRec.coverage_pct || 0) : 0;
-    const dmaExp = Number(co.total_exposed_memcpy_ms || 0);
-    const holMs = Number(dma.hol_blocked_ms || 0);
-    const syncDrain = Number(sb.sync_drain_bubble_ms || 0);
-    const hostStall = Number(hs.host_submission_stall_ms || 0);
-    const serialAsync = Number(ds.serialized_async_ms || 0);
+    const commCov = wo.comm_overlap_ratio_pct != null ? Number(wo.comm_overlap_ratio_pct) : (commRec ? Number(commRec.coverage_pct || 0) : 0);
+    const dmaExp = wo.dma_only_exposed_ms != null ? Number(wo.dma_only_exposed_ms) : Number(co.total_exposed_memcpy_ms || 0);
+    const holPerRk = perRankMetric(dma, "hol_blocked_per_rank_ms", "hol_blocked_ms", nRanks);
+    const syncDrainPerRk = perRankMetric(sb, "sync_drain_bubble_per_rank_ms", "sync_drain_bubble_ms", nRanks);
+    const hostStallPerRk = perRankMetric(hs, "host_submission_stall_per_rank_ms", "host_submission_stall_ms", nRanks);
+    const serialAsyncPerRk = perRankMetric(ds, "serialized_async_per_rank_ms", "serialized_async_ms", nRanks);
     const nRoots = diag ? Number(diag.root_cause_count || 0) : 0;
 
     const tiles = [
@@ -330,28 +478,30 @@
       },
       {
         k: "GPU Busy",
-        v: hs.applicable ? `${busyPct.toFixed(1)}%` : "n/a",
-        sub: hs.applicable ? `idle ${fmtMs(hs.gpu_idle_ms, 1)} · host stall ${fmtMs(hostStall, 1)}` : "no KernelIR",
-        meter: hs.applicable ? Math.min(100, busyPct) : null,
-        flag: hs.applicable && busyPct < 88,
+        v: (wo.gpu_busy_pct != null || hs.applicable) ? `${busyPct.toFixed(1)}%` : "n/a",
+        sub: wo.compute_only_pct != null
+          ? `compute cov ${compCovPct.toFixed(1)}% (pure ${pureCompPct.toFixed(1)}% + ov ${ovCompPct.toFixed(1)}%)`
+          : (hs.applicable ? `idle ${fmtMs(perRankMetric(hs, "gpu_idle_per_rank_ms", "gpu_idle_ms", nRanks), 1)}/rk · host ${fmtMs(hostStallPerRk, 1)}/rk` : "no KernelIR"),
+        meter: (wo.gpu_busy_pct != null || hs.applicable) ? Math.min(100, busyPct) : null,
+        flag: (wo.gpu_busy_pct != null || hs.applicable) && busyPct < 88,
       },
       {
         k: "Exposed Comm",
         v: fmtMs(commExp, 1),
-        sub: `wait ${fmtMs(commWait, 1)} · cov ${commCov.toFixed(1)}%`,
+        sub: `${spanMs > 0 ? (100 * commExp / spanMs).toFixed(1) : "0.0"}% span · wait ${fmtMs(commWait, 1)} · ov ${commCov.toFixed(1)}%`,
         flag: spanMs > 0 && commExp / spanMs > 0.08,
       },
       {
         k: "Exposed DMA",
         v: fmtMs(dmaExp, 1),
-        sub: holMs > 0 ? `HoL blocked ${fmtMs(holMs, 1)}` : `bidir overlap ${fmtNum(dma.bidir_dma_overlap_pct_of_min || 0, 1)}%`,
-        flag: holMs > 5 || (spanMs > 0 && dmaExp / spanMs > 0.05),
+        sub: holPerRk >= 0.5 ? `HoL ${fmtMs(holPerRk, 1)}/rk` : `${spanMs > 0 ? (100 * dmaExp / spanMs).toFixed(1) : "0.0"}% span · bidir ${fmtNum(dma.bidir_dma_overlap_pct_of_min || 0, 1)}%`,
+        flag: holPerRk > 5 || (spanMs > 0 && dmaExp / spanMs > 0.05),
       },
       {
         k: "Sync & Serialization",
-        v: fmtMs(syncDrain + serialAsync, 1),
-        sub: `drain ${fmtMs(syncDrain, 1)} · devSync ${fmtMs(serialAsync, 1)}` + (diag ? ` · ${nRoots} roots` : ""),
-        flag: syncDrain > 200 || serialAsync > 20,
+        v: `${fmtMs(syncDrainPerRk + serialAsyncPerRk, 1)}/rk`,
+        sub: `drain ${fmtMs(syncDrainPerRk, 1)}/rk · devSync ${fmtMs(serialAsyncPerRk, 1)}/rk` + (diag ? ` · ${nRoots} roots` : ""),
+        flag: syncDrainPerRk > 200 || serialAsyncPerRk > 20,
       },
     ];
 
@@ -1040,6 +1190,10 @@
     const hasDistinctFocus = focusSpan < spanMs * 0.92;
 
     const liveTarget = options.target || (sourceInfo && sourceInfo.rel_path) || null;
+    const probeTarget = (sourceInfo && sourceInfo.path) || liveTarget || "<trace_path>";
+    const expId = options.expId || "";
+    const onToast = options.onToast || null;
+    const initialView = options.initialView || null;
     const liveEndpoint = options.liveTimelineUrl || "/api/timeline";
     const canLiveFetch = Boolean(
       !options.standalone &&
@@ -1049,12 +1203,23 @@
       (options.liveTimelineUrl || (typeof window !== "undefined" && window.location && /^https?:/.test(window.location.protocol)))
     );
 
-    let mode = "single";
-    let curRank = sw.defaultRank || ranks[0];
+    let mode = (initialView && initialView.mode === "multi" && ranks.length > 1) ? "multi" : "single";
+    let curRank = (initialView && initialView.rank != null && ranks.includes(String(initialView.rank)))
+      ? String(initialView.rank)
+      : (sw.defaultRank || ranks[0]);
     let showBarriers = true;
     let nsDark = options.nsightLight ? false : true; // Default: unmistakable NVIDIA Nsight Dark Slate
     let viewLo = fw.lo_ms;
     let viewHi = fw.hi_ms;
+    let hasInitialWindow = false;
+    if (initialView && initialView.lo != null && initialView.hi != null && isFinite(initialView.lo) && isFinite(initialView.hi) && initialView.hi > initialView.lo) {
+      const minSpan = Math.max(0.2, spanMs * 0.0001);
+      const s0 = Math.max(minSpan, Math.min(spanMs, initialView.hi - initialView.lo));
+      const a0 = Math.max(0, Math.min(spanMs - s0, initialView.lo));
+      viewLo = a0;
+      viewHi = a0 + s0;
+      hasInitialWindow = true;
+    }
     let hoverX = null;
     let hoverY = null;
     let isHovered = false;
@@ -1065,7 +1230,7 @@
     let mmDrag = null; // { kind: 'move'|'left'|'right', startX, lo, hi }
     let caliper = null; // { lo, hi } pinned measurement range
     let pinnedEvent = null; // { kind, rank, s, e, ... }
-    let lockedCat = null; // clicked spotlight category key
+    let lockedCat = (initialView && initialView.spot) ? String(initialView.spot) : null; // clicked spotlight category key
     let hoverCat = null;  // hovered spotlight category key
     let lastCssW = 1040;
     let lastPadL = 190;
@@ -1111,7 +1276,37 @@
     const btnZIn = el("button", { text: "＋", title: "放大 (+)" });
     const btnZOut = el("button", { text: "－", title: "缩小 (-)" });
     const btnReset = el("button", { text: "全步", title: "查看全步 (0)" });
+    const btnCopyLink = el("button", { class: "mg-copy-btn", text: "复制链接", title: "复制当前泳道视口深链接 (#/exp/...?lo=&hi=&rank=&mode=)" });
+    const btnCopyProbe = el("button", { class: "mg-copy-btn", text: "复制 RSI Probe", title: "复制当前窗口的 Agent-RSI CLI 探针命令 (profiler_rsi query ...)" });
     const winReadout = el("span", { class: "meta", text: `${viewLo.toFixed(1)} – ${viewHi.toFixed(1)} ms` });
+
+    function spotToLane(sp) {
+      if (!sp) return "";
+      if (sp === "comm_wait" || sp === "comm_body" || sp === "comm") return "comm";
+      if (sp === "dma") return "dma";
+      if (sp === "overlap") return "";
+      return "compute";
+    }
+
+    btnCopyLink.addEventListener("click", () => {
+      const url = buildDeepLinkUrl(expId, liveTarget, {
+        lo: viewLo,
+        hi: viewHi,
+        rank: mode === "single" ? curRank : undefined,
+        mode,
+        spot: lockedCat || undefined,
+      });
+      copyToClipboard(url, btnCopyLink, onToast, "已复制泳道深链接");
+    });
+    btnCopyProbe.addEventListener("click", () => {
+      const cmd = buildRsiProbeCmd(probeTarget, {
+        lo: viewLo,
+        hi: viewHi,
+        rank: mode === "single" ? curRank : undefined,
+        lane: spotToLane(lockedCat),
+      });
+      copyToClipboard(cmd, btnCopyProbe, onToast, "已复制 Agent-RSI Probe 命令");
+    });
 
     const headChildren = [
       el("h2", null, [
@@ -1145,13 +1340,13 @@
       livePill,
       el("span", { class: "grow" }),
       winReadout,
-      el("div", { class: "btns" }, [btnZIn, btnZOut, btnReset]),
+      el("div", { class: "btns" }, [btnZIn, btnZOut, btnReset, btnCopyLink, btnCopyProbe]),
     ]);
     card.appendChild(ctrl);
 
     // Quick-jump preset pills: 热点聚焦 (~250ms) | 1s | 全步 | Phase bookmarks
     let phaseBtns = [];
-    let activePresetKey = hasDistinctFocus ? "focus" : "all";
+    let activePresetKey = hasInitialWindow ? "" : (hasDistinctFocus ? "focus" : "all");
     function syncPhaseHighlight() {
       for (const item of phaseBtns) {
         item.btn.classList.toggle("active", item.key === activePresetKey);
@@ -1913,13 +2108,23 @@
         draw();
         scheduleLiveFetch();
       });
+      const btnCalLink = el("button", { class: "mg-copy-btn", text: "复制链接", title: "复制标尺区间深链接" });
+      btnCalLink.addEventListener("click", () => {
+        const url = buildDeepLinkUrl(expId, liveTarget, { lo, hi, rank: rk, mode, spot: lockedCat || undefined });
+        copyToClipboard(url, btnCalLink, onToast, "已复制区间深链接");
+      });
+      const btnCalProbe = el("button", { class: "mg-copy-btn", text: "复制 RSI Probe", title: "复制标尺区间的 Agent-RSI CLI 探针命令" });
+      btnCalProbe.addEventListener("click", () => {
+        const cmd = buildRsiProbeCmd(probeTarget, { lo, hi, rank: rk, lane: spotToLane(lockedCat) });
+        copyToClipboard(cmd, btnCalProbe, onToast, "已复制区间 RSI Probe 命令");
+      });
       const btnClrCal = el("button", { class: "mg-caliper-clr", text: "清除标尺" });
       btnClrCal.addEventListener("click", () => {
         caliper = null;
         renderCaliperBar();
         draw();
       });
-      caliperBar.append(btnZoomCal, btnClrCal);
+      caliperBar.append(btnZoomCal, btnCalLink, btnCalProbe, btnClrCal);
     }
 
     function renderInspector() {
@@ -1945,6 +2150,32 @@
         draw();
         scheduleLiveFetch();
       });
+      const evLane = ev.kind === "compute" ? "compute"
+        : (ev.kind === "comm" || ev.kind === "barrier" ? "comm"
+          : (ev.kind === "h2d" || ev.kind === "d2h" ? "dma" : ""));
+      const btnEvLink = el("button", { class: "mg-copy-btn", style: "padding:1px 7px;font-size:10.5px", text: "复制链接", title: "复制此事件窗口深链接" });
+      btnEvLink.addEventListener("click", () => {
+        const pad = Math.max((ev.e - ev.s) * 2.5, 2.0);
+        const url = buildDeepLinkUrl(expId, liveTarget, {
+          lo: Math.max(0, ev.s - pad),
+          hi: Math.min(spanMs, ev.e + pad),
+          rank: ev.rank,
+          mode: ev.kind === "barrier" ? "multi" : mode,
+        });
+        copyToClipboard(url, btnEvLink, onToast, "已复制事件深链接");
+      });
+      const btnEvProbe = el("button", { class: "mg-copy-btn", style: "padding:1px 7px;font-size:10.5px", text: "复制 RSI Probe", title: "复制此事件的 Agent-RSI CLI 探针命令" });
+      btnEvProbe.addEventListener("click", () => {
+        const pad = Math.max(1.0, (ev.e - ev.s) * 0.5);
+        const cmd = buildRsiProbeCmd(probeTarget, {
+          lo: Math.max(0, ev.s - pad),
+          hi: Math.min(spanMs, ev.e + pad),
+          rank: ev.rank,
+          lane: evLane,
+          op: (ev.kind === "compute" || ev.kind === "comm") ? ev.symbol : "",
+        });
+        copyToClipboard(cmd, btnEvProbe, onToast, "已复制事件 RSI Probe 命令");
+      });
       const btnUnpin = el("button", { class: "mg-caliper-clr", style: "padding:1px 6px;font-size:10.5px", text: "✕" });
       btnUnpin.addEventListener("click", () => {
         pinnedEvent = null;
@@ -1959,6 +2190,8 @@
         ev.stream != null && ev.stream !== "" ? el("span", { class: "mg-insp-chip", text: `Stream ${ev.stream}` }) : null,
         ev.mergedCnt && ev.mergedCnt > 1 ? el("span", { class: "mg-insp-chip", text: `Merged ×${ev.mergedCnt}` }) : null,
         btnFocusEv,
+        btnEvLink,
+        btnEvProbe,
         btnUnpin,
       ]);
       inspectorStrip.appendChild(head);
@@ -3281,13 +3514,23 @@
       },
       spanMs,
       focusWindow: fw,
+      bookmarks,
+      probeTarget,
+      expId,
+      onToast,
     };
 
+    syncPhaseHighlight();
     renderInspector();
     if (typeof requestAnimationFrame === "function") {
-      rafId = requestAnimationFrame(() => { rafId = null; draw(); });
+      rafId = requestAnimationFrame(() => {
+        rafId = null;
+        draw();
+        if (hasInitialWindow) scheduleLiveFetch();
+      });
     } else {
       draw();
+      if (hasInitialWindow) scheduleLiveFetch();
     }
 
     return card;
@@ -4431,24 +4674,37 @@
     const dStep = Number(wf.delta_step_ms != null ? wf.delta_step_ms : (candMs - baseMs));
     if (!isFinite(baseMs) && !isFinite(candMs)) return null;
 
-    const deltas = [
-      { label: "ΔCompute", v: Number(wf.delta_compute_ms || 0) },
-      { label: "ΔComm Wait", v: Number(wf.delta_comm_wait_ms || 0) },
-      { label: "ΔComm Body", v: Number(wf.delta_comm_body_ms || 0) },
-      { label: "ΔDMA", v: Number(wf.delta_dma_ms || 0) },
-      { label: "ΔIdle", v: Number(wf.delta_idle_ms || 0) },
+    const hasConserved = wf.delta_exposed_comm_ms != null || wf.delta_overlap_ms != null;
+    const dWait = wf.delta_comm_wait_ms != null ? Number(wf.delta_comm_wait_ms) : null;
+    const dBody = wf.delta_comm_body_ms != null ? Number(wf.delta_comm_body_ms) : null;
+    const commSubTip = (dWait != null || dBody != null)
+      ? `<br><span class="dim">Sub-attribution: ΔWait w_p ${fmtSigned(dWait || 0, " ms", 1)} · ΔBody c_p ${fmtSigned(dBody || 0, " ms", 1)}</span>`
+      : "";
+
+    const deltas = hasConserved ? [
+      { label: "ΔCompute", v: Number(wf.delta_compute_ms || 0), extraTip: "<br><span class=\"dim\">纯计算 (Compute Only)</span>" },
+      { label: "ΔOverlap", v: Number(wf.delta_overlap_ms || 0), extraTip: "<br><span class=\"dim\">计算∩通信 + 计算∩DMA 重叠</span>" },
+      { label: "ΔExp Comm", v: Number(wf.delta_exposed_comm_ms || 0), extraTip: commSubTip },
+      { label: "ΔExp DMA", v: Number(wf.delta_dma_ms || 0), extraTip: "<br><span class=\"dim\">暴露 DMA (Exposed DMA)</span>" },
+      { label: "ΔIdle", v: Number(wf.delta_idle_ms || 0), extraTip: "<br><span class=\"dim\">GPU 空闲 (Idle)</span>" },
+    ] : [
+      { label: "ΔCompute", v: Number(wf.delta_compute_ms || 0), extraTip: "" },
+      { label: "ΔComm Wait", v: Number(wf.delta_comm_wait_ms || 0), extraTip: "" },
+      { label: "ΔComm Body", v: Number(wf.delta_comm_body_ms || 0), extraTip: "" },
+      { label: "ΔDMA", v: Number(wf.delta_dma_ms || 0), extraTip: "" },
+      { label: "ΔIdle", v: Number(wf.delta_idle_ms || 0), extraTip: "" },
     ];
     const steps = [{ label: baseLabel || "Baseline", type: "total", value: baseMs }];
     let acc = baseMs;
     for (const d of deltas) {
       if (Math.abs(d.v) >= 0.05) {
-        steps.push({ label: d.label, type: "delta", start: acc, end: acc + d.v, delta: d.v });
+        steps.push({ label: d.label, type: "delta", start: acc, end: acc + d.v, delta: d.v, extraTip: d.extraTip });
         acc += d.v;
       }
     }
     const residual = candMs - acc;
     if (Math.abs(residual) >= 0.5) {
-      steps.push({ label: "Other Δ", type: "delta", start: acc, end: candMs, delta: residual });
+      steps.push({ label: "Other Δ", type: "delta", start: acc, end: candMs, delta: residual, extraTip: "" });
     }
     steps.push({ label: candLabel || "Candidate", type: "total", value: candMs });
 
@@ -4488,37 +4744,85 @@
         labelTxt = fmtSigned(st.delta, "", 1);
       }
       const rect = svgEl("rect", { x: x.toFixed(1), y: yTop.toFixed(1), width: barW.toFixed(1), height: h.toFixed(1), rx: 3, fill });
-      bindTip(rect, st.type === "total" ? `<b>${esc(st.label)}</b><br>${fmtMs(st.value, 2)}` : `<b>${esc(st.label)}</b><br>${fmtSigned(st.delta, " ms", 2)}`);
+      bindTip(rect, st.type === "total" ? `<b>${esc(st.label)}</b><br>${fmtMs(st.value, 2)}` : `<b>${esc(st.label)}</b><br>${fmtSigned(st.delta, " ms", 2)}${st.extraTip || ""}`);
       svg.appendChild(rect);
       svg.appendChild(svgEl("text", { x: cx, y: Math.max(12, yTop - 5), "text-anchor": "middle", fill: "var(--ink-2)", "font-size": 10, "font-family": "var(--mono)", text: labelTxt }));
       svg.appendChild(svgEl("text", { x: cx, y: H - 15, "text-anchor": "middle", fill: "var(--ink-2)", "font-size": 10, text: st.label.length > 14 ? st.label.slice(0, 13) + "…" : st.label }));
     });
 
+    const subMeta = (hasConserved && (dWait != null || dBody != null))
+      ? `  |  Comm sub: ΔWait ${fmtSigned(dWait || 0, " ms", 1)} · ΔBody ${fmtSigned(dBody || 0, " ms", 1)}`
+      : "";
     const wrap = el("div", null, [
-      el("div", { class: "meta", style: "margin-bottom:8px", text: `${baseLabel || "Base"} (${fmtMs(baseMs, 1)}) → ${candLabel || "Cand"} (${fmtMs(candMs, 1)}) · Δ Step = ${fmtSigned(dStep, " ms", 1)}` }),
+      el("div", { class: "meta", style: "margin-bottom:8px", text: `${baseLabel || "Base"} (${fmtMs(baseMs, 1)}) → ${candLabel || "Cand"} (${fmtMs(candMs, 1)}) · Δ Step = ${fmtSigned(dStep, " ms", 1)}${subMeta}` }),
       el("div", { class: "mg-svg-host" }, [svg]),
     ]);
     return wrap;
   }
 
   // ---------- 8B. Top Actionable Bottleneck Insights Strip ----------
+  function computeRegimeInfo(obs) {
+    const wo = (obs.module_overlap && obs.module_overlap.wall_overlap) || {};
+    const hs = obs.host_submission_stalls || {};
+    const idlePct = wo.gpu_idle_pct != null ? Number(wo.gpu_idle_pct) : Number(hs.gpu_idle_pct || 0);
+    const pureCompPct = Number(wo.compute_only_pct || 0);
+    const ovPct = Number(wo.compute_comm_overlap_pct || 0) + Number(wo.compute_dma_overlap_pct || 0);
+    const compCovPct = pureCompPct + ovPct;
+    const expCommPct = Number(wo.comm_only_exposed_pct || 0);
+    const expDmaPct = Number(wo.dma_only_exposed_pct || 0);
+    if (idlePct >= 50) {
+      return {
+        cls: "warn",
+        isIdleInit: true,
+        text: `Idle / Init Margin · ${idlePct.toFixed(1)}% (建议切换至 Fwd/Bwd 稳态窗口)`,
+      };
+    }
+    const parts = [];
+    let cls = "";
+    if (compCovPct >= 50) {
+      parts.push(`Compute-Bound · ${pureCompPct.toFixed(1)}%`);
+    } else if (expCommPct >= 20) {
+      parts.push(`Comm-Bound · ${expCommPct.toFixed(1)}%`);
+      cls = "crit";
+    } else if (expDmaPct >= 15) {
+      parts.push(`DMA-Bound · ${expDmaPct.toFixed(1)}%`);
+      cls = "warn";
+    } else if (idlePct >= 20) {
+      parts.push(`Idle / Host-Bound · ${idlePct.toFixed(1)}%`);
+      cls = "warn";
+    } else {
+      parts.push(`GPU Busy · ${(100 - idlePct).toFixed(1)}%`);
+    }
+    if (expCommPct >= 5 && !parts[0].startsWith("Comm-Bound")) {
+      parts.push(`Exposed Comm · ${expCommPct.toFixed(1)}%`);
+      if (expCommPct >= 12) cls = cls || "warn";
+    }
+    if (expDmaPct >= 4 && !parts[0].startsWith("DMA-Bound")) {
+      parts.push(`Exposed DMA · ${expDmaPct.toFixed(1)}%`);
+    }
+    return { cls, isIdleInit: false, text: parts.join(" | ") };
+  }
+
   function renderInsightsStrip(obs, diag, whatIf, swimApi) {
     const s = obs.summary || {};
-    const spanMs = Math.max(Number(s.step_span_ms || (obs.critical_path && obs.critical_path.step_span_ms) || 0), 1e-6);
+    const mo = obs.module_overlap || {};
+    const wo = mo.wall_overlap || {};
+    const spanMs = Math.max(Number(wo.span_ms || s.step_span_ms || (obs.critical_path && obs.critical_path.step_span_ms) || 0), 1e-6);
+    const nRanks = obsRankCount(obs);
     const co = obs.comm_overlap || {};
     const kh = obs.kernel_hotspots || {};
     const hs = obs.host_submission_stalls || {};
     const sb = obs.sync_bubbles || {};
     const ds = obs.device_sync_serialization || {};
     const dma = obs.dma_window_analysis || {};
-    const mo = obs.module_overlap || {};
-    const wo = mo.wall_overlap || {};
     const swRaw = obs.overlap_swimlane || {};
+    const hasCp = Number((obs.critical_path && obs.critical_path.path_length_ms) || 0) > 0;
+    const idlePct = wo.gpu_idle_pct != null ? Number(wo.gpu_idle_pct) : Number(hs.gpu_idle_pct || 0);
 
     const findings = [];
 
-    // 1. Exposed Comm + Collective Wait w_p & Straggler
-    const commExp = Number(co.total_exposed_comm_ms != null ? co.total_exposed_comm_ms : (wo.comm_only_exposed_ms || 0));
+    // 1. Exposed Comm (single source of truth = wo.comm_only_exposed_ms) + Steady-State Worst Barrier
+    const commExp = Number(wo.comm_only_exposed_ms != null ? wo.comm_only_exposed_ms : (co.total_exposed_comm_ms || 0));
     const pgRows = Object.values(co.comm_by_pg || {});
     const kindRows = Object.values(co.comm_by_kind || {});
     const commList = pgRows.length ? pgRows : kindRows;
@@ -4526,27 +4830,25 @@
     const totalRawComm = commList.reduce((acc, r) => acc + Number(r.raw_per_rank_ms || 0), 0);
     const waitShare = totalRawComm > 0 ? (100 * totalWait / totalRawComm) : 0;
 
-    // Locate worst barrier for one-click swimlane jump
+    // Locate worst STEADY-STATE barrier (deprioritize step-end/start boundary artifacts)
     const allBarriers = [
       ...((swRaw.focus && Array.isArray(swRaw.focus.barriers)) ? swRaw.focus.barriers : []),
       ...((swRaw.minimap && Array.isArray(swRaw.minimap.top_barriers)) ? swRaw.minimap.top_barriers : []),
     ];
-    let worstB = null;
-    for (const b of allBarriers) {
-      if (!b || b.t_ms == null) continue;
-      const sc = Number(b.wait_ms || 0) * 1.5 + Number(b.dur_ms || 0);
-      if (!worstB || sc > (Number(worstB.wait_ms || 0) * 1.5 + Number(worstB.dur_ms || 0))) worstB = b;
+    for (const r of pgRows) {
+      if (r && r.worst_barrier && r.worst_barrier.t_ms != null) allBarriers.push(r.worst_barrier);
     }
+    const worstB = pickWorstBarrier(allBarriers, spanMs);
 
     if (commExp > 1.0 || totalWait > 1.0) {
-      const pctSpan = (100 * commExp) / spanMs;
+      const pctSpan = wo.comm_only_exposed_pct != null ? Number(wo.comm_only_exposed_pct) : (100 * commExp) / spanMs;
       const sev = pctSpan >= 10 || commExp >= 500 ? "crit" : (pctSpan >= 3 ? "high" : "info");
       let txt = `暴露通信 <b>${fmtMs(commExp, 1)}</b> (${pctSpan.toFixed(1)}% 步长)`;
       if (totalWait > 0.5) {
         txt += `，其中集合等待 w_p <b>${fmtMs(totalWait, 1)}</b> (${waitShare.toFixed(0)}% of Comm)`;
       }
       if (worstB) {
-        txt += ` · 最大 Barrier 慢卡 <b>Rank ${esc(worstB.straggler_rank)}</b> @ ${fmtNum(worstB.t_ms, 1)} ms`;
+        txt += ` · 稳态最大 Barrier 慢卡 <b>Rank ${esc(worstB.straggler_rank)}</b> @ ${fmtNum(worstB.t_ms, 1)} ms`;
       }
       findings.push({
         scoreMs: Math.max(commExp, totalWait),
@@ -4571,43 +4873,62 @@
       });
     }
 
-    // 2. Top Compute/Bottleneck Kernel + Critical Path + 2x Speedup Gain
+    // 2. Top Compute Kernel (exclude BOTH comm AND dma; strictly bounded by on_critical_path_ms when CP available)
     const hotspots = kh.hotspots || [];
-    if (hotspots.length) {
-      const topK = hotspots.find((k) => l1KeyFromLegacy(k.category) !== "comm") || hotspots[0];
+    const computeHotspots = hotspots.filter((k) => {
+      const lk = l1KeyFromLegacy(k.category);
+      return lk !== "comm" && lk !== "dma";
+    });
+    const topK = (hasCp ? computeHotspots.find((k) => Number(k.on_critical_path_ms || 0) > 0) : null) || computeHotspots[0] || null;
+    if (topK && Number(topK.per_rank_ms || 0) >= 0.5) {
       const pctGpu = Number(topK.pct_of_total_kernel_ms != null ? topK.pct_of_total_kernel_ms : (topK.pct_of_total || 0));
       const perRk = Number(topK.per_rank_ms || 0);
       const onCp = Number(topK.on_critical_path_ms || 0);
-      const estSave = 0.5 * Math.min(perRk, onCp > 0 ? onCp : perRk);
+      const estSave = hasCp ? (0.5 * Math.min(perRk, onCp)) : (0.5 * perRk);
       const shortNm = String(topK.name || "").replace(/\(.*/, "").slice(0, 44);
       const catKey = l1KeyFromLegacy(topK.category);
       const sev = pctGpu >= 18 || perRk >= 1000 ? "high" : "info";
-      let txt = `热点算子 <b>${esc(shortNm)}</b> [${esc((L1_PALETTE[catKey] && L1_PALETTE[catKey].en) || topK.category)}] 占 GPU <b>${pctGpu.toFixed(1)}%</b> (${fmtMs(perRk, 1)}/rk`;
-      if (onCp > 0) txt += ` · CP ${fmtMs(onCp, 1)}`;
-      txt += `)，2× 提速预计省 <b>~${fmtMs(estSave, 1)}</b>/步`;
+      let txt = `热点计算算子 <b>${esc(shortNm)}</b> [${esc((L1_PALETTE[catKey] && L1_PALETTE[catKey].en) || topK.category)}] 占 GPU <b>${pctGpu.toFixed(1)}%</b> (${fmtMs(perRk, 1)}/rk`;
+      if (hasCp) txt += ` · CP ${fmtMs(onCp, 1)}`;
+      txt += `)，2× 提速预计省 <b>${estSave > 0 ? "~" + fmtMs(estSave, 1) : "0.0 ms (非关键路径)"}</b>/步`;
       findings.push({
         scoreMs: Math.max(perRk * 0.7, estSave),
         sev,
         html: txt,
-        onJump: swimApi ? () => swimApi.spotlight(catKey) : null,
+        onJump: swimApi ? () => {
+          if (topK.peak_start_ms != null && topK.peak_end_ms != null && Number(topK.peak_end_ms) > Number(topK.peak_start_ms)) {
+            const ps = Number(topK.peak_start_ms), pe = Number(topK.peak_end_ms);
+            const pad = Math.max(20, (pe - ps) * 3.0);
+            swimApi.jumpTo(ps - pad, pe + pad, {
+              mode: "single",
+              rank: topK.peak_rank,
+              spotlight: catKey,
+              caliperLo: ps,
+              caliperHi: pe,
+            });
+          } else {
+            swimApi.spotlight(catKey);
+          }
+        } : null,
       });
     }
 
-    // 3. Biggest Sync / DeviceSync / DMA HoL / Host Stall / Alg.3 Root Cause
+    // 3. Biggest Sync / DeviceSync / DMA / Host Stall / Alg.3 Root Cause (ALL normalized to per-rank ms/rk!)
     const stallCands = [];
-    const devSerial = Number(ds.serialized_async_ms || 0);
+    const devSerialPerRk = perRankMetric(ds, "serialized_async_per_rank_ms", "serialized_async_ms", nRanks);
     const devBlocking = Number(ds.blocking_sync_count || 0);
-    const dmaExp = Number(co.total_exposed_memcpy_ms || 0);
-    const holMs = Number(dma.hol_blocked_ms || 0);
-    const syncDrain = Number(sb.sync_drain_bubble_ms || 0);
-    const hostStall = Number(hs.host_submission_stall_ms || 0);
+    const dmaExp = Number(wo.dma_only_exposed_ms != null ? wo.dma_only_exposed_ms : (co.total_exposed_memcpy_ms || 0));
+    const holPerRk = perRankMetric(dma, "hol_blocked_per_rank_ms", "hol_blocked_ms", nRanks);
+    const syncDrainPerRk = perRankMetric(sb, "sync_drain_bubble_per_rank_ms", "sync_drain_bubble_ms", nRanks);
+    const hostStallPerRk = perRankMetric(hs, "host_submission_stall_per_rank_ms", "host_submission_stall_ms", nRanks);
 
-    if (devBlocking > 0 && (devSerial > 0.5 || Number(ds.total_device_sync_ms || 0) > 1.0)) {
-      const topEv = (ds.top_sync_events || [])[0];
+    // Strictly gate cudaDeviceSynchronize finding on real per-rank serialized async ms >= 0.5 (never fire for 0.0ms!)
+    if (devBlocking > 0 && devSerialPerRk >= 0.5) {
+      const topEv = (ds.top_sync_events || []).find((e) => Number(e.serialized_async_ms || 0) > 0) || (ds.top_sync_events || [])[0];
       stallCands.push({
-        scoreMs: Math.max(devSerial, Number(ds.total_device_sync_ms || 0)) + dmaExp * 0.3,
-        sev: devSerial > 20 || dmaExp > 100 ? "crit" : "high",
-        html: `检测到 <b>${devBlocking}</b> 次 <b>cudaDeviceSynchronize</b> 阻塞异步流（串行化 <b>${fmtMs(devSerial, 1)}</b> · 暴露 DMA <b>${fmtMs(dmaExp, 1)}</b>）`,
+        scoreMs: devSerialPerRk + dmaExp * 0.25,
+        sev: devSerialPerRk > 20 ? "crit" : "high",
+        html: `检测到 <b>${devBlocking}</b> 次 <b>cudaDeviceSynchronize</b> 阻塞异步流（串行化 <b>${fmtMs(devSerialPerRk, 1)}/rk</b> · 暴露 DMA <b>${fmtMs(dmaExp, 1)}</b>）`,
         onJump: swimApi ? () => {
           if (topEv && topEv.start_ms != null) {
             const t = Number(topEv.start_ms);
@@ -4618,27 +4939,29 @@
         } : null,
       });
     }
-    if (syncDrain > 5.0) {
+    if (syncDrainPerRk > 5.0) {
       const topB = (sb.top_bubbles || [])[0];
       const topCause = (sb.by_cpu_op || [])[0];
+      const causeName = topCause ? (topCause.op || topCause.cpu_op || "") : "";
       stallCands.push({
-        scoreMs: syncDrain,
-        sev: syncDrain > 200 ? "crit" : "high",
-        html: `Stream-Sync Drain 气泡 <b>${fmtMs(syncDrain, 1)}</b> (${(100 * syncDrain / spanMs).toFixed(1)}% 步长)${topCause ? ` · 主因 <b>${esc(topCause.cpu_op)}</b>` : ""}`,
+        scoreMs: syncDrainPerRk,
+        sev: syncDrainPerRk > 200 ? "crit" : "high",
+        html: `Stream-Sync Drain 气泡 <b>${fmtMs(syncDrainPerRk, 1)}/rk</b> (${(100 * syncDrainPerRk / spanMs).toFixed(1)}% 步长)${causeName ? ` · 主因 <b>${esc(causeName)}</b>` : ""}`,
         onJump: swimApi && topB && topB.start_ms != null ? () => {
           const t = Number(topB.start_ms);
-          swimApi.jumpTo(t - 80, t + 120, { mode: "single", rank: topB.rank });
+          swimApi.jumpTo(t - 60, t + 120, { mode: "single", rank: topB.rank });
         } : null,
       });
     }
-    if (holMs > 2.0 || dmaExp > 20.0) {
+    if (holPerRk >= 2.0 || dmaExp >= 20.0) {
       const topH = (dma.top_hol_events || [])[0];
+      const dmaPctSpan = wo.dma_only_exposed_pct != null ? Number(wo.dma_only_exposed_pct) : (100 * dmaExp / spanMs);
       stallCands.push({
-        scoreMs: Math.max(holMs, dmaExp),
-        sev: holMs > 20 || dmaExp > 200 ? "high" : "info",
-        html: holMs > 2.0
-          ? `DMA 队头阻塞 (HoL) <b>${fmtMs(holMs, 1)}</b> · 暴露 DMA 总计 <b>${fmtMs(dmaExp, 1)}</b>`
-          : `暴露 PCIe DMA <b>${fmtMs(dmaExp, 1)}</b> (${(100 * dmaExp / spanMs).toFixed(1)}% 步长 · 双向重叠 ${fmtNum(dma.bidir_dma_overlap_pct_of_min || 0, 0)}%)`,
+        scoreMs: Math.max(holPerRk, dmaExp),
+        sev: holPerRk > 20 || dmaExp > 200 ? "high" : "info",
+        html: holPerRk >= 2.0
+          ? `DMA 队头阻塞 (HoL) <b>${fmtMs(holPerRk, 1)}/rk</b> · 暴露 DMA 总计 <b>${fmtMs(dmaExp, 1)}</b> (${dmaPctSpan.toFixed(1)}% 步长)`
+          : `暴露 PCIe DMA <b>${fmtMs(dmaExp, 1)}</b> (${dmaPctSpan.toFixed(1)}% 步长 · 双向重叠 ${fmtNum(dma.bidir_dma_overlap_pct_of_min || 0, 0)}%)`,
         onJump: swimApi ? () => {
           if (topH && topH.start_ms != null) {
             const t = Number(topH.start_ms);
@@ -4649,19 +4972,23 @@
         } : null,
       });
     }
-    const nRanks = Math.max(1, Array.isArray(s.ranks) ? s.ranks.length : (obs.per_rank_summary ? obs.per_rank_summary.length : 1));
-    const hostStallRaw = Number(hs.host_submission_stall_ms || 0);
-    const hostStallPerRk = (hs.gpu_span_ms && hs.gpu_span_ms > spanMs * 1.5) ? (hostStallRaw / nRanks) : hostStallRaw;
-    const hostStallPct = Number(hs.host_submission_stall_pct_of_span != null ? hs.host_submission_stall_pct_of_span : (hs.host_submission_stall_pct != null ? hs.host_submission_stall_pct : (100 * hostStallPerRk / spanMs)));
+    const hostStallPct = Number(
+      hs.host_submission_stall_pct_of_span != null ? hs.host_submission_stall_pct_of_span
+        : (hs.host_submission_stall_pct != null ? hs.host_submission_stall_pct : (100 * hostStallPerRk / spanMs))
+    );
     if (hostStallPerRk > 10.0) {
       const cpuList = hs.top_cpu_stall_causes || hs.top_cpu_op_causes || [];
       const topCpu = cpuList[0];
       const topCpuName = topCpu ? (topCpu.op || topCpu.cpu_op || "") : "";
-      const topCpuMs = topCpu ? ((hs.gpu_span_ms && hs.gpu_span_ms > spanMs * 1.5) ? Number(topCpu.stall_ms || 0) / nRanks : Number(topCpu.stall_ms || 0)) : 0;
+      const topCpuMs = topCpu ? perRankMetric(topCpu, "stall_per_rank_ms", "stall_ms", nRanks) : 0;
+      const isInitMargin = idlePct >= 50 || isInitTeardownOp(topCpuName);
       stallCands.push({
-        scoreMs: hostStallPerRk,
-        sev: hostStallPct >= 8 || hostStallPerRk > 500 ? "crit" : "high",
-        html: `Host 发射空闲 (Launch Stall) <b>${fmtMs(hostStallPerRk, 1)}/rk</b> (${hostStallPct.toFixed(1)}% 步长)${topCpuName ? ` · 主因 <b>${esc(topCpuName)}</b> (${fmtMs(topCpuMs, 1)}/rk)` : ""}`,
+        scoreMs: isInitMargin ? Math.min(hostStallPerRk * 0.05, 40) : hostStallPerRk,
+        sev: isInitMargin ? "info" : (hostStallPct >= 8 || hostStallPerRk > 500 ? "crit" : "high"),
+        html: (isInitMargin ? `Init/Teardown 空闲余量 ` : `Host 发射空闲 (Launch Stall) `) +
+          `<b>${fmtMs(hostStallPerRk, 1)}/rk</b> (${hostStallPct.toFixed(1)}% 步长)` +
+          `${topCpuName ? ` · 主因 <b>${esc(topCpuName)}</b> (${fmtMs(topCpuMs, 1)}/rk)` : ""}` +
+          (isInitMargin ? ` <span class="dim">[low confidence · 非稳态]</span>` : ""),
         onJump: null,
       });
     }
@@ -4673,7 +5000,7 @@
         html: `Alg.3 慢卡根因 <b>${esc(rc.op || rc.node_id)}</b> (Rank ${esc(rc.rank)}) · 证据 <b>${fmtMs(rc.evidence_ms, 1)}</b> (${esc(rc.dominant_signal)})`,
         onJump: swimApi && rc.start_ms != null ? () => {
           const t = Number(rc.start_ms);
-          swimApi.jumpTo(t - 80, t + 120, { mode: "multi" });
+          swimApi.jumpTo(t - 60, t + 120, { mode: "multi", rank: rc.rank });
         } : null,
       });
     }
@@ -4686,10 +5013,31 @@
     const top3 = findings.slice(0, 3);
     if (!top3.length) return null;
 
+    const regime = computeRegimeInfo(obs);
+    const regimePill = el("span", {
+      class: "mg-regime-pill" + (regime.cls ? " " + regime.cls : ""),
+      text: regime.text,
+      title: "5秒瓶颈定性分类（基于 100% 墙钟守恒 wall_overlap）",
+    });
+    if (regime.isIdleInit && swimApi && Array.isArray(swimApi.bookmarks) && swimApi.bookmarks.length) {
+      const activeBms = swimApi.bookmarks.filter((b) => /fwd|forward|bwd|backward|opt/i.test(b.phase));
+      if (activeBms.length) {
+        const loB = Math.min(...activeBms.map((b) => b.start_ms));
+        const hiB = Math.max(...activeBms.map((b) => b.end_ms));
+        regimePill.style.cursor = "pointer";
+        regimePill.title = `点击跳转至稳态阶段窗口 [${loB.toFixed(1)} – ${hiB.toFixed(1)} ms]`;
+        regimePill.addEventListener("click", () => {
+          const pad = Math.max(5, (hiB - loB) * 0.05);
+          swimApi.jumpTo(loB - pad, hiB + pad);
+        });
+      }
+    }
+
     const card = el("section", { class: "card mg-insights" });
     card.appendChild(
       el("div", { class: "head" }, [
         el("h2", { text: "Top 瓶颈洞察 · Actionable Findings" }),
+        regimePill,
         el("span", { class: "grow" }),
         el("span", { class: "meta", text: `基于 ${fmtMs(spanMs, 1)} 步长自动归因，点击右侧按钮直接定位泳道` }),
       ])
@@ -4873,15 +5221,37 @@
         const phases = mo.phase_breakdown || [];
         const mods = mo.module_breakdown || [];
         const scopes = mo.cpu_scope_breakdown || [];
+        const bmList = (swimApi && Array.isArray(swimApi.bookmarks)) ? swimApi.bookmarks : [];
         if (phases.length) {
           const strip = el("div", { class: "mg-phase-strip", style: "margin-bottom:7px" });
           for (const ph of phases) {
-            strip.appendChild(
-              el("span", { class: "mg-phase-pill" }, [
+            const pctStep = ph.pct_of_step != null ? Number(ph.pct_of_step) : (100 * Number(ph.per_rank_ms || 0) / spanMs);
+            const phLow = String(ph.phase || "").toLowerCase();
+            const matchedBm = bmList.find((b) => {
+              const bl = String(b.phase || "").toLowerCase();
+              return bl === phLow || bl.includes(phLow) || phLow.includes(bl);
+            });
+            const tipTxt = `${ph.phase}: ${fmtMs(ph.per_rank_ms, 1)}/rk · ${pctStep.toFixed(1)}% of step · ${fmtNum(ph.pct_of_gpu, 1)}% of GPU` +
+              (matchedBm ? ` (点击跳转泳道 ${matchedBm.start_ms.toFixed(0)}–${matchedBm.end_ms.toFixed(0)}ms)` : "");
+            if (swimApi && matchedBm) {
+              const pBtn = el("button", { class: "mg-phase-pill clickable", title: tipTxt }, [
                 `${ph.phase}:`,
-                el("b", { text: `${fmtMs(ph.per_rank_ms, 0)} (${fmtNum(ph.pct_of_gpu, 1)}%)` }),
-              ])
-            );
+                el("b", { text: `${fmtMs(ph.per_rank_ms, 0)} (${pctStep.toFixed(1)}% 步长)` }),
+              ]);
+              pBtn.addEventListener("click", () => {
+                const dur = Math.max(1, matchedBm.end_ms - matchedBm.start_ms);
+                const pad = Math.max(4, dur * 0.04);
+                swimApi.jumpTo(matchedBm.start_ms - pad, matchedBm.end_ms + pad);
+              });
+              strip.appendChild(pBtn);
+            } else {
+              strip.appendChild(
+                el("span", { class: "mg-phase-pill", title: tipTxt }, [
+                  `${ph.phase}:`,
+                  el("b", { text: `${fmtMs(ph.per_rank_ms, 0)} (${pctStep.toFixed(1)}% 步长)` }),
+                ])
+              );
+            }
           }
           leftTabBody.appendChild(strip);
         }
@@ -4929,12 +5299,20 @@
           leftTabBody.appendChild(el("div", { class: "mg-ws-tbl" }, [tbl]));
         }
       } else if (activeLeftTab === "comm") {
+        const swRawC = obs.overlap_swimlane || {};
+        const allBarriersC = [
+          ...((swRawC.focus && Array.isArray(swRawC.focus.barriers)) ? swRawC.focus.barriers : []),
+          ...((swRawC.minimap && Array.isArray(swRawC.minimap.top_barriers)) ? swRawC.minimap.top_barriers : []),
+        ];
         const srcMap = Object.keys(co.comm_by_pg || {}).length ? co.comm_by_pg : (Object.keys(co.comm_by_op || {}).length ? co.comm_by_op : (co.comm_by_kind || {}));
         const commRows = Object.entries(srcMap).map(([nm, d]) => {
           const raw = Number(d.raw_per_rank_ms || 0);
           const wait = Number(d.barrier_wait_per_rank_ms || 0);
           const body = Number(d.comm_body_per_rank_ms != null ? d.comm_body_per_rank_ms : Math.max(0, raw - wait));
           const exp = Number(d.exposed_per_rank_ms || 0);
+          const wb = (d.worst_barrier && d.worst_barrier.t_ms != null)
+            ? d.worst_barrier
+            : (pickWorstBarrier(allBarriersC, spanMs, nm) || pickWorstBarrier(allBarriersC, spanMs));
           return {
             name: nm,
             calls: Number(d.count || 0),
@@ -4943,9 +5321,11 @@
             waitPct: raw > 0 ? (100 * wait / raw) : 0,
             exp,
             covPct: Number(d.coverage_pct || 0),
+            worstBarrier: wb,
           };
         }).sort((a, b) => (b.exp + b.wait) - (a.exp + a.wait));
 
+        const topHol = ((obs.dma_window_analysis && obs.dma_window_analysis.top_hol_events) || [])[0] || null;
         const dmaRows = Object.entries(co.memcpy_by_kind || {}).map(([nm, d]) => ({
           name: nm,
           calls: Number(d.count || 0),
@@ -4960,11 +5340,11 @@
         if (!allC.length) {
           leftTabBody.appendChild(el("div", { class: "empty", text: "无集合通信 / Memcpy 事件。" }));
         } else {
-          const tbl = el("table");
+          const tbl = el("table", { class: swimApi ? "pick" : "" });
           tbl.appendChild(
             el("thead", null, [
               el("tr", null, [
-                el("th", { text: "Process Group / Memcpy" }),
+                el("th", { text: swimApi ? "Process Group / Memcpy (点击定位泳道)" : "Process Group / Memcpy" }),
                 el("th", { class: "num", text: "Calls" }),
                 el("th", { class: "num", text: "Wait w_p" }),
                 el("th", { class: "num", text: "Body c_p" }),
@@ -4976,17 +5356,46 @@
           );
           const tb = el("tbody");
           for (const r of allC) {
-            tb.appendChild(
-              el("tr", null, [
-                el("td", { class: "knm", title: r.name, text: r.name }),
-                el("td", { class: "num", text: r.calls.toLocaleString() }),
-                el("td", { class: "num", style: r.wait > 50 ? "color:var(--warn);font-weight:600" : "", text: r.isDma ? "—" : fmtNum(r.wait, 1) }),
-                el("td", { class: "num", text: fmtNum(r.body, 1) }),
-                r.isDma ? el("td", { class: "num", text: "—" }) : pctMicroCell(r.waitPct, "#f59e0b"),
-                el("td", { class: "num", style: r.exp > 50 ? "color:var(--crimson);font-weight:600" : "", text: fmtNum(r.exp, 1) }),
-                el("td", { class: "num", text: `${r.covPct.toFixed(1)}%` }),
-              ])
-            );
+            const tr = el("tr", {
+              title: swimApi
+                ? (r.isDma ? `点击在泳道高亮 DMA (${r.name})` : (r.worstBarrier ? `点击跳转至 ${r.name} 最慢稳态 Barrier @ ${fmtNum(r.worstBarrier.t_ms, 1)}ms (Rank ${r.worstBarrier.straggler_rank})` : `点击在泳道高亮通信`))
+                : r.name,
+            }, [
+              el("td", { class: "knm", title: r.name, text: r.name }),
+              el("td", { class: "num", text: r.calls.toLocaleString() }),
+              el("td", { class: "num", style: r.wait > 50 ? "color:var(--warn);font-weight:600" : "", text: r.isDma ? "—" : fmtNum(r.wait, 1) }),
+              el("td", { class: "num", text: fmtNum(r.body, 1) }),
+              r.isDma ? el("td", { class: "num", text: "—" }) : pctMicroCell(r.waitPct, "#f59e0b"),
+              el("td", { class: "num", style: r.exp > 50 ? "color:var(--crimson);font-weight:600" : "", text: fmtNum(r.exp, 1) }),
+              el("td", { class: "num", text: `${r.covPct.toFixed(1)}%` }),
+            ]);
+            if (swimApi) {
+              tr.addEventListener("click", () => {
+                if (r.isDma) {
+                  if (topHol && topHol.start_ms != null) {
+                    const t = Number(topHol.start_ms);
+                    swimApi.jumpTo(t - 80, t + 120, { mode: "single", rank: topHol.rank, spotlight: "dma" });
+                  } else {
+                    swimApi.spotlight("dma");
+                  }
+                } else if (r.worstBarrier) {
+                  const b = r.worstBarrier;
+                  const bStart = b.start_ms != null ? Number(b.start_ms) : Math.max(0, Number(b.t_ms) - Number(b.wait_ms || 0));
+                  const bEnd = b.end_ms != null ? Number(b.end_ms) : (Number(b.t_ms) + Number(b.dur_ms || 1));
+                  const dur = Math.max(2, bEnd - bStart);
+                  const pad = Math.max(25, dur * 1.8);
+                  swimApi.jumpTo(bStart - pad, bEnd + pad, {
+                    mode: "multi",
+                    spotlight: Number(b.wait_ms || 0) > 0.5 ? "comm_wait" : "comm_body",
+                    caliperLo: bStart,
+                    caliperHi: bEnd,
+                  });
+                } else {
+                  swimApi.spotlight("comm_body");
+                }
+              });
+            }
+            tb.appendChild(tr);
           }
           tbl.appendChild(tb);
           leftTabBody.appendChild(el("div", { class: "mg-ws-tbl" }, [tbl]));
@@ -4994,11 +5403,11 @@
       } else if (activeLeftTab === "rank") {
         const busys = prs.map((r) => Number(r.busy_ms || 0)).sort((a, b) => a - b);
         const medBusy = busys.length ? busys[Math.floor(busys.length / 2)] : 0;
-        const tbl = el("table");
+        const tbl = el("table", { class: swimApi ? "pick" : "" });
         tbl.appendChild(
           el("thead", null, [
             el("tr", null, [
-              el("th", { text: "Rank" }),
+              el("th", { text: swimApi ? "Rank (点击切单卡泳道)" : "Rank" }),
               el("th", { class: "num", text: "Active ms" }),
               el("th", { class: "num", text: "Busy%" }),
               el("th", { class: "num", text: "Wait w_p" }),
@@ -5011,16 +5420,20 @@
         for (const r of prs) {
           const delta = Number(r.busy_ms || 0) - medBusy;
           const isHot = Math.abs(delta) > Math.max(5, medBusy * 0.03);
-          tb.appendChild(
-            el("tr", null, [
-              el("td", { style: "font-weight:600", text: `Rank ${r.rank}` }),
-              el("td", { class: "num", text: fmtNum(r.busy_ms, 1) }),
-              pctMicroCell(r.busy_pct, "#76b900"),
-              el("td", { class: "num", style: Number(r.barrier_wait_ms || 0) > 50 ? "color:var(--warn)" : "", text: fmtNum(r.barrier_wait_ms, 1) }),
-              el("td", { class: "num", text: fmtNum(r.comm_body_ms, 1) }),
-              el("td", { class: "num", style: isHot ? (delta > 0 ? "color:var(--crimson);font-weight:600" : "color:var(--accent)") : "color:var(--ink-3)", text: fmtSigned(delta, " ms", 1) }),
-            ])
-          );
+          const tr = el("tr", { title: swimApi ? `点击切换泳道至 Rank ${r.rank} 单卡多流视角` : `Rank ${r.rank}` }, [
+            el("td", { style: "font-weight:600", text: `Rank ${r.rank}` }),
+            el("td", { class: "num", text: fmtNum(r.busy_ms, 1) }),
+            pctMicroCell(r.busy_pct, "#76b900"),
+            el("td", { class: "num", style: Number(r.barrier_wait_ms || 0) > 50 ? "color:var(--warn)" : "", text: fmtNum(r.barrier_wait_ms, 1) }),
+            el("td", { class: "num", text: fmtNum(r.comm_body_ms, 1) }),
+            el("td", { class: "num", style: isHot ? (delta > 0 ? "color:var(--crimson);font-weight:600" : "color:var(--accent)") : "color:var(--ink-3)", text: fmtSigned(delta, " ms", 1) }),
+          ]);
+          if (swimApi) {
+            tr.addEventListener("click", () => {
+              swimApi.jumpTo(null, null, { mode: "single", rank: String(r.rank) });
+            });
+          }
+          tb.appendChild(tr);
         }
         tbl.appendChild(tb);
         leftTabBody.appendChild(el("div", { class: "mg-ws-tbl" }, [tbl]));
@@ -5038,19 +5451,56 @@
 
     // ==================== RIGHT COLUMN: Unified Sortable Bottleneck Kernel Table ====================
     const rightCol = el("div", { class: "mg-ws-col" });
+    const nRanksWs = obsRankCount(obs);
+    const hasCpWs = Number((obs.critical_path && obs.critical_path.path_length_ms) || 0) > 0;
     const hotspots = (kh.hotspots || []).map((k) => {
       const pctGpu = Number(k.pct_of_total_kernel_ms != null ? k.pct_of_total_kernel_ms : (k.pct_of_total || 0));
       const perRk = Number(k.per_rank_ms || 0);
       const onCp = Number(k.on_critical_path_ms || 0);
-      const est2x = 0.5 * Math.min(perRk, onCp > 0 ? onCp : perRk);
-      return { ...k, _pctGpu: pctGpu, _est2x: est2x, _l1: l1KeyFromLegacy(k.category) };
+      // Accurate CP-bounded speedup physics: when CP pass ran and on_critical_path_ms == 0, 2x speedup saves 0.0 ms!
+      const est2x = hasCpWs ? (0.5 * Math.min(perRk, onCp)) : (0.5 * perRk);
+      const l1 = l1KeyFromLegacy(k.category);
+      const scope = l1 === "comm" ? "comm" : (l1 === "dma" ? "dma" : "compute");
+      const actRanks = Math.max(1, Number(k.active_ranks || nRanksWs || 1));
+      const callsPerRk = k.calls_per_rank != null ? Number(k.calls_per_rank) : (Number(k.count || 0) / actRanks);
+      const avgUs = k.mean_us != null ? Number(k.mean_us) : (callsPerRk > 0 ? ((perRk * 1000) / callsPerRk) : Number(k.p50_us || 0));
+      return {
+        ...k,
+        _pctGpu: pctGpu,
+        _est2x: est2x,
+        _l1: l1,
+        _scope: scope,
+        _callsPerRk: callsPerRk,
+        _avgUs: avgUs,
+      };
     });
+
+    const scopeCounts = {
+      all: hotspots.length,
+      compute: hotspots.filter((k) => k._scope === "compute").length,
+      comm: hotspots.filter((k) => k._scope === "comm").length,
+      dma: hotspots.filter((k) => k._scope === "dma").length,
+    };
 
     let sortKey = "per_rank_ms";
     let sortDir = -1;
+    let scopeFilter = "all"; // "all" | "compute" | "comm" | "dma"
     let searchTxt = "";
     let showQuad = false;
     let selectedKernel = null;
+
+    const scopeTabs = el("div", { class: "mg-scope-tabs" });
+    const scopeBtns = {};
+    for (const [sk, lab] of [["all", "All"], ["compute", "Compute"], ["comm", "Comm"], ["dma", "DMA"]]) {
+      const b = el("button", { class: sk === scopeFilter ? "active" : "", text: `${lab} ${scopeCounts[sk]}` });
+      b.addEventListener("click", () => {
+        scopeFilter = sk;
+        for (const [k2, b2] of Object.entries(scopeBtns)) b2.classList.toggle("active", k2 === scopeFilter);
+        renderKernelTable();
+      });
+      scopeTabs.appendChild(b);
+      scopeBtns[sk] = b;
+    }
 
     const searchIn = el("input", { type: "search", class: "mg-ws-search", placeholder: "筛选 Kernel / 类别..." });
     const btnQuad = el("button", { style: "font-size:11px;padding:2px 8px", text: "四象限图", title: "可选展开 Kernel 耗时×偏斜散点图" });
@@ -5062,6 +5512,11 @@
         btnQuad,
       ])
     );
+    rightCol.appendChild(el("div", { class: "mg-ws-head", style: "margin-top:-3px" }, [
+      scopeTabs,
+      el("span", { class: "grow" }),
+      el("span", { class: "hint", text: "Avg µs 橙色 = 高频微内核 (≥500 calls/rk, <20µs)" }),
+    ]));
 
     const quadWrap = el("div", { hidden: "" });
     const kDetailStrip = el("div", { class: "mg-kdetail", style: "margin-top:0;padding:7px 10px", hidden: "" });
@@ -5077,21 +5532,56 @@
       kDetailStrip.hidden = false;
       kDetailStrip.innerHTML = "";
       const col = l1Color(k._l1, false);
+      const hasPeak = k.peak_start_ms != null && k.peak_end_ms != null && Number(k.peak_end_ms) > Number(k.peak_start_ms);
+      const btnPeak = (swimApi && hasPeak) ? el("button", {
+        class: "mg-ins-jump",
+        text: "跳转最热实例 ↗",
+        title: `跳转至最慢实例 Rank ${k.peak_rank != null ? k.peak_rank : 0} [${fmtNum(k.peak_start_ms, 2)}–${fmtNum(k.peak_end_ms, 2)} ms]`,
+      }) : null;
+      if (btnPeak) {
+        btnPeak.addEventListener("click", () => {
+          const ps = Number(k.peak_start_ms), pe = Number(k.peak_end_ms);
+          const pad = Math.max(15, (pe - ps) * 3.0);
+          swimApi.jumpTo(ps - pad, pe + pad, {
+            mode: "single",
+            rank: k.peak_rank,
+            spotlight: k._l1 === "comm" ? "comm_body" : k._l1,
+            caliperLo: ps,
+            caliperHi: pe,
+          });
+        });
+      }
       const btnSp = swimApi ? el("button", { class: "mg-ins-jump", text: "泳道高亮同类 ↗" }) : null;
       if (btnSp) btnSp.addEventListener("click", () => swimApi.spotlight(k._l1 === "comm" ? "comm_body" : k._l1));
+      const btnProbe = el("button", { class: "mg-copy-btn", text: "复制 RSI Probe", title: "复制查询此算子的 Agent-RSI CLI 探针命令" });
+      btnProbe.addEventListener("click", () => {
+        const tgt = (swimApi && swimApi.probeTarget) || (payload && payload.source && payload.source.path) || "<trace_path>";
+        const pad = hasPeak ? Math.max(10, (Number(k.peak_end_ms) - Number(k.peak_start_ms)) * 2) : 0;
+        const cmd = buildRsiProbeCmd(tgt, {
+          lo: hasPeak ? Math.max(0, Number(k.peak_start_ms) - pad) : undefined,
+          hi: hasPeak ? Math.min(spanMs, Number(k.peak_end_ms) + pad) : undefined,
+          rank: hasPeak && k.peak_rank != null ? k.peak_rank : undefined,
+          lane: k._scope,
+          op: k.name,
+        });
+        copyToClipboard(cmd, btnProbe, swimApi && swimApi.onToast, "已复制算子 RSI Probe 命令");
+      });
       const btnX = el("button", { class: "ghost", style: "padding:0 5px", text: "×" });
       btnX.addEventListener("click", () => { selectedKernel = null; renderKernelTable(); });
+      const callsRkTxt = k._callsPerRk >= 10 ? Math.round(k._callsPerRk).toLocaleString() : fmtNum(k._callsPerRk, 1);
       kDetailStrip.append(
         el("div", { class: "mg-kd-top" }, [
           el("i", { class: "kdot", style: `background:${col}` }),
           el("b", { class: "trunc", style: "font-family:var(--mono);font-size:11.5px;user-select:all", title: k.name, text: k.name }),
+          btnPeak,
           btnSp,
+          btnProbe,
           btnX,
         ]),
         el("div", { class: "mg-kd-bot" }, [
           el("span", {
             class: "meta",
-            text: `p50=${fmtNum(k.p50_us, 0)}us · p95=${fmtNum(k.p95_us, 0)}us · max=${fmtNum(k.max_us, 0)}us · CV=${fmtNum(k.cv, 2)} · Skew=${fmtNum(k.rank_skew_ratio, 2)}× · Cnt=${Number(k.count || 0).toLocaleString()}`,
+            text: `Calls/rk=${callsRkTxt} (total ${Number(k.count || 0).toLocaleString()}) · avg=${fmtNum(k._avgUs, 1)}us · p50=${fmtNum(k.p50_us, 0)}us · p95=${fmtNum(k.p95_us, 0)}us · max=${fmtNum(k.max_us, 0)}us · CV=${fmtNum(k.cv, 2)} · Skew=${fmtNum(k.rank_skew_ratio, 2)}×`,
           }),
         ])
       );
@@ -5105,14 +5595,23 @@
         return;
       }
       const q = searchTxt.trim().toLowerCase();
-      const filtered = q
-        ? hotspots.filter((k) => String(k.name || "").toLowerCase().includes(q) || String(k.category || "").toLowerCase().includes(q) || k._l1.includes(q))
-        : [...hotspots];
+      const filtered = hotspots.filter((k) => {
+        if (scopeFilter !== "all" && k._scope !== scopeFilter) return false;
+        if (q && !(String(k.name || "").toLowerCase().includes(q) || String(k.category || "").toLowerCase().includes(q) || k._l1.includes(q))) {
+          return false;
+        }
+        return true;
+      });
       filtered.sort((a, b) => sortDir * (Number(a[sortKey] || 0) - Number(b[sortKey] || 0)));
 
+      if (!filtered.length) {
+        kTblHost.appendChild(el("div", { class: "empty", text: "当前筛选条件下无匹配算子。" }));
+        return;
+      }
+
       const arrow = (key) => sortKey === key ? (sortDir < 0 ? " ▼" : " ▲") : "";
-      const mkTh = (label, key, cls) => {
-        const th = el("th", { class: cls || "", "data-sort": key, text: label + arrow(key) });
+      const mkTh = (label, key, cls, title) => {
+        const th = el("th", { class: cls || "", "data-sort": key, title: title || "", text: label + arrow(key) });
         th.addEventListener("click", () => {
           if (sortKey === key) sortDir = -sortDir;
           else { sortKey = key; sortDir = -1; }
@@ -5127,11 +5626,13 @@
           el("tr", null, [
             el("th", { text: "Kernel" }),
             el("th", { text: "L1" }),
-            mkTh("ms/rk", "per_rank_ms", "num"),
-            mkTh("GPU%", "_pctGpu", "num"),
-            mkTh("CP ms", "on_critical_path_ms", "num"),
-            mkTh("Skew", "rank_skew_ratio", "num"),
-            mkTh("2×省ms", "_est2x", "num"),
+            mkTh("ms/rk", "per_rank_ms", "num", "每卡累计耗时 (ms)"),
+            mkTh("GPU%", "_pctGpu", "num", "占全卡总 Kernel 耗时比例"),
+            mkTh("Calls/rk", "_callsPerRk", "num", "每卡调用次数 (count / active_ranks)"),
+            mkTh("Avg µs", "_avgUs", "num", "单次平均耗时 (µs)，识别高频微内核发射开销"),
+            mkTh("CP ms", "on_critical_path_ms", "num", "位于全局关键路径 |P| 上的耗时"),
+            mkTh("Skew", "rank_skew_ratio", "num", "跨 Rank 偏斜比 (max / median)"),
+            mkTh("2×省ms", "_est2x", "num", "按关键路径受限估计：2× 提速预计缩短步长 (CP=0 则省 0)"),
           ]),
         ])
       );
@@ -5139,6 +5640,9 @@
       for (const k of filtered.slice(0, 40)) {
         const col = l1Color(k._l1, false);
         const l1Short = (L1_PALETTE[k._l1] && L1_PALETTE[k._l1].en) || k._l1;
+        const callsTxt = k._callsPerRk >= 10 ? Math.round(k._callsPerRk).toLocaleString() : fmtNum(k._callsPerRk, 1);
+        const isLaunchHeavy = k._callsPerRk >= 500 && k._avgUs > 0 && k._avgUs < 20;
+        const offCp = hasCpWs && Number(k.on_critical_path_ms || 0) <= 0;
         const tr = el("tr", { class: selectedKernel && selectedKernel.name === k.name ? "on" : "" }, [
           el("td", { class: "knm", title: k.name }, [
             el("i", { class: "kdot", style: `background:${col}` }),
@@ -5147,9 +5651,20 @@
           el("td", { class: "kcat", text: l1Short }),
           el("td", { class: "num", style: "font-weight:600", text: fmtNum(k.per_rank_ms, 1) }),
           pctMicroCell(k._pctGpu, col),
+          el("td", { class: "num", text: callsTxt }),
+          el("td", {
+            class: "num" + (isLaunchHeavy ? " mg-micro-hot" : ""),
+            title: isLaunchHeavy ? `高频微内核 (${callsTxt} calls/rk × ${fmtNum(k._avgUs, 1)}µs) — 关注 CPU launch 发射开销` : "",
+            text: k._avgUs >= 1000 ? `${(k._avgUs / 1000).toFixed(1)}ms` : fmtNum(k._avgUs, k._avgUs < 10 ? 1 : 0),
+          }),
           el("td", { class: "num", text: fmtNum(k.on_critical_path_ms, 1) }),
           el("td", { class: "num", style: Number(k.rank_skew_ratio || 1) > 1.15 ? "color:var(--warn);font-weight:600" : "", text: `${fmtNum(k.rank_skew_ratio || 1, 2)}×` }),
-          el("td", { class: "num", style: "color:var(--nv-green-dark, #5b9400);font-weight:600", text: `-${fmtNum(k._est2x, 1)}` }),
+          el("td", {
+            class: "num",
+            style: offCp ? "color:var(--ink-3)" : "color:var(--nv-green-dark, #5b9400);font-weight:600",
+            title: offCp ? "不在关键路径上 (CP = 0.0 ms)，单独加速无法缩短步长" : "",
+            text: offCp ? "0.0" : `-${fmtNum(k._est2x, 1)}`,
+          }),
         ]);
         tr.addEventListener("click", () => {
           selectedKernel = (selectedKernel && selectedKernel.name === k.name) ? null : k;
@@ -5181,7 +5696,7 @@
   }
 
   // ---------- 8D. Collapsed Drawer 1: Causal Critical Path, Alg.3 Root Causes & Sync/DMA Serialization ----------
-  function renderDeepDiagnosticsDrawer(obs, diag) {
+  function renderDeepDiagnosticsDrawer(obs, diag, swimApi) {
     const cp = obs.critical_path || {};
     const hs = obs.host_submission_stalls || {};
     const sb = obs.sync_bubbles || {};
@@ -5189,6 +5704,7 @@
     const dma = obs.dma_window_analysis || {};
     const s = obs.summary || {};
     const spanMs = Math.max(Number(s.step_span_ms || cp.step_span_ms || 0), 1e-6);
+    const nRanksDiag = obsRankCount(obs);
 
     const wrap = el("div", { class: "mg-diag-grid" });
 
@@ -5224,7 +5740,7 @@
     cpBox.appendChild(el("div", { class: "scroll", style: "max-height:220px" }, [cpTbl]));
     wrap.appendChild(cpBox);
 
-    // Box 2: Alg.3 Straggler Root Causes
+    // Box 2: Alg.3 Straggler Root Causes (clickable -> Swimlane)
     const rcBox = el("div", { class: "mg-diag-box" });
     const roots = (diag && Array.isArray(diag.root_causes)) ? diag.root_causes.slice(0, 15) : [];
     rcBox.appendChild(
@@ -5234,17 +5750,24 @@
       ])
     );
     if (roots.length) {
-      const rcTbl = el("table");
-      rcTbl.appendChild(el("thead", null, [el("tr", null, [el("th", { text: "Op" }), el("th", { class: "num", text: "Rk" }), el("th", { class: "num", text: "Start" }), el("th", { class: "num", text: "Evid ms" }), el("th", { text: "Signal" })])]));
+      const rcTbl = el("table", { class: swimApi ? "pick" : "" });
+      rcTbl.appendChild(el("thead", null, [el("tr", null, [el("th", { text: swimApi ? "Op (点击定位泳道)" : "Op" }), el("th", { class: "num", text: "Rk" }), el("th", { class: "num", text: "Start" }), el("th", { class: "num", text: "Evid ms" }), el("th", { text: "Signal" })])]));
       const rcTb = el("tbody");
       for (const rc of roots) {
-        rcTb.appendChild(el("tr", null, [
+        const tr = el("tr", { title: (swimApi && rc.start_ms != null) ? `点击跳转至 Rank ${rc.rank} @ ${fmtNum(rc.start_ms, 1)} ms` : (rc.node_id || "") }, [
           el("td", { class: "knm", title: rc.node_id, text: rc.op || rc.node_id }),
           el("td", { class: "num", text: String(rc.rank) }),
           el("td", { class: "num", text: rc.start_ms != null ? fmtNum(rc.start_ms, 1) : "—" }),
           el("td", { class: "num", style: "color:var(--crimson);font-weight:600", text: fmtNum(rc.evidence_ms, 1) }),
           el("td", { text: rc.dominant_signal || "" }),
-        ]));
+        ]);
+        if (swimApi && rc.start_ms != null) {
+          tr.addEventListener("click", () => {
+            const t = Number(rc.start_ms);
+            swimApi.jumpTo(t - 60, t + 120, { mode: "multi", rank: rc.rank });
+          });
+        }
+        rcTb.appendChild(tr);
       }
       rcTbl.appendChild(rcTb);
       rcBox.appendChild(el("div", { class: "scroll", style: "max-height:220px" }, [rcTbl]));
@@ -5253,11 +5776,9 @@
     }
     wrap.appendChild(rcBox);
 
-    // Box 3: Host Submission Stalls (CPU-Op)
+    // Box 3: Host Submission Stalls (CPU-Op, per-rank)
     const hsBox = el("div", { class: "mg-diag-box" });
-    const nRanksDiag = Math.max(1, Array.isArray(s.ranks) ? s.ranks.length : 1);
-    const hsSumAcrossRanks = Boolean(hs.gpu_span_ms && hs.gpu_span_ms > spanMs * 1.5);
-    const hsPerRk = hsSumAcrossRanks ? (Number(hs.host_submission_stall_ms || 0) / nRanksDiag) : Number(hs.host_submission_stall_ms || 0);
+    const hsPerRk = perRankMetric(hs, "host_submission_stall_per_rank_ms", "host_submission_stall_ms", nRanksDiag);
     const hsPct = hs.host_submission_stall_pct_of_span != null ? hs.host_submission_stall_pct_of_span : hs.host_submission_stall_pct;
     const cpuCauses = (hs.top_cpu_stall_causes || hs.top_cpu_op_causes || []).slice(0, 10);
     hsBox.appendChild(
@@ -5268,17 +5789,18 @@
     );
     if (cpuCauses.length) {
       const hTbl = el("table");
-      hTbl.appendChild(el("thead", null, [el("tr", null, [el("th", { text: "CPU Op" }), el("th", { class: "num", text: "Stall ms/rk" }), el("th", { class: "num", text: "Max ms" }), el("th", { class: "num", text: "Cnt" })])]));
+      hTbl.appendChild(el("thead", null, [el("tr", null, [el("th", { text: "CPU Op" }), el("th", { class: "num", text: "Stall ms/rk" }), el("th", { class: "num", text: "Max ms" }), el("th", { class: "num", text: "Cnt/rk" })])]));
       const hTb = el("tbody");
       for (const c of cpuCauses) {
         const cName = c.op || c.cpu_op || "";
-        const cMs = hsSumAcrossRanks ? (Number(c.stall_ms || 0) / nRanksDiag) : Number(c.stall_ms || 0);
+        const cMs = perRankMetric(c, "stall_per_rank_ms", "stall_ms", nRanksDiag);
         const cMax = c.max_ms != null ? c.max_ms : c.max_stall_ms;
+        const cCntRk = Math.round(Number(c.count || 0) / nRanksDiag);
         hTb.appendChild(el("tr", null, [
           el("td", { class: "knm", title: cName, text: cName }),
           el("td", { class: "num", style: "font-weight:600", text: fmtNum(cMs, 1) }),
           el("td", { class: "num", text: fmtNum(cMax, 1) }),
-          el("td", { class: "num", text: String(c.count || 0) }),
+          el("td", { class: "num", text: cCntRk.toLocaleString() }),
         ]));
       }
       hTbl.appendChild(hTb);
@@ -5288,36 +5810,53 @@
     }
     wrap.appendChild(hsBox);
 
-    // Box 4: Stream-Sync, cudaDeviceSynchronize & DMA HoL Serialization
+    // Box 4: Stream-Sync, cudaDeviceSynchronize & DMA HoL Serialization (per-rank + clickable -> Swimlane)
     const syBox = el("div", { class: "mg-diag-box" });
     const syCauses = (sb.by_cpu_op || []).slice(0, 8);
+    const topBubbles = Array.isArray(sb.top_bubbles) ? sb.top_bubbles : [];
+    const syncDrainPerRk = perRankMetric(sb, "sync_drain_bubble_per_rank_ms", "sync_drain_bubble_ms", nRanksDiag);
+    const holPerRk = perRankMetric(dma, "hol_blocked_per_rank_ms", "hol_blocked_ms", nRanksDiag);
+    const devTotalPerRk = perRankMetric(ds, "total_device_sync_per_rank_ms", "total_device_sync_ms", nRanksDiag);
+    const devSerialPerRk = perRankMetric(ds, "serialized_async_per_rank_ms", "serialized_async_ms", nRanksDiag);
     syBox.appendChild(
       el("h4", null, [
-        el("span", { text: "Sync 序列化与 DMA HoL 阻塞" }),
-        el("span", { class: "meta", text: `drain=${fmtMs(sb.sync_drain_bubble_ms, 1)} · HoL=${fmtMs(dma.hol_blocked_ms, 1)}` }),
+        el("span", { text: "Sync 序列化与 DMA HoL 阻塞 (每卡)" }),
+        el("span", { class: "meta", text: `drain=${fmtMs(syncDrainPerRk, 1)}/rk · HoL=${fmtMs(holPerRk, 1)}/rk` }),
       ])
     );
     const kvItems = [];
     if (ds.applicable) {
-      kvItems.push(`cudaDeviceSynchronize: ${ds.blocking_sync_count || 0}/${ds.total_sync_count || 0} blocking (${fmtMs(ds.total_device_sync_ms, 1)}), serialized async=${fmtMs(ds.serialized_async_ms, 1)}`);
+      kvItems.push(`cudaDeviceSynchronize: ${ds.blocking_sync_count || 0}/${ds.total_sync_count || 0} blocking (${fmtMs(devTotalPerRk, 1)}/rk), serialized async=${fmtMs(devSerialPerRk, 1)}/rk`);
     }
     if (dma.applicable) {
-      kvItems.push(`DMA HoL blocked=${fmtMs(dma.hol_blocked_ms, 1)} · bidir overlap=${fmtNum(dma.bidir_dma_overlap_pct_of_min || 0, 1)}%`);
+      kvItems.push(`DMA HoL=${fmtMs(holPerRk, 1)}/rk · bidir overlap=${fmtNum(dma.bidir_dma_overlap_pct_of_min || 0, 1)}%`);
     }
     if (kvItems.length) {
       syBox.appendChild(el("div", { class: "meta", style: "margin-bottom:6px;line-height:1.55", text: kvItems.join("  |  ") }));
     }
     if (syCauses.length) {
-      const sTbl = el("table");
-      sTbl.appendChild(el("thead", null, [el("tr", null, [el("th", { text: "Sync CPU Op" }), el("th", { class: "num", text: "Drain ms" }), el("th", { class: "num", text: "Direct ms" }), el("th", { class: "num", text: "Cnt" })])]));
+      const sTbl = el("table", { class: swimApi ? "pick" : "" });
+      sTbl.appendChild(el("thead", null, [el("tr", null, [el("th", { text: swimApi ? "Sync CPU Op (点击定位泳道)" : "Sync CPU Op" }), el("th", { class: "num", text: "Drain ms/rk" }), el("th", { class: "num", text: "Direct ms/rk" }), el("th", { class: "num", text: "Cnt/rk" })])]));
       const sTb = el("tbody");
       for (const c of syCauses) {
-        sTb.appendChild(el("tr", null, [
-          el("td", { class: "knm", title: c.cpu_op, text: c.cpu_op }),
-          el("td", { class: "num", style: "font-weight:600", text: fmtNum(c.drain_bubble_ms, 1) }),
-          el("td", { class: "num", text: fmtNum(c.bubble_ms, 1) }),
-          el("td", { class: "num", text: String(c.count || 0) }),
-        ]));
+        const opName = c.op || c.cpu_op || "—";
+        const drainRk = perRankMetric(c, "drain_bubble_per_rank_ms", "drain_bubble_ms", nRanksDiag);
+        const directRk = perRankMetric(c, "bubble_per_rank_ms", "bubble_ms", nRanksDiag);
+        const cntRk = Math.round(Number(c.count || 0) / nRanksDiag);
+        const matchB = topBubbles.find((b) => (b.cpu_op || b.op) === opName && b.start_ms != null) || topBubbles[0];
+        const tr = el("tr", { title: (swimApi && matchB && matchB.start_ms != null) ? `点击跳转至 ${opName} 同步气泡 Rank ${matchB.rank} @ ${fmtNum(matchB.start_ms, 1)} ms` : opName }, [
+          el("td", { class: "knm", title: opName, text: opName }),
+          el("td", { class: "num", style: "font-weight:600", text: fmtNum(drainRk, 1) }),
+          el("td", { class: "num", text: fmtNum(directRk, 1) }),
+          el("td", { class: "num", text: cntRk.toLocaleString() }),
+        ]);
+        if (swimApi && matchB && matchB.start_ms != null) {
+          tr.addEventListener("click", () => {
+            const t = Number(matchB.start_ms);
+            swimApi.jumpTo(t - 60, t + 120, { mode: "single", rank: matchB.rank });
+          });
+        }
+        sTb.appendChild(tr);
       }
       sTbl.appendChild(sTb);
       syBox.appendChild(el("div", { class: "scroll", style: "max-height:180px" }, [sTbl]));
@@ -5329,7 +5868,7 @@
     const card = el("section", { class: "card" }, [wrap]);
     return wrapFold(
       "因果关键路径、慢卡回溯 (Alg. 3) 与 Sync / DMA 阻塞明细",
-      `|P|=${fmtMs(cp.path_length_ms, 1)} · roots=${diag ? (diag.root_cause_count || 0) : 0} · devSync=${fmtMs(ds.serialized_async_ms, 1)}`,
+      `|P|=${fmtMs(cp.path_length_ms, 1)} · roots=${diag ? (diag.root_cause_count || 0) : 0} · drain=${fmtMs(syncDrainPerRk, 1)}/rk · devSync=${fmtMs(devSerialPerRk, 1)}/rk`,
       card,
       false
     );
@@ -5425,7 +5964,7 @@
     if (wsCard) container.appendChild(wsCard);
 
     // 4. Collapsed Bottom Diagnostic Drawer(s) — pure compact tables
-    const diagDrawer = renderDeepDiagnosticsDrawer(obs, diag);
+    const diagDrawer = renderDeepDiagnosticsDrawer(obs, diag, swimApi);
     if (diagDrawer) container.appendChild(diagDrawer);
 
     if (whatIf.length > 0 || options.standalone) {

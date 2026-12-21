@@ -100,7 +100,7 @@ profiler_rsi view --dir <trace_root> [--manifest <ladder.json>] [--host 0.0.0.0 
 
 > **Agent-RSI 规范与闭环手册**：详见 [docs/AGENT_RSI.md](docs/AGENT_RSI.md)（含 `ingest -> brief -> query -> diff` 闭环、退出码契约 `0/2/3`、`rsi.{brief,query,diff}.v1` JSON Schema 与防幻觉护栏）。
 
-`python -m profiler_rsi.{analyze,view,report,mgraph.cli}` 全部保持向后兼容。
+`python -m profiler_rsi` 及 `python -m profiler_rsi.{analyze,view,report,mgraph.cli}` 全部保持向后兼容。
 
 ## 4. 统一交互工作台（`profiler_rsi view`）
 

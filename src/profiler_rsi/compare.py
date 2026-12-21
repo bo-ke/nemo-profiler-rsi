@@ -354,20 +354,41 @@ def _extract_measured(
         obs = payload.get("observe") if isinstance(payload.get("observe"), dict) else {}
         summ = obs.get("summary") if isinstance(obs.get("summary"), dict) else {}
         kh = obs.get("kernel_hotspots") if isinstance(obs.get("kernel_hotspots"), dict) else {}
+        mo = obs.get("module_overlap") if isinstance(obs.get("module_overlap"), dict) else {}
+        wo = mo.get("wall_overlap") if isinstance(mo.get("wall_overlap"), dict) else {}
         ranks = summ.get("ranks") if isinstance(summ.get("ranks"), list) else []
         n_ranks = max(1, int(ac.get("rank_count") or len(ranks) or 1))
 
-        total_ms = float(ac.get("total_ms") or 0.0)
+        total_ms = float(wo.get("span_ms") if wo.get("span_ms") is not None else (ac.get("total_ms") or 0.0))
         span_s = total_ms / 1e3
-        gpu_active_ms = float(ac.get("gpu_active_ms") or 0.0)
-        gpu_busy_pct = float(ac.get("gpu_busy_pct") or 0.0)
-        idle_ms = float(ac.get("idle_ms") or 0.0)
+        if wo:
+            idle_ms = float(wo.get("gpu_idle_ms") or 0.0)
+            gpu_active_ms = max(0.0, total_ms - idle_ms)
+            gpu_busy_pct = float(wo.get("gpu_busy_pct") if wo.get("gpu_busy_pct") is not None else (100.0 * gpu_active_ms / total_ms if total_ms > 0 else 0.0))
+            comm_total_ms = float(wo.get("comm_total_union_ms") or 0.0)
+            comm_exposed_ms = float(wo.get("comm_only_exposed_ms") or 0.0)
+            comm_overlap_pct = float(wo.get("comm_overlap_ratio_pct") or 0.0)
+            compute_only_ms = float(wo.get("compute_only_ms") or 0.0)
+            compute_comm_overlap_ms = float(wo.get("compute_comm_overlap_ms") or 0.0)
+            compute_dma_overlap_ms = float(wo.get("compute_dma_overlap_ms") or 0.0)
+            dma_exposed_ms = float(wo.get("dma_only_exposed_ms") or 0.0)
+        else:
+            gpu_active_ms = float(ac.get("gpu_active_ms") or 0.0)
+            gpu_busy_pct = float(ac.get("gpu_busy_pct") or 0.0)
+            idle_ms = float(ac.get("idle_ms") or 0.0)
+            comm_total_ms = float(ac.get("comm_total_ms") or 0.0)
+            comm_exposed_ms = float(ac.get("comm_exposed_ms") or 0.0)
+            comm_overlap_pct = float(ac.get("comm_overlap_pct") or 0.0)
+            compute_only_ms = float(ac.get("compute_only_ms") or 0.0)
+            dma_exposed_ms = float(ac.get("dma_exposed_ms") or 0.0)
+            compute_comm_overlap_ms = float(
+                ac.get("compute_comm_overlap_ms")
+                if ac.get("compute_comm_overlap_ms") is not None
+                else max(0.0, comm_total_ms - comm_exposed_ms)
+            )
+            compute_dma_overlap_ms = float(ac.get("compute_dma_overlap_ms") or 0.0)
+        overlap_ms = compute_comm_overlap_ms + compute_dma_overlap_ms
         idle_pct = round(100.0 * idle_ms / total_ms, 2) if total_ms > 0 else round(max(0.0, 100.0 - gpu_busy_pct), 2)
-        comm_total_ms = float(ac.get("comm_total_ms") or 0.0)
-        comm_exposed_ms = float(ac.get("comm_exposed_ms") or 0.0)
-        comm_overlap_pct = float(ac.get("comm_overlap_pct") or 0.0)
-        compute_only_ms = float(ac.get("compute_only_ms") or 0.0)
-        dma_exposed_ms = float(ac.get("dma_exposed_ms") or 0.0)
         comm_exposed_pct = round(100.0 * comm_exposed_ms / total_ms, 2) if total_ms > 0 else 0.0
 
         raw_launches = int(summ.get("kernel_events") or 0)
@@ -417,12 +438,12 @@ def _extract_measured(
                     "count": int(c.get("count") or 0),
                 })
 
-        # Wall-clock budget (sums to ~100% of span)
+        # Wall-clock budget (strictly 100%-conserved Venn partition of span_ms)
         pc = (lambda x: round(100.0 * x / total_ms, 2)) if total_ms > 0 else (lambda x: 0.0)
-        comm_overlap_ms = max(0.0, comm_total_ms - comm_exposed_ms)
         budget = {
             "compute": pc(compute_only_ms),
-            "overlap_comm": pc(comm_overlap_ms),
+            "overlap_comm": pc(compute_comm_overlap_ms),
+            "overlap_dma": pc(compute_dma_overlap_ms),
             "exposed_comm": pc(comm_exposed_ms),
             "exposed_dma": pc(dma_exposed_ms),
             "idle": idle_pct,
@@ -443,10 +464,16 @@ def _extract_measured(
                 pct = r.get("time_pct")
             cat_l1 = str(r.get("l1") or r.get("category_l1") or "")
             cat_zh = str(r.get("label_zh") or r.get("category_zh") or zh_by_key.get(cat_l1) or r.get("category") or "其它")
+            avg_u = float(r.get("mean_us") or r.get("avg_us") or 0.0)
+            per_rk_ms = r.get("per_rank_ms")
+            if per_rk_ms is None:
+                tot_k_ms = float(r.get("total_ms") or 0.0)
+                per_rk_ms = (tot_k_ms / active_rk) if tot_k_ms > 0 else (raw_cnt * avg_u / (1e3 * active_rk))
             top_kernels.append({
                 "name": str(r.get("name") or ""),
                 "count": max(1, round(raw_cnt / active_rk)) if raw_cnt > 0 else 0,
-                "avg_us": float(r.get("mean_us") or r.get("avg_us") or 0.0),
+                "avg_us": avg_u,
+                "per_rank_ms": round(float(per_rk_ms or 0.0), 3),
                 "time_pct": float(pct or 0.0),
                 "cat": cat_zh,
                 "cat_l1": cat_l1,
@@ -463,6 +490,9 @@ def _extract_measured(
             "comm_exposed_pct": comm_exposed_pct,
             "comm_overlap_pct": round(comm_overlap_pct, 2),
             "compute_only_ms": round(compute_only_ms, 3),
+            "compute_comm_overlap_ms": round(compute_comm_overlap_ms, 3),
+            "compute_dma_overlap_ms": round(compute_dma_overlap_ms, 3),
+            "overlap_ms": round(overlap_ms, 3),
             "dma_exposed_ms": round(dma_exposed_ms, 3),
             "span_s": round(span_s, 3),
             "gpu_s": round(total_kernel_s, 3),
@@ -527,6 +557,9 @@ def _extract_measured(
             "comm_exposed_pct": round(float(ov.get("exposed_of_span_pct") or pc(exp_s)), 2),
             "comm_overlap_pct": round(100.0 * hid_s / comm_s, 2) if comm_s > 0 else 0.0,
             "compute_only_ms": round(comp_s * 1e3, 3),
+            "compute_comm_overlap_ms": round(hid_s * 1e3, 3),
+            "compute_dma_overlap_ms": 0.0,
+            "overlap_ms": round(hid_s * 1e3, 3),
             "dma_exposed_ms": 0.0,
             "span_s": round(sp, 3),
             "gpu_s": round(gpu_s, 3),
@@ -542,6 +575,12 @@ def _extract_measured(
                 "name": x["name"],
                 "count": x["count"],
                 "avg_us": x.get("avg_us", 0),
+                "per_rank_ms": round(
+                    float(x.get("total_s") or 0.0) * 1e3
+                    if x.get("total_s") is not None
+                    else float(x.get("count") or 0) * float(x.get("avg_us") or 0.0) / 1e3,
+                    3,
+                ),
                 "time_pct": x["time_pct"],
                 "cat": x.get("category") or _classify_name(x["name"]),
             }
@@ -561,6 +600,7 @@ def _extract_measured(
             "budget": {
                 "compute": pc(comp_s),
                 "overlap_comm": pc(hid_s),
+                "overlap_dma": 0.0,
                 "exposed_comm": pc(exp_s),
                 "exposed_dma": 0.0,
                 "idle": idle_pct,
@@ -735,8 +775,31 @@ def _compute_causal_waterfall(base_rec: dict[str, Any], cand_rec: dict[str, Any]
     b_wait, b_body = _wait_body(base_rec)
     c_wait, c_body = _wait_body(cand_rec)
 
+    def _overlap_ms(m: dict[str, Any]) -> float:
+        if m.get("overlap_ms") is not None:
+            return float(m.get("overlap_ms") or 0.0)
+        tot = float(m.get("total_ms") or 0.0)
+        return max(
+            0.0,
+            tot
+            - float(m.get("compute_only_ms") or 0.0)
+            - float(m.get("comm_exposed_ms") or 0.0)
+            - float(m.get("dma_exposed_ms") or 0.0)
+            - float(m.get("idle_ms") or 0.0),
+        )
+
     b_step = float(bm.get("total_ms") or 0.0)
     c_step = float(cm.get("total_ms") or 0.0)
+    b_comp = float(bm.get("compute_only_ms") or 0.0)
+    c_comp = float(cm.get("compute_only_ms") or 0.0)
+    b_ov = _overlap_ms(bm)
+    c_ov = _overlap_ms(cm)
+    b_ec = float(bm.get("comm_exposed_ms") or 0.0)
+    c_ec = float(cm.get("comm_exposed_ms") or 0.0)
+    b_dma = float(bm.get("dma_exposed_ms") or 0.0)
+    c_dma = float(cm.get("dma_exposed_ms") or 0.0)
+    b_idle = float(bm.get("idle_ms") or 0.0)
+    c_idle = float(cm.get("idle_ms") or 0.0)
     return {
         "base_id": base_rec["id"],
         "cand_id": cand_rec["id"],
@@ -745,11 +808,13 @@ def _compute_causal_waterfall(base_rec: dict[str, Any], cand_rec: dict[str, Any]
         "base_step_ms": round(b_step, 3),
         "cand_step_ms": round(c_step, 3),
         "delta_step_ms": round(c_step - b_step, 3),
-        "delta_compute_ms": round(float(cm.get("compute_only_ms") or 0.0) - float(bm.get("compute_only_ms") or 0.0), 3),
+        "delta_compute_ms": round(c_comp - b_comp, 3),
+        "delta_overlap_ms": round(c_ov - b_ov, 3),
+        "delta_exposed_comm_ms": round(c_ec - b_ec, 3),
+        "delta_dma_ms": round(c_dma - b_dma, 3),
+        "delta_idle_ms": round(c_idle - b_idle, 3),
         "delta_comm_wait_ms": round(c_wait - b_wait, 3),
         "delta_comm_body_ms": round(c_body - b_body, 3),
-        "delta_dma_ms": round(float(cm.get("dma_exposed_ms") or 0.0) - float(bm.get("dma_exposed_ms") or 0.0), 3),
-        "delta_idle_ms": round(float(cm.get("idle_ms") or 0.0) - float(bm.get("idle_ms") or 0.0), 3),
     }
 
 

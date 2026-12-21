@@ -180,6 +180,8 @@ function normalizeLibItem(raw, idx) {
 const BUDGET_SEG = [
   ['compute', '纯计算', 'var(--blue)'],
   ['overlap_comm', '算通重叠', 'var(--accent)'],
+  ['overlap_dma', '算DMA重叠', 'var(--s6)'],
+  ['overlap', '计算重叠', 'var(--accent)'],
   ['exposed_comm', '暴露通信', 'var(--crimson)'],
   ['exposed_dma', '暴露DMA', 'var(--s2)'],
   ['idle', 'Idle', 'var(--pad-span)'],
@@ -187,7 +189,9 @@ const BUDGET_SEG = [
 function inlineBudgetStrip(an, label) {
   const b = an && an.budget;
   if (!b) return '<span class="meta dim">—</span>';
+  const hasSplitOv = b.overlap_comm != null || b.overlap_dma != null;
   const segs = BUDGET_SEG.map(([k, lab, c]) => {
+    if (k === 'overlap' && hasSplitOv) return '';
     const p = Number(b[k] || 0);
     return p > 0.2
       ? `<span class="seg" data-cat="${esc(lab)}" data-pct="${p.toFixed(1)}" data-unit="of step" data-s="${esc(label || '')}" style="width:${p}%;background:${c};height:100%;display:block"></span>`
@@ -342,9 +346,11 @@ async function route() {
       await renderCompare(new URLSearchParams(h.split('?')[1] || ''), seq, signal);
     } else if (h.startsWith('#/exp?')) {
       const qs = new URLSearchParams(h.slice(6));
-      await renderProfile({ target: qs.get('target') || '' }, seq, signal);
+      await renderProfile({ target: qs.get('target') || '', initialView: parseSwimViewParams(qs) }, seq, signal);
     } else if (h.startsWith('#/exp/')) {
-      await renderProfile({ id: decodeURIComponent(h.slice(6).split('?')[0]) }, seq, signal);
+      const parts = h.slice(6).split('?');
+      const qs = new URLSearchParams(parts[1] || '');
+      await renderProfile({ id: decodeURIComponent(parts[0]), initialView: parseSwimViewParams(qs) }, seq, signal);
     } else {
       document.title = '实验库 · profiler_rsi';
       await renderLibrary(seq, signal);
@@ -652,6 +658,32 @@ function wireAddForm() {
   };
 }
 
+function parseSwimViewParams(qs) {
+  if (!qs) return null;
+  const iv = {};
+  const lo = qs.get('lo');
+  const hi = qs.get('hi');
+  if (lo != null && lo !== '' && isFinite(Number(lo))) iv.lo = Number(lo);
+  if (hi != null && hi !== '' && isFinite(Number(hi))) iv.hi = Number(hi);
+  const rank = qs.get('rank');
+  if (rank != null && rank !== '') iv.rank = rank;
+  const mode = qs.get('mode');
+  if (mode === 'single' || mode === 'multi') iv.mode = mode;
+  const spot = qs.get('spot');
+  if (spot != null && spot !== '') iv.spot = spot;
+  return Object.keys(iv).length ? iv : null;
+}
+
+function perRankVal(obj, perRankKey, rawKey, nRanks) {
+  if (!obj) return 0;
+  if (obj[perRankKey] != null && isFinite(Number(obj[perRankKey]))) return Number(obj[perRankKey]);
+  if (obj[rawKey] != null && isFinite(Number(obj[rawKey]))) {
+    const denom = Math.max(1, Number(obj.rank_count || nRanks || 1));
+    return Number(obj[rawKey]) / denom;
+  }
+  return 0;
+}
+
 /* ── place 2: UNIFIED SINGLE-EXPERIMENT WORKBENCH (#/exp/...) ─ */
 function buildUnifiedKpiTiles(meta, summary) {
   const decl = (meta && (meta.declared || meta.perf)) || {};
@@ -682,8 +714,11 @@ function buildUnifiedKpiTiles(meta, summary) {
   const wo = (obs.module_overlap && obs.module_overlap.wall_overlap) || {};
   const ac = summary.analysis_compat || {};
 
+  const ranks = Array.isArray(s.ranks) ? s.ranks : [];
+  const nRanks = Math.max(1, ranks.length || (Array.isArray(obs.per_rank_summary) ? obs.per_rank_summary.length : 0) || (meta && meta.rank_count) || 1);
+
   // 1. 步长 (Step Span) + declared MFU / tok/s subtitle if present
-  const spanMs = Number(s.step_span_ms || wo.span_ms || ac.total_ms || 0);
+  const spanMs = Number(wo.span_ms || s.step_span_ms || ac.total_ms || 0);
   const cpMs = Number(cp.path_length_ms || 0);
   const cpPct = spanMs > 0 ? (100 * cpMs / spanMs) : 0;
   const declParts = [];
@@ -694,7 +729,7 @@ function buildUnifiedKpiTiles(meta, summary) {
     ? `声明 ${declParts.join(' · ')}`
     : (cpMs > 0 ? `关键路径 |P| ${num(cpMs, '{:.1f}ms')} (${cpPct.toFixed(0)}%)` : `${Number(s.kernel_events || 0).toLocaleString()} kernels`);
 
-  // 2. GPU 有效计算 (gpu_busy_pct + pure/overlap split)
+  // 2. GPU 活跃率 (Busy) — single source of truth: wall_overlap
   const busyPct = wo.gpu_busy_pct != null ? Number(wo.gpu_busy_pct)
     : (hs.applicable && hs.gpu_busy_pct != null ? Number(hs.gpu_busy_pct)
       : (ac.gpu_busy_pct != null ? Number(ac.gpu_busy_pct) : null));
@@ -702,22 +737,27 @@ function buildUnifiedKpiTiles(meta, summary) {
   if (wo.compute_only_pct != null) {
     const purePct = Number(wo.compute_only_pct || 0);
     const ovPct = Number(wo.compute_comm_overlap_pct || 0) + Number(wo.compute_dma_overlap_pct || 0);
-    gpuSub = `纯计算 ${purePct.toFixed(1)}% · 重叠 ${ovPct.toFixed(1)}%`;
+    const compCovPct = purePct + ovPct;
+    gpuSub = `计算覆盖 ${compCovPct.toFixed(1)}% (纯 ${purePct.toFixed(1)}% + 重叠 ${ovPct.toFixed(1)}%)`;
   } else if (ac.compute_only_ms != null && spanMs > 0) {
     const purePct = 100 * Number(ac.compute_only_ms) / spanMs;
     const ovMs = Math.max(0, Number(ac.comm_total_ms || 0) - Number(ac.comm_exposed_ms || 0));
     const ovPct = 100 * ovMs / spanMs;
-    gpuSub = `纯计算 ${purePct.toFixed(1)}% · 重叠 ${ovPct.toFixed(1)}%`;
+    const compCovPct = purePct + ovPct;
+    gpuSub = `计算覆盖 ${compCovPct.toFixed(1)}% (纯 ${purePct.toFixed(1)}% + 重叠 ${ovPct.toFixed(1)}%)`;
   } else if (hs.applicable) {
-    gpuSub = `Idle ${num(hs.gpu_idle_ms, '{:.1f}ms')} · Host ${num(hs.host_submission_stall_ms, '{:.1f}ms')}`;
+    const idlePerRk = perRankVal(hs, 'gpu_idle_per_rank_ms', 'gpu_idle_ms', nRanks);
+    const hostPerRk = perRankVal(hs, 'host_submission_stall_per_rank_ms', 'host_submission_stall_ms', nRanks);
+    gpuSub = `Idle ${num(idlePerRk, '{:.1f}ms')}/rk · Host ${num(hostPerRk, '{:.1f}ms')}/rk`;
   }
 
-  // 3. 暴露通信 (comm_exposed_ms + % of span + Wait w_p share)
+  // 3. 暴露通信 — single source of truth: wall_overlap.comm_only_exposed_ms
   const commExp = Number(
-    co.total_exposed_comm_ms != null ? co.total_exposed_comm_ms
-      : (wo.comm_only_exposed_ms != null ? wo.comm_only_exposed_ms : (ac.comm_exposed_ms || 0))
+    wo.comm_only_exposed_ms != null ? wo.comm_only_exposed_ms
+      : (ac.comm_exposed_ms != null ? ac.comm_exposed_ms : (co.total_exposed_comm_ms || 0))
   );
-  const expSpanPct = spanMs > 0 ? (100 * commExp / spanMs) : Number(wo.comm_only_exposed_pct || ac.comm_exposed_pct || 0);
+  const expSpanPct = wo.comm_only_exposed_pct != null ? Number(wo.comm_only_exposed_pct)
+    : (spanMs > 0 ? (100 * commExp / spanMs) : Number(ac.comm_exposed_pct || 0));
   const cbkList = (co.comm_by_kind && typeof co.comm_by_kind === 'object') ? Object.values(co.comm_by_kind) : [];
   const commWaitMs = cbkList.reduce((acc, r) => acc + Number((r && r.barrier_wait_per_rank_ms) || 0), 0);
   const commBodyMs = cbkList.reduce((acc, r) => acc + Number((r && r.comm_body_per_rank_ms) || 0), 0);
@@ -729,30 +769,30 @@ function buildUnifiedKpiTiles(meta, summary) {
       : (commCov > 0 ? ` · 掩盖 ${commCov.toFixed(0)}%` : '')
   );
 
-  // 4. DMA / Sync 阻塞 (dma_exposed_ms + sync count)
+  // 4. 暴露 DMA — single source of truth: wall_overlap.dma_only_exposed_ms + per-rank sync/HoL
   const dmaExp = Number(
-    co.total_exposed_memcpy_ms != null ? co.total_exposed_memcpy_ms
-      : (wo.dma_only_exposed_ms != null ? wo.dma_only_exposed_ms : (ac.dma_exposed_ms || 0))
+    wo.dma_only_exposed_ms != null ? wo.dma_only_exposed_ms
+      : (ac.dma_exposed_ms != null ? ac.dma_exposed_ms : (co.total_exposed_memcpy_ms || 0))
   );
+  const dmaSpanPct = wo.dma_only_exposed_pct != null ? Number(wo.dma_only_exposed_pct)
+    : (spanMs > 0 ? (100 * dmaExp / spanMs) : 0);
   const devSyncCnt = Number(ds.total_sync_count || 0);
   const streamSyncCnt = Number(sb.total_stream_sync_count || 0);
   const totalSyncCnt = devSyncCnt + streamSyncCnt;
-  const holMs = Number(dma.hol_blocked_ms || 0);
-  const serialAsync = Number(ds.serialized_async_ms || 0);
-  const syncDrain = Number(sb.sync_drain_bubble_ms || 0);
-  let dmaSub = devSyncCnt > 0 && streamSyncCnt > 0
-    ? `Sync ${totalSyncCnt} 次 (dev ${devSyncCnt})`
-    : (devSyncCnt > 0 ? `devSync ${devSyncCnt} 次` : (streamSyncCnt > 0 ? `streamSync ${streamSyncCnt} 次` : 'Sync 0 次'));
-  if (serialAsync > 0.5) dmaSub += ` · 串行 ${num(serialAsync, '{:.1f}ms')}`;
-  else if (holMs > 0.5) dmaSub += ` · HoL ${num(holMs, '{:.1f}ms')}`;
-  else if (syncDrain > 0.5) dmaSub += ` · drain ${num(syncDrain, '{:.1f}ms')}`;
+  const holPerRk = perRankVal(dma, 'hol_blocked_per_rank_ms', 'hol_blocked_ms', nRanks);
+  const serialAsyncPerRk = perRankVal(ds, 'serialized_async_per_rank_ms', 'serialized_async_ms', nRanks);
+  const syncDrainPerRk = perRankVal(sb, 'sync_drain_bubble_per_rank_ms', 'sync_drain_bubble_ms', nRanks);
+  let dmaSub = `${dmaSpanPct.toFixed(1)}% 步长`;
+  if (serialAsyncPerRk >= 0.5) dmaSub += ` · devSync串行 ${num(serialAsyncPerRk, '{:.1f}ms')}/rk`;
+  else if (holPerRk >= 0.5) dmaSub += ` · HoL ${num(holPerRk, '{:.1f}ms')}/rk`;
+  else if (syncDrainPerRk >= 0.5) dmaSub += ` · drain ${num(syncDrainPerRk, '{:.1f}ms')}/rk`;
   else if (dma.bidir_dma_overlap_pct_of_min != null && dmaExp > 0) {
     dmaSub += ` · 双向 ${Number(dma.bidir_dma_overlap_pct_of_min).toFixed(0)}%`;
+  } else if (totalSyncCnt > 0) {
+    dmaSub += ` · Sync ${totalSyncCnt}次`;
   }
 
   // 5. 规模 / 源格式 (N Ranks · nsys/torch + clock alignment status)
-  const ranks = Array.isArray(s.ranks) ? s.ranks : [];
-  const nRanks = Math.max(1, ranks.length || (meta && meta.rank_count) || 1);
   const kindLab = kindShortLabel(s.trace_kind || (meta && meta.trace_kind) || s.source_kind) || 'trace';
   const flagsObj = s.flags || {};
   const clockUnaligned = Boolean(flagsObj.clock_unaligned_no_rendezvous || co.clock_unaligned_no_rendezvous);
@@ -763,9 +803,9 @@ function buildUnifiedKpiTiles(meta, summary) {
 
   const tiles = [
     tile('步长 (Step Span)', num(spanMs, '{:.1f}ms'), stepSub, null, false),
-    tile('GPU 有效计算', busyPct != null ? `${busyPct.toFixed(1)}%` : '—', gpuSub, busyPct != null ? meter(busyPct, busyPct < 85) : null, busyPct != null && busyPct < 85),
+    tile('GPU 活跃率 (Busy)', busyPct != null ? `${busyPct.toFixed(1)}%` : '—', gpuSub, busyPct != null ? meter(busyPct, busyPct < 85) : null, busyPct != null && busyPct < 85),
     tile('暴露通信', num(commExp, '{:.1f}ms'), commSub, null, spanMs > 0 && commExp / spanMs > 0.08),
-    tile('DMA / Sync 阻塞', num(dmaExp, '{:.1f}ms'), dmaSub, null, holMs > 5 || serialAsync > 20 || syncDrain > 200 || (spanMs > 0 && dmaExp / spanMs > 0.05)),
+    tile('暴露 DMA', num(dmaExp, '{:.1f}ms'), dmaSub, null, holPerRk > 5 || serialAsyncPerRk > 20 || syncDrainPerRk > 200 || (spanMs > 0 && dmaExp / spanMs > 0.05)),
     tile('规模 / 源格式', `${nRanks} Rank${nRanks === 1 ? '' : 's'} · ${kindLab}`, scaleSub, null, nRanks > 1 && clockUnaligned),
   ];
   return `<div class=stats>${tiles.join('')}</div>`;
@@ -894,9 +934,12 @@ async function renderProfile(ref, seq, signal) {
   if (window.MGraphCharts) {
     window.MGraphCharts.renderReport(mgHost, summary, {
       target: target || ref.id,
+      expId: ref.id || (meta && meta.id) || '',
+      initialView: ref.initialView || null,
       liveTimelineUrl: '/api/timeline',
       exportTraceUrl,
       skipSummaryTiles: true,
+      onToast: toast,
     });
   }
 }
@@ -1046,27 +1089,46 @@ async function renderCompare(q, seq, signal) {
 
   const buildOpsDiffTable = () => {
     const opmap = {};
+    let hasMs = false;
     for (const s of S) {
       for (const k of ((s.analysis && s.analysis.top_kernels) || [])) {
-        (opmap[k.name] = opmap[k.name] || { name: k.name, cat: k.cat_l1 || k.cat, v: {} }).v[s.id] = k.time_pct;
+        const ms = k.per_rank_ms != null ? Number(k.per_rank_ms) : null;
+        if (ms != null && isFinite(ms)) hasMs = true;
+        (opmap[k.name] = opmap[k.name] || { name: k.name, cat: k.cat_l1 || k.cat, v: {} }).v[s.id] = {
+          ms,
+          pct: k.time_pct != null ? Number(k.time_pct) : null,
+        };
       }
     }
+    const metricVal = (cell) => {
+      if (!cell) return 0;
+      if (hasMs && cell.ms != null) return cell.ms;
+      return cell.pct || 0;
+    };
     const ops = Object.values(opmap).sort((a, b2) => {
-      const dv = (b2.v[base] || 0) - (a.v[base] || 0);
+      const dv = metricVal(b2.v[base]) - metricVal(a.v[base]);
       if (dv !== 0) return dv;
-      const ma = Math.max(...S.map(s => a.v[s.id] || 0), 0);
-      const mb = Math.max(...S.map(s => b2.v[s.id] || 0), 0);
+      const ma = Math.max(...S.map(s => metricVal(a.v[s.id])), 0);
+      const mb = Math.max(...S.map(s => metricVal(b2.v[s.id])), 0);
       return mb - ma;
     }).slice(0, 20);
     if (!ops.length) return '<div class=empty>暂无已索引算子明细</div>';
-    return `<table class=matrix><thead><tr><th class=row>Top Kernel (time% of GPU)</th>` +
+    return `<table class=matrix><thead><tr><th class=row>${hasMs ? 'Top Kernel (ms/rk · % of GPU)' : 'Top Kernel (time% of GPU)'}</th>` +
       S.map(s => `<th class="num ${s.id === base ? 'base' : ''}"><span class=lab>${esc(s.label || s.name || s.id)}</span></th>`).join('') +
       `</tr></thead><tbody>` +
       ops.map(o => `<tr><td class=row title="${esc(o.name)}"><span class=kdot style="background:${esc(getCatHue(o.cat))}"></span>${esc(String(o.name || '').slice(0, 44))}</td>` +
         S.map(s => {
-          const v = o.v[s.id], bv = o.v[base];
-          const dl = (s.id === base || v == null) ? { t: '', c: 'zero' } : delta(v, bv, -1);
-          return `<td class="num ${s.id === base ? 'isbase' : ''}">${v == null ? '<span class="meta dim">—</span>' : `<span class=v>${Number(v).toFixed(1)}%</span>${dl.t ? `<span class="d ${dl.c}">${dl.t}</span>` : ''}`}</td>`;
+          const cell = o.v[s.id], bcell = o.v[base];
+          if (!cell || (cell.ms == null && cell.pct == null)) {
+            return `<td class="num ${s.id === base ? 'isbase' : ''}"><span class="meta dim">—</span></td>`;
+          }
+          const useMs = cell.ms != null && bcell && bcell.ms != null;
+          const dl = s.id === base ? { t: '', c: 'zero' } : delta(useMs ? cell.ms : cell.pct, useMs ? bcell.ms : (bcell && bcell.pct), -1);
+          if (cell.ms != null) {
+            const pctTxt = cell.pct != null ? `<span class="meta dim" style="margin-left:5px;font-size:10.5px">${cell.pct.toFixed(1)}%</span>` : '';
+            return `<td class="num ${s.id === base ? 'isbase' : ''}"><span class=v>${cell.ms.toFixed(1)} ms</span>${pctTxt}${dl.t ? `<span class="d ${dl.c}">${dl.t}</span>` : ''}</td>`;
+          }
+          return `<td class="num ${s.id === base ? 'isbase' : ''}"><span class=v>${Number(cell.pct).toFixed(1)}%</span>${dl.t ? `<span class="d ${dl.c}">${dl.t}</span>` : ''}</td>`;
         }).join('') + `</tr>`).join('') + `</tbody></table>`;
   };
 
@@ -1103,6 +1165,16 @@ async function renderCompare(q, seq, signal) {
     ? `/api/mgraph/report?base=${encodeURIComponent(cmpBase.trace || cmpBase.target)}&cand=${encodeURIComponent(cmpCand.trace || cmpCand.target)}`
     : '';
 
+  // Cross-format / rank-count caveat detection
+  const kindsSet = new Set(S.map(s => kindShortLabel(s.trace_kind)).filter(Boolean));
+  const ranksSet = new Set(S.map(s => Number(s.rank_count || (s.measured && s.measured.rank_count) || 0)).filter(n => n > 0));
+  const caveats = [];
+  if (kindsSet.size > 1) caveats.push(`跨格式对比 (${[...kindsSet].join(' vs ')})`);
+  if (ranksSet.size > 1) caveats.push(`Rank 规模不同 (${[...ranksSet].map(n => n + 'R').join(' vs ')})`);
+  const caveatHtml = caveats.length
+    ? `<div class=mg-caveat>⚠ ${esc(caveats.join(' · '))} — 绝对耗时与通信拓扑口径可能存在差异，请结合步长与配置 Diff 审慎解读。</div>`
+    : '';
+
   if (CMP_TAB !== 'l1' && CMP_TAB !== 'ops' && CMP_TAB !== 'cfg') CMP_TAB = 'l1';
 
   view().innerHTML = `
@@ -1113,12 +1185,13 @@ async function renderCompare(q, seq, signal) {
       <span class=grow></span>
       ${cmpDlHref ? `<a class=ghost href="${esc(cmpDlHref)}" title="导出 ${esc(cmpBase.label || cmpBase.id)} vs ${esc(cmpCand.label || cmpCand.id)} 离线对比 HTML">导出对比 HTML ↓</a>` : ''}
     </div>
+    ${caveatHtml}
     <div class=card>
       <div class=head><h2>核心指标对比</h2><span class=grow></span><span class="meta dim">点击列头切换基准 · 绿色代表优于基准</span></div>
       <div class=scroll style="max-height:none">${mx}</div>
     </div>
     ${hasWf ? `<div class=card id=cmp-wf-card>
-      <div class=head><h2>步长因果瀑布图 · ΔCompute / ΔComm Wait / ΔComm Body / ΔDMA / ΔIdle</h2><span class=grow></span><div class=mg-seg-tabs id=cmp-wf-tabs style="display:none"></div></div>
+      <div class=head><h2>步长因果瀑布图 · ΔCompute / ΔOverlap / ΔExposed Comm / ΔExposed DMA / ΔIdle</h2><span class=grow></span><div class=mg-seg-tabs id=cmp-wf-tabs style="display:none"></div></div>
       <div id=cmp-wf-host></div>
     </div>` : ''}
     <div class=card id=cmp-diff-card>
