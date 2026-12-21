@@ -302,21 +302,33 @@ async function renderProfile(id){
     <div class=card><div class=head><h2>算子分析 · 算子 top ${(a.top_kernels||[]).length}</h2></div><div class=scroll>
       <table><thead><tr><th>kernel</th><th>类别</th><th class=num>time%</th><th class=num>avg</th><th class=num>count</th></tr></thead><tbody>${ops}</tbody></table></div></div>`
     :`<div class=card><div class=empty>这条实验还没有 trace 实测的算子分析</div></div>`;
+  const isNsys = s.trace_kind !== 'mgraph';
+  const tlCard = (isNsys && tl)
+    ? `<div class=card><div class=head><h2>时间线 · tracelight（内嵌）</h2><span class=grow></span>
+        <a class=ghost target=_blank href="${tl}" style="padding:4px 10px;border-radius:5px">在新窗口打开 ↗</a></div>
+      <div class=tlbar><span class=path>${esc(s.trace)}</span></div>
+      <iframe class=tlframe src="${tl}" title="tracelight timeline" loading=lazy></iframe></div>`
+    : (s.trace
+      ? `<div class=card><div class=head><h2>时间线 · ${isNsys ? 'tracelight（未启动）' : 'Perfetto 增强轨（PyTorch Chrome Trace）'}</h2><span class=grow></span>
+          <a class=primary href="/api/mgraph/export-trace?path=${encodeURIComponent(s.trace)}" style="text-decoration:none">下载 Perfetto 5 轨增强时间线 (.json.gz) ↓</a></div>
+        <div class=hint style="line-height:1.7">
+          ${isNsys
+            ? '当前节点未启动 <code>tracelight serve</code>（默认端口 8737），因此未内嵌 tracelight iframe；如需微秒级时间轴，可启动 tracelight 或点击右上角导出 MGraph Perfetto 增强轨。'
+            : '当前 trace（<code>' + esc(s.trace) + '</code>）为 PyTorch Profiler Chrome Trace（<code>.json.gz</code>），<code>tracelight</code> 仅支持 <code>.nsys-rep</code>。可直接在下方 <b>MGraph 因果诊断 → 250-bin 宏观时间态势带</b> 看全局分布，或点击右上角导出轻量 <b>Perfetto 5 轨增强时间线</b> 拖进 <a href="https://ui.perfetto.dev" target=_blank rel=noopener>Perfetto UI ↗</a> 做微秒级精查。'}
+        </div></div>`
+      : `<div class=card><div class=empty>这条实验没有 trace，无法展示时间线</div></div>`);
+
   view().innerHTML=`<div class=nav><a class=ghost data-go="#/">← 实验库</a>
       <span class=t>${esc(s.label)}</span><span class=sub>${esc(s.sub||'')}</span><span class=grow></span>
       ${s.trace?`<a class=primary data-go="#/mgraph?path=${encodeURIComponent(s.trace)}">全屏 MGraph 诊断 →</a>`:''}
-      ${tl?'':'<span class="pill pill-warn">无 tracelight</span>'}</div>
+      ${s.trace?'':'<span class="pill pill-warn">无 trace</span>'}</div>
     <div class=stats>${tiles}</div>
     ${budget}
-    ${s.trace?`<div class=card id=exp-mgraph-card><div class=head><h2>MGraph 依赖图因果诊断</h2><span class=grow></span>
+    ${tlCard}
+    ${opanalysis}
+    ${s.trace?`<div class=card id=exp-mgraph-card><div class=head><h2>MGraph 依赖图因果诊断（5 视图）</h2><span class=grow></span>
         <span class="meta dim" id=exp-mg-status>检查缓存…</span></div>
         <div id=mg-host></div></div>`:''}
-    <div class=card><div class=head><h2>时间线 · tracelight（内嵌）</h2><span class=grow></span>
-        ${tl?`<a class=ghost target=_blank href="${tl}" style="padding:4px 10px;border-radius:5px">在新窗口打开 ↗</a>`:''}</div>
-      ${tl?`<div class=tlbar><span class=path>${esc(s.trace)}</span></div>
-        <iframe class=tlframe src="${tl}" title="tracelight timeline" loading=lazy></iframe>`
-        :`<div class=empty>这条实验没有 trace，无法内嵌时间线</div>`}</div>
-    ${opanalysis}
     <div class=card><div class=head><h2>配置参数</h2></div><div class=cfgrid>${cfgrid}</div></div>`;
   view().querySelectorAll('[data-go]').forEach(n=>n.onclick=()=>go(n.dataset.go));
   if(s.trace && window.MGraphCharts){

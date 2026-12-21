@@ -126,11 +126,24 @@ def _has_mgraph_cache(trace, base_dir: Path) -> bool:
     return (base_dir / (trace + ".mgraph.json")).is_file()
 
 
+def _trace_kind(trace, base_dir: Path) -> str:
+    if not trace:
+        return "none"
+    tp = base_dir / trace
+    if tp.exists() and cache._is_chrome_or_mgraph(tp):
+        return "mgraph"
+    low = str(trace).lower()
+    if low.endswith(".json") or low.endswith(".json.gz") or low.endswith(".jsonl") or low.endswith(".mgraph.json"):
+        return "mgraph"
+    return "nsys"
+
+
 def _merge_one(s: dict, base_dir: Path, with_kernels: bool) -> dict:
     """Merge a manifest strategy entry with its measured analysis → one record."""
     rec = {"id": s["id"], "label": s.get("label", s["id"]), "sub": s.get("sub", ""),
            "order": s.get("order", 0), "config": s.get("config", {}), "perf": s.get("perf", {}),
            "trace": s.get("trace"), "has_trace": False,
+           "trace_kind": _trace_kind(s.get("trace"), base_dir),
            "has_mgraph": _has_mgraph_cache(s.get("trace"), base_dir),
            "flags": [], "analysis": None}
     a = _load_analysis(s.get("trace"), base_dir)

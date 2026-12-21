@@ -41,6 +41,7 @@ def _source_fingerprint(trace_path: str | Path) -> dict[str, Any]:
             f for f in p.iterdir()
             if f.is_file()
             and not is_cache_file(f)
+            and not f.name.startswith(".mgraph")
             and (f.name.endswith(".json") or f.name.endswith(".json.gz"))
         )
         total_bytes = sum(f.stat().st_size for f in files)

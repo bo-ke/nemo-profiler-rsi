@@ -34,7 +34,7 @@ def load_auto(
             return load_event_tracker_jsonl(jsonls)
         traces = [
             f for f in (sorted(p.glob("*.json.gz")) + sorted(p.glob("*.json")))
-            if not mcache.is_cache_file(f)
+            if not mcache.is_cache_file(f) and not f.name.startswith(".mgraph")
         ]
         if traces:
             return load_chrome_traces(traces, merge_gap_us=merge_gap_us)

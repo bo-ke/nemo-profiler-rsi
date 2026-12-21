@@ -28,6 +28,7 @@ from starlette.staticfiles import StaticFiles
 from profiler_rsi import compare
 from profiler_rsi.mgraph import cache as mgraph_cache
 from profiler_rsi.mgraph import cli as mgraph_cli
+from profiler_rsi.mgraph import export_trace as mgraph_export
 from profiler_rsi.mgraph import passes as mgraph_passes
 from profiler_rsi.mgraph import report_html as mgraph_report
 
@@ -312,6 +313,35 @@ async def api_mgraph_report(request):
     )
 
 
+def _build_overlay_file(target: Path, *, diagnose: bool) -> Path:
+    out = (
+        target / ".mgraph-overlay.json.gz"
+        if target.is_dir()
+        else target.with_name(target.name + ".mgraph-overlay.json.gz")
+    )
+    if out.is_file() and out.stat().st_size > 0:
+        return out
+    inst = mgraph_cli.load_auto(target)
+    mgraph_export.write_perfetto_overlay(inst, out, run_diagnose=diagnose)
+    return out
+
+
+async def api_mgraph_export_trace(request):
+    st = request.app.state
+    rel = request.query_params.get("path")
+    exp_id = request.query_params.get("exp")
+    diagnose = request.query_params.get("diagnose", "1") in ("1", "true", "yes")
+    target, resolved_rel = _resolve_mgraph_target(st, rel, exp_id)
+    if target is None or not target.exists():
+        return PlainTextResponse("not found", status_code=404)
+    try:
+        out_path = await run_in_threadpool(_build_overlay_file, target, diagnose=diagnose)
+    except Exception as e:
+        return JSONResponse({"error": f"{type(e).__name__}: {e}"}, status_code=500)
+    fname = f"{Path(resolved_rel).name or 'mgraph'}_overlay.json.gz"
+    return FileResponse(out_path, filename=fname, media_type="application/gzip")
+
+
 async def download(request):
     base: Path = request.app.state.base
     target = _safe_target(base, request.query_params.get("path", ""))
@@ -335,6 +365,7 @@ def build_app(out_dir, public_base, tracelight_url, manifest_path) -> Starlette:
         Route("/api/mgraph/data", api_mgraph_data),
         Route("/api/mgraph/compare", api_mgraph_compare),
         Route("/api/mgraph/report", api_mgraph_report),
+        Route("/api/mgraph/export-trace", api_mgraph_export_trace),
         Route("/download", download),
         Route("/tl/{path:path}", tl_proxy, methods=["GET"]),
         Mount("/static", app=StaticFiles(directory=str(_STATIC)), name="static"),
@@ -355,6 +386,15 @@ def _default_host() -> str:
         return "0.0.0.0"
 
 
+def _port_open(port: int, host: str = "127.0.0.1") -> bool:
+    import socket
+    try:
+        with socket.create_connection((host, port), timeout=0.2):
+            return True
+    except OSError:
+        return False
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(prog="profiler_rsi.view")
     ap.add_argument("--dir", default="/root/paddlejob/workspace/env_run/outputs/profiler_rsi",
@@ -368,8 +408,8 @@ def main(argv=None):
 
     import uvicorn
     public = f"http://{args.public_host}:{args.port}"
-    tl = args.tracelight_url or f"http://{args.public_host}:8737"
-    print(f"[profiler_rsi.view] {public} · manifest {args.manifest} · dir {args.dir} · tracelight {tl}")
+    tl = args.tracelight_url or (f"http://{args.public_host}:8737" if _port_open(8737) else "")
+    print(f"[profiler_rsi.view] {public} · manifest {args.manifest} · dir {args.dir} · tracelight {tl or 'off'}")
     uvicorn.run(build_app(args.dir, public, tl, args.manifest), host=args.host, port=args.port, log_level="warning")
 
 
