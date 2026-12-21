@@ -1049,7 +1049,7 @@
       (options.liveTimelineUrl || (typeof window !== "undefined" && window.location && /^https?:/.test(window.location.protocol)))
     );
 
-    let mode = ranks.length > 1 ? "multi" : "single";
+    let mode = "single";
     let curRank = sw.defaultRank || ranks[0];
     let showBarriers = true;
     let nsDark = options.nsightLight ? false : true; // Default: unmistakable NVIDIA Nsight Dark Slate
