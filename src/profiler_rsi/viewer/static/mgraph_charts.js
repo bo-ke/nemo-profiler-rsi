@@ -6,17 +6,17 @@
 
   const SVG_NS = "http://www.w3.org/2000/svg";
 
-  // Contract A canonical 8+1 L1 taxonomy palette (Cauldron light & dark tokens)
+  // Contract A canonical 8+1 L1 taxonomy palette — NVIDIA Nsight Systems semantic palette
   const L1_PALETTE = {
-    attn:        { light: "#1d5fa7", dark: "#60a5fa", en: "Attention",   zh: "注意力" },
-    comm:        { light: "#c23333", dark: "#f06565", en: "Comm",        zh: "通信" },
-    gemm:        { light: "#0d7a5f", dark: "#22c58b", en: "GEMM",        zh: "GEMM" },
-    gdn:         { light: "#0f766e", dark: "#2dd4bf", en: "GDN/FLA",     zh: "GDN/线性注意力" },
-    moe:         { light: "#7c3aed", dark: "#a78bfa", en: "MoE",         zh: "MoE" },
-    norm:        { light: "#b45309", dark: "#f59e0b", en: "Norm",        zh: "归一化" },
-    elementwise: { light: "#4b5563", dark: "#9ca3af", en: "Elementwise", zh: "逐元素" },
-    dma:         { light: "#0369a1", dark: "#38bdf8", en: "DMA",         zh: "DMA 拷贝" },
-    other:       { light: "#9ca3af", dark: "#64748b", en: "Other",       zh: "其它" },
+    gemm:        { light: "#5b9400", dark: "#76b900", en: "GEMM",        zh: "GEMM" },
+    attn:        { light: "#1d5fa7", dark: "#3b82f6", en: "Attention",   zh: "注意力" },
+    gdn:         { light: "#0e7490", dark: "#06b6d4", en: "GDN/FLA",     zh: "GDN/线性注意力" },
+    moe:         { light: "#7c3aed", dark: "#a855f7", en: "MoE",         zh: "MoE" },
+    comm:        { light: "#dc2626", dark: "#ef4444", en: "Comm",        zh: "通信" },
+    norm:        { light: "#b45309", dark: "#eab308", en: "Norm",        zh: "归一化" },
+    dma:         { light: "#0284c7", dark: "#38bdf8", en: "DMA",         zh: "DMA 拷贝" },
+    elementwise: { light: "#475569", dark: "#64748b", en: "Elem/Mem",    zh: "逐元素" },
+    other:       { light: "#94a3b8", dark: "#475569", en: "Other",       zh: "其它" },
   };
 
   const CAT_COLORS = {
@@ -131,7 +131,7 @@
     const r = parseInt(hex.slice(0, 2), 16);
     const g = parseInt(hex.slice(2, 4), 16);
     const b = parseInt(hex.slice(4, 6), 16);
-    return `rgba(${r}, ${g}, ${b}, ${alpha})`;
+    return `rgba(${r},${g},${b},${alpha})`;
   }
 
   function isDarkSurface(tk) {
@@ -151,17 +151,17 @@
 
   function makeHatchPattern(ctx, bg, stripe) {
     const p = document.createElement("canvas");
-    p.width = 8;
-    p.height = 8;
+    p.width = 6;
+    p.height = 6;
     const pc = p.getContext && p.getContext("2d");
     if (!pc) return bg;
     pc.fillStyle = bg;
-    pc.fillRect(0, 0, 8, 8);
+    pc.fillRect(0, 0, 6, 6);
     pc.strokeStyle = stripe;
-    pc.lineWidth = 1.5;
+    pc.lineWidth = 1.05;
     pc.beginPath();
-    pc.moveTo(-2, 6); pc.lineTo(6, -2);
-    pc.moveTo(2, 10); pc.lineTo(10, 2);
+    pc.moveTo(-1, 5); pc.lineTo(5, -1);
+    pc.moveTo(1, 7); pc.lineTo(7, 1);
     pc.stroke();
     return (ctx.createPattern && ctx.createPattern(p, "repeat")) || bg;
   }
@@ -604,7 +604,7 @@
     return card;
   }
 
-  // ---------- 1.7 True NVIDIA Nsight / HTA Interactive Overlap Swimlane (swimlane.v2 + v1 compat) ----------
+  // ---------- 1.7 True NVIDIA Nsight Systems / HTA Interactive Overlap Swimlane (swimlane.v2 + v1 compat) ----------
   function normalizeSwimlane(raw) {
     if (!raw || typeof raw !== "object") return null;
 
@@ -634,6 +634,8 @@
           end_ms: Math.min(spanMs, Number(b.end_ms)),
           dur_ms: Math.max(0, Number(b.dur_ms != null ? b.dur_ms : (Number(b.end_ms) - Number(b.start_ms)))),
         }));
+      const focusNames = Array.isArray(focus.names) ? focus.names : (Array.isArray(raw.names) ? raw.names : []);
+      const ovNames = Array.isArray(raw.overview_names) ? raw.overview_names : focusNames;
       return {
         schema: "swimlane.v2",
         spanMs,
@@ -650,6 +652,7 @@
           lo_ms: Number(focus.lo_ms != null ? focus.lo_ms : fw.lo_ms || 0),
           hi_ms: Number(focus.hi_ms != null ? focus.hi_ms : fw.hi_ms || spanMs),
           lod_ms: Number(focus.lod_ms || 0),
+          names: focusNames,
           per_rank: focus.per_rank || ovPerRank,
           barriers: Array.isArray(focus.barriers) ? focus.barriers : [],
           syncs: Array.isArray(focus.syncs) ? focus.syncs : [],
@@ -657,6 +660,7 @@
         overview: {
           lo_ms: 0,
           hi_ms: spanMs,
+          names: ovNames,
           per_rank: ovPerRank,
           barriers: (raw.minimap && Array.isArray(raw.minimap.top_barriers)) ? raw.minimap.top_barriers : (Array.isArray(focus.barriers) ? focus.barriers : []),
           syncs: Array.isArray(focus.syncs) ? focus.syncs : [],
@@ -718,7 +722,6 @@
       kind: String(s[3] || "Sync"),
     }));
 
-    // Deduplicate v1 phase bookmarks
     const bookmarks = [];
     const sortedBm = (Array.isArray(raw.phase_bookmarks) ? raw.phase_bookmarks : [])
       .filter((b) => b && isFinite(Number(b.start_ms)) && isFinite(Number(b.end_ms)) && Number(b.end_ms) > Number(b.start_ms))
@@ -739,7 +742,6 @@
       if (bookmarks.length >= 10) break;
     }
 
-    // Synthesize 120-bin minimap from rank 0
     const nBins = 120;
     const binMs = spanMs / nBins;
     const compR = new Array(nBins).fill(0);
@@ -764,8 +766,6 @@
       idleR[i] = Math.max(0, 1 - Math.min(1, compR[i] + commR[i] + dmaR[i]));
     }
     const topBarriers = [...barriers].sort((a, b) => (b.wait_ms * 1.5 + b.dur_ms) - (a.wait_ms * 1.5 + a.dur_ms)).slice(0, 24);
-
-    // Focus window: full step for v1 (or first bookmark if present and span > 4s)
     const fw = { lo_ms: 0, hi_ms: spanMs, reason: "full_step" };
 
     return {
@@ -785,35 +785,245 @@
         top_barriers: topBarriers,
       },
       focusWindow: fw,
-      focus: { lo_ms: 0, hi_ms: spanMs, lod_ms: 0, per_rank: perRank, barriers, syncs },
-      overview: { lo_ms: 0, hi_ms: spanMs, per_rank: perRank, barriers: topBarriers, syncs },
+      focus: { lo_ms: 0, hi_ms: spanMs, lod_ms: 0, names: [], per_rank: perRank, barriers, syncs },
+      overview: { lo_ms: 0, hi_ms: spanMs, names: [], per_rank: perRank, barriers: topBarriers, syncs },
       bookmarks,
     };
   }
 
-  function roundRectPath(ctx, x, y, w, h, r) {
-    const rad = Math.min(r, w * 0.5, h * 0.5);
-    if (rad <= 0.4) {
-      ctx.beginPath();
-      ctx.rect(x, y, w, h);
-      return;
+  function nsightPalette(nsDark) {
+    if (nsDark) {
+      return {
+        dark: true,
+        bg: "#0d1117",
+        gutterBg: "#131820",
+        gutterAlt: "#10151d",
+        rulerBg: "#11161e",
+        laneBgA: "#0e131a",
+        laneBgB: "#121821",
+        mmBg: "#0b0f14",
+        mmPlotBg: "#10161f",
+        grid: "#1d2634",
+        gridSub: "#151c27",
+        border: "#243041",
+        gutterDiv: "#2c3a4f",
+        treeLine: "#33445c",
+        ink: "#e6edf3",
+        ink2: "#9fb0c3",
+        ink3: "#64748b",
+        nvGreen: "#76b900",
+        nvGreenHi: "#8cd600",
+        nvGreenWash: "rgba(118,185,0,0.16)",
+        nvGreenStrong: "rgba(118,185,0,0.28)",
+        commWait: "#f59e0b",
+        commWaitBg: "rgba(245,158,11,0.20)",
+        commBody: "#ef4444",
+        dmaH2d: "#38bdf8",
+        dmaD2h: "#fb923c",
+        syncCol: "#f43f5e",
+        barrierCol: "#f59e0b",
+        ovPureComp: "#3b82f6",
+        ovCompComm: "#76b900",
+        ovExpComm: "#ef4444",
+        ovCompDma: "#06b6d4",
+        ovExpDma: "#fb923c",
+        scrim: "rgba(4,7,11,0.62)",
+        edgeDark: "rgba(0,0,0,0.46)",
+        edgeTop: "rgba(255,255,255,0.18)",
+        pillBg: "#1a2230",
+        pillBd: "#2b384c",
+        waitTextBg: "rgba(13,17,23,0.78)",
+      };
     }
-    if (typeof ctx.roundRect === "function") {
-      ctx.beginPath();
-      ctx.roundRect(x, y, w, h, rad);
-      return;
+    return {
+      dark: false,
+      bg: "#ffffff",
+      gutterBg: "#f3f5f8",
+      gutterAlt: "#edf0f4",
+      rulerBg: "#f7f9fb",
+      laneBgA: "#ffffff",
+      laneBgB: "#f9fbfd",
+      mmBg: "#eef2f6",
+      mmPlotBg: "#ffffff",
+      grid: "#e2e8f0",
+      gridSub: "#f1f5f9",
+      border: "#cbd5e1",
+      gutterDiv: "#cbd5e1",
+      treeLine: "#94a3b8",
+      ink: "#0f172a",
+      ink2: "#334155",
+      ink3: "#64748b",
+      nvGreen: "#5b9400",
+      nvGreenHi: "#76b900",
+      nvGreenWash: "rgba(91,148,0,0.13)",
+      nvGreenStrong: "rgba(91,148,0,0.24)",
+      commWait: "#d97706",
+      commWaitBg: "rgba(217,119,6,0.14)",
+      commBody: "#dc2626",
+      dmaH2d: "#0284c7",
+      dmaD2h: "#ea580c",
+      syncCol: "#e11d48",
+      barrierCol: "#d97706",
+      ovPureComp: "#1d5fa7",
+      ovCompComm: "#5b9400",
+      ovExpComm: "#dc2626",
+      ovCompDma: "#0e7490",
+      ovExpDma: "#ea580c",
+      scrim: "rgba(15,23,42,0.16)",
+      edgeDark: "rgba(0,0,0,0.22)",
+      edgeTop: "rgba(255,255,255,0.28)",
+      pillBg: "#e6ebf1",
+      pillBd: "#cbd5e1",
+      waitTextBg: "rgba(255,255,255,0.84)",
+    };
+  }
+
+  function l1LabelInk(key, nsDark) {
+    if (!nsDark) return "#ffffff";
+    const k = l1KeyFromLegacy(key);
+    if (k === "gemm" || k === "norm" || k === "gdn" || k === "dma") return "#080c10";
+    return "#ffffff";
+  }
+
+  function fmtDurAdaptive(durMs) {
+    const d = Math.max(0, Number(durMs || 0));
+    if (!isFinite(d)) return "n/a";
+    if (d < 0.001) return `${(d * 1e6).toFixed(0)} ns`;
+    if (d < 1.0) return `${(d * 1000).toFixed(d < 0.1 ? 1 : 0)} us`;
+    if (d < 1000) return `${d.toFixed(d < 10 ? 2 : 1)} ms`;
+    return `${(d / 1000).toFixed(3)} s`;
+  }
+
+  function fmtRulerTick(ms, vSpan) {
+    if (vSpan < 2) {
+      const us = ms * 1000;
+      const dec = vSpan < 0.15 ? 1 : 0;
+      return `${us.toFixed(dec)}us`;
     }
-    ctx.beginPath();
-    ctx.moveTo(x + rad, y);
-    ctx.lineTo(x + w - rad, y);
-    ctx.arcTo(x + w, y, x + w, y + rad, rad);
-    ctx.lineTo(x + w, y + h - rad);
-    ctx.arcTo(x + w, y + h, x + w - rad, y + h, rad);
-    ctx.lineTo(x + rad, y + h);
-    ctx.arcTo(x, y + h, x, y + h - rad, rad);
-    ctx.lineTo(x, y + rad);
-    ctx.arcTo(x, y, x + rad, y, rad);
-    ctx.closePath();
+    if (vSpan < 10000) {
+      const dec = vSpan < 5 ? 2 : (vSpan < 60 ? 1 : 0);
+      return `${ms.toFixed(dec)}ms`;
+    }
+    return `${(ms / 1000).toFixed(vSpan < 30000 ? 2 : 1)}s`;
+  }
+
+  function fmtCrosshairTime(ms, vSpan) {
+    if (vSpan < 2) return `${(ms * 1000).toFixed(1)} us`;
+    if (vSpan < 100) return `${ms.toFixed(2)} ms`;
+    if (vSpan < 10000) return `${ms.toFixed(1)} ms`;
+    return `${(ms / 1000).toFixed(3)} s`;
+  }
+
+  function computeNiceTicks(lo, hi, targetCount) {
+    const span = Math.max(1e-9, hi - lo);
+    const rawStep = span / Math.max(2, targetCount);
+    const pow10 = Math.pow(10, Math.floor(Math.log10(rawStep)));
+    const mults = [1, 2, 2.5, 5, 10];
+    let step = 10 * pow10;
+    for (const m of mults) {
+      if (m * pow10 >= rawStep) { step = m * pow10; break; }
+    }
+    const first = Math.ceil(lo / step - 1e-9) * step;
+    const majors = [];
+    for (let v = first; v <= hi + step * 1e-6 && majors.length < 32; v += step) {
+      if (v >= lo - 1e-9 && v <= hi + 1e-9) majors.push(v);
+    }
+    const subDiv = Math.abs((step / pow10) - 2.5) < 0.01 ? 5 : 4;
+    const minorStep = step / subDiv;
+    const minors = [];
+    const mStart = Math.ceil(lo / minorStep - 1e-9) * minorStep;
+    for (let v = mStart; v <= hi + minorStep * 1e-6 && minors.length < 160; v += minorStep) {
+      if (v >= lo && v <= hi) minors.push(v);
+    }
+    return { step, majors, minors };
+  }
+
+  function mergeIntervalsClamped(list, lo, hi) {
+    if (!list || !list.length || hi <= lo) return [];
+    const segs = [];
+    for (let i = 0; i < list.length; i++) {
+      const it = list[i];
+      const s = Math.max(lo, Number(it[0]));
+      const e = Math.min(hi, Number(it[1]));
+      if (e > s) segs.push([s, e]);
+    }
+    if (!segs.length) return [];
+    segs.sort((a, b) => a[0] - b[0]);
+    const out = [segs[0]];
+    for (let i = 1; i < segs.length; i++) {
+      const prev = out[out.length - 1];
+      if (segs[i][0] <= prev[1]) {
+        if (segs[i][1] > prev[1]) prev[1] = segs[i][1];
+      } else {
+        out.push(segs[i]);
+      }
+    }
+    return out;
+  }
+
+  function sumIntervals(merged) {
+    let tot = 0;
+    for (let i = 0; i < merged.length; i++) tot += (merged[i][1] - merged[i][0]);
+    return tot;
+  }
+
+  function intersectMergedMs(a, b) {
+    let i = 0, j = 0, tot = 0;
+    while (i < a.length && j < b.length) {
+      const lo = Math.max(a[i][0], b[j][0]);
+      const hi = Math.min(a[i][1], b[j][1]);
+      if (hi > lo) tot += (hi - lo);
+      if (a[i][1] < b[j][1]) i++; else j++;
+    }
+    return tot;
+  }
+
+  function unionMerged(lists) {
+    const all = [];
+    for (const l of lists) {
+      if (!l) continue;
+      for (let i = 0; i < l.length; i++) all.push(l[i]);
+    }
+    if (!all.length) return [];
+    all.sort((a, b) => a[0] - b[0]);
+    const out = [[all[0][0], all[0][1]]];
+    for (let i = 1; i < all.length; i++) {
+      const prev = out[out.length - 1];
+      if (all[i][0] <= prev[1]) {
+        if (all[i][1] > prev[1]) prev[1] = all[i][1];
+      } else {
+        out.push([all[i][0], all[i][1]]);
+      }
+    }
+    return out;
+  }
+
+  function computeRangeBreakdown(rl, lo, hi) {
+    const dur = Math.max(1e-6, hi - lo);
+    const mComp = mergeIntervalsClamped(rl && rl.compute, lo, hi);
+    const mComm = mergeIntervalsClamped(rl && rl.comm, lo, hi);
+    const mH2d = mergeIntervalsClamped(rl && rl.h2d, lo, hi);
+    const mD2h = mergeIntervalsClamped(rl && rl.d2h, lo, hi);
+    const mDma = unionMerged([mH2d, mD2h]);
+    const mBusy = unionMerged([mComp, mComm, mDma]);
+    const compMs = sumIntervals(mComp);
+    const commMs = sumIntervals(mComm);
+    const dmaMs = sumIntervals(mDma);
+    const ovCCMs = intersectMergedMs(mComp, mComm);
+    const ovCDMs = intersectMergedMs(mComp, mDma);
+    const busyMs = sumIntervals(mBusy);
+    const idleMs = Math.max(0, dur - busyMs);
+    return {
+      durMs: dur,
+      compPct: (100 * compMs) / dur,
+      commPct: (100 * commMs) / dur,
+      ovPct: (100 * (ovCCMs + ovCDMs)) / dur,
+      ovCCPct: (100 * ovCCMs) / dur,
+      dmaPct: (100 * dmaMs) / dur,
+      busyPct: (100 * busyMs) / dur,
+      idlePct: (100 * idleMs) / dur,
+      compMs, commMs, dmaMs, ovCCMs, busyMs, idleMs,
+    };
   }
 
   function renderOverlapSwimlaneCard(obs, sourceInfo, registerCleanup, opts) {
@@ -826,7 +1036,8 @@
     const bookmarks = sw.bookmarks;
     const minimapData = sw.minimap;
     const fw = sw.focusWindow;
-    const hasDistinctFocus = (fw.hi_ms - fw.lo_ms) < spanMs * 0.92;
+    const focusSpan = fw.hi_ms - fw.lo_ms;
+    const hasDistinctFocus = focusSpan < spanMs * 0.92;
 
     const liveTarget = options.target || (sourceInfo && sourceInfo.rel_path) || null;
     const liveEndpoint = options.liveTimelineUrl || "/api/timeline";
@@ -841,7 +1052,7 @@
     let mode = ranks.length > 1 ? "multi" : "single";
     let curRank = sw.defaultRank || ranks[0];
     let showBarriers = true;
-    // Default initial view: auto-focused hotspot window (~1s) for swimlane.v2!
+    let nsDark = options.nsightLight ? false : true; // Default: unmistakable NVIDIA Nsight Dark Slate
     let viewLo = fw.lo_ms;
     let viewHi = fw.hi_ms;
     let hoverX = null;
@@ -849,10 +1060,15 @@
     let isHovered = false;
     let dragStart = null;
     let dragCur = null;
+    let dragMode = null; // "caliper" | "zoom"
     let panAnchor = null;
-    let mmDrag = null; // { kind: 'move'|'left'|'right'|'brush', startX, lo, hi }
-    let lastCssW = 920;
-    let lastPadL = 114;
+    let mmDrag = null; // { kind: 'move'|'left'|'right', startX, lo, hi }
+    let caliper = null; // { lo, hi } pinned measurement range
+    let pinnedEvent = null; // { kind, rank, s, e, ... }
+    let lockedCat = null; // clicked spotlight category key
+    let hoverCat = null;  // hovered spotlight category key
+    let lastCssW = 1040;
+    let lastPadL = 190;
     let lastObservedW = 0;
     let cachedHatchKey = null;
     let cachedHatchPat = null;
@@ -870,20 +1086,25 @@
 
     const card = el("section", { class: "card" });
 
-    // Mode switch (Cauldron segmented pill)
-    const btnSingle = el("button", { class: mode === "single" ? "active" : "", text: "单卡多流泳道 (Compute/Comm/DMA)" });
-    const btnMulti = el("button", { class: mode === "multi" ? "active" : "", text: `多卡同步泳道 (${ranks.length} Ranks + Barrier)` });
+    // Mode switch
+    const btnSingle = el("button", { class: mode === "single" ? "active" : "", text: "单卡多流 (NVTX/CUDA/NCCL/DMA)" });
+    const btnMulti = el("button", { class: mode === "multi" ? "active" : "", text: `多卡同步 (${ranks.length} Ranks + Rendezvous)` });
     const modeTabs = el("div", { class: "mg-seg-tabs" }, ranks.length > 1 ? [btnSingle, btnMulti] : [btnSingle]);
 
     const rankSel = el("select");
     for (const r of ranks) {
-      rankSel.appendChild(el("option", { value: r, text: `rank-${r}` }));
+      rankSel.appendChild(el("option", { value: r, text: `Rank ${r}` }));
     }
     rankSel.value = curRank;
-    const rankWrap = el("label", { style: (mode === "single" && ranks.length > 1) ? "" : "display:none" }, ["Rank", rankSel]);
+    const rankWrap = el("label", { style: (mode === "single" && ranks.length > 1) ? "" : "display:none" }, ["GPU", rankSel]);
+
+    // Nsight Dark / Light canvas surface toggle pill
+    const btnNsDark = el("button", { class: nsDark ? "active" : "", text: "Nsight Dark", title: "NVIDIA Nsight 深色高对比画布" });
+    const btnNsLight = el("button", { class: !nsDark ? "active" : "", text: "Light", title: "浅色高对比画布" });
+    const themeTabs = el("div", { class: "mg-seg-tabs" }, [btnNsDark, btnNsLight]);
 
     const barChk = el("input", { type: "checkbox", checked: "" });
-    const barLbl = el("label", null, [barChk, "Barrier / Sync 竖线"]);
+    const barLbl = el("label", null, [barChk, "Rendezvous / Sync"]);
 
     const livePill = el("span", { class: "mg-live-pill " + liveStateClass, text: liveStateText });
 
@@ -893,9 +1114,15 @@
     const winReadout = el("span", { class: "meta", text: `${viewLo.toFixed(1)} – ${viewHi.toFixed(1)} ms` });
 
     const headChildren = [
-      el("h2", { text: "计算流 · 通信流 · Barrier Overlap 并发泳道（NVIDIA Nsight 风格）" }),
+      el("h2", null, [
+        el("span", { class: "mg-nsight-tag" }, [el("i"), "NSIGHT"]),
+        "多流计算 · 通信 · Rendezvous 并发时间线",
+      ]),
       el("span", { class: "grow" }),
-      el("span", { class: "hint", html: "<kbd>框选</kbd>放大 · <kbd>滚轮</kbd>/<kbd>±</kbd>缩放 · <kbd>Shift+拖</kbd>/<kbd>←→</kbd>平移 · <kbd>双击</kbd>/<kbd>0</kbd>重置" }),
+      el("span", {
+        class: "hint",
+        html: "<kbd>拖拽</kbd>标尺测距 · <kbd>Alt+拖</kbd>直接放大 · <kbd>Shift+拖</kbd>/<kbd>←→</kbd>平移 · <kbd>点击块</kbd>检视明细 · <kbd>滚轮</kbd>/<kbd>±</kbd>缩放 · <kbd>Esc</kbd>清除",
+      }),
     ];
     if (options.exportTraceUrl) {
       headChildren.push(
@@ -904,7 +1131,7 @@
           href: options.exportTraceUrl,
           style: "padding:3px 9px;border-radius:5px;font-size:11.5px;text-decoration:none",
           title: "导出轻量 5 轨 .json.gz 增强时间线（离线本地精查）",
-          text: "导出 .json.gz 增强轨 ↓",
+          text: "导出 .json.gz ↓",
         })
       );
     }
@@ -913,6 +1140,7 @@
     const ctrl = el("div", { class: "mg-swim-ctrl" }, [
       modeTabs,
       rankWrap,
+      themeTabs,
       barLbl,
       livePill,
       el("span", { class: "grow" }),
@@ -921,7 +1149,7 @@
     ]);
     card.appendChild(ctrl);
 
-    // Quick-jump preset pills: 热点聚焦 (1s) | 全步概览 | Phase buttons
+    // Quick-jump preset pills: 热点聚焦 (~250ms) | 1s | 全步 | Phase bookmarks
     let phaseBtns = [];
     let activePresetKey = hasDistinctFocus ? "focus" : "all";
     function syncPhaseHighlight() {
@@ -931,30 +1159,52 @@
     }
     const pBar = el("div", { class: "mg-phases" }, [el("span", { class: "meta", text: "视口快跳:" })]);
     if (hasDistinctFocus) {
-      const fSpan = fw.hi_ms - fw.lo_ms;
       const fBtn = el("button", {
         class: "mg-phase-btn active",
-        title: `自动聚焦高价值窗口: ${fw.lo_ms.toFixed(1)} – ${fw.hi_ms.toFixed(1)} ms (${fw.reason})`,
-        text: `热点聚焦 (${fSpan >= 1000 ? (fSpan / 1000).toFixed(1) + "s" : fSpan.toFixed(0) + "ms"})`,
+        title: `高分辨率热点聚焦: ${fw.lo_ms.toFixed(1)} – ${fw.hi_ms.toFixed(1)} ms (${fw.reason})`,
+        text: `热点聚焦 (${focusSpan >= 1000 ? (focusSpan / 1000).toFixed(2) + "s" : focusSpan.toFixed(0) + "ms"})`,
       });
       fBtn.addEventListener("click", () => {
         activePresetKey = "focus";
+        caliper = null;
         clampView(fw.lo_ms, fw.hi_ms);
         syncPhaseHighlight();
+        renderCaliperBar();
         draw();
         scheduleLiveFetch();
       });
       pBar.appendChild(fBtn);
       phaseBtns.push({ key: "focus", btn: fBtn });
     }
+    if (spanMs > 1250 && (!hasDistinctFocus || focusSpan < 850)) {
+      const btn1s = el("button", {
+        class: "mg-phase-btn",
+        title: "以当前焦点为中心查看 1s 视口",
+        text: "1s 窗口",
+      });
+      btn1s.addEventListener("click", () => {
+        activePresetKey = "win1s";
+        caliper = null;
+        const mid = (viewLo + viewHi) * 0.5;
+        clampView(mid - 500, mid + 500);
+        syncPhaseHighlight();
+        renderCaliperBar();
+        draw();
+        scheduleLiveFetch();
+      });
+      pBar.appendChild(btn1s);
+      phaseBtns.push({ key: "win1s", btn: btn1s });
+    }
     const allBtn = el("button", {
       class: "mg-phase-btn" + (hasDistinctFocus ? "" : " active"),
-      text: `全步概览 (${spanMs >= 1000 ? (spanMs / 1000).toFixed(2) + "s" : spanMs.toFixed(0) + "ms"})`,
+      text: `全步 (${spanMs >= 1000 ? (spanMs / 1000).toFixed(2) + "s" : spanMs.toFixed(0) + "ms"})`,
     });
     allBtn.addEventListener("click", () => {
       activePresetKey = "all";
+      caliper = null;
       clampView(0, spanMs);
       syncPhaseHighlight();
+      renderCaliperBar();
       draw();
       scheduleLiveFetch();
     });
@@ -975,9 +1225,11 @@
       });
       b.addEventListener("click", () => {
         activePresetKey = key;
-        const pad = Math.max(5, dur * 0.03);
+        caliper = null;
+        const pad = Math.max(4, dur * 0.03);
         clampView(bm.start_ms - pad, bm.end_ms + pad);
         syncPhaseHighlight();
+        renderCaliperBar();
         draw();
         scheduleLiveFetch();
       });
@@ -986,33 +1238,99 @@
     }
     card.appendChild(pBar);
 
-    // Top 44px Minimap + Main High-Res Canvas inside one framed wrap
+    // Top 48px Minimap + Main High-Res Nsight Canvas inside framed wrap
     const minimapCanvas = el("canvas", {
       class: "mg-minimap",
-      "aria-label": "Full-step phase and activity minimap",
+      "aria-label": "Full-step Nsight overview minimap",
     });
     const canvas = el("canvas", {
       class: "mg-main-canvas",
       tabindex: "0",
       role: "img",
-      "aria-label": "Compute / Comm / Barrier Overlap Swimlane",
+      "aria-label": "NVIDIA Nsight Systems Compute / Comm / Barrier Overlap Swimlane",
     });
-    const canvasWrap = el("div", { class: "mg-canvas-wrap" }, [minimapCanvas, canvas]);
+    const canvasWrap = el("div", { class: "mg-canvas-wrap" + (nsDark ? "" : " mg-nsight-light") }, [minimapCanvas, canvas]);
     card.appendChild(canvasWrap);
 
-    const legend = el("div", { class: "mg-legend" }, [
-      el("span", { class: "mg-leg-item" }, [el("i", { class: "kdot", style: "background:var(--s3)" }), "GEMM"]),
-      el("span", { class: "mg-leg-item" }, [el("i", { class: "kdot", style: "background:var(--blue)" }), "Attention"]),
-      el("span", { class: "mg-leg-item" }, [el("i", { class: "kdot", style: "background:var(--s7)" }), "MoE"]),
-      el("span", { class: "mg-leg-item" }, [el("i", { class: "kdot", style: "background:var(--s6)" }), "GDN/DMA H2D"]),
-      el("span", { class: "mg-leg-item" }, [el("i", { class: "kdot", style: "background:repeating-linear-gradient(-45deg,var(--amber),var(--amber) 2px,transparent 2px,transparent 5px);border:1px solid var(--amber)" }), "Comm Wait (w_p)"]),
-      el("span", { class: "mg-leg-item" }, [el("i", { class: "kdot", style: "background:var(--crimson)" }), "Comm Body (c_p)"]),
-      el("span", { class: "mg-leg-item" }, [el("i", { class: "kdot", style: "background:var(--accent)" }), "真重叠 (Compute∩Comm)"]),
-      el("span", { class: "mg-leg-item" }, [el("i", { class: "kdot", style: "background:var(--s2)" }), "DMA D2H"]),
-      el("span", { class: "mg-leg-item" }, [el("i", { class: "kdot", style: "background:var(--amber);width:2px;height:10px" }), "Barrier"]),
-      el("span", { class: "mg-leg-item" }, [el("i", { class: "kdot", style: "background:var(--crimson);width:2px;height:10px" }), "Sync"]),
-    ]);
-    card.appendChild(legend);
+    // Interactive Clickable L1 Legend / Category Spotlight bar
+    const SPOTLIGHT_ITEMS = [
+      { key: null,        label: "All",            colorDark: "#76b900", colorLight: "#5b9400", isAll: true },
+      { key: "gemm",      label: "GEMM",           colorDark: "#76b900", colorLight: "#5b9400" },
+      { key: "attn",      label: "Attention",      colorDark: "#3b82f6", colorLight: "#1d5fa7" },
+      { key: "gdn",       label: "GDN/FLA",        colorDark: "#06b6d4", colorLight: "#0e7490" },
+      { key: "moe",       label: "MoE",            colorDark: "#a855f7", colorLight: "#7c3aed" },
+      { key: "norm",      label: "Norm",           colorDark: "#eab308", colorLight: "#b45309" },
+      { key: "elementwise", label: "Elem/Mem",     colorDark: "#64748b", colorLight: "#475569" },
+      { key: "dma",       label: "DMA",            colorDark: "#38bdf8", colorLight: "#0284c7" },
+      { key: "comm_wait", label: "Comm Wait w_p",  colorDark: "#f59e0b", colorLight: "#d97706", hatch: true },
+      { key: "comm_body", label: "Comm Body c_p",  colorDark: "#ef4444", colorLight: "#dc2626" },
+      { key: "overlap",   label: "Overlap C∩Comm", colorDark: "#76b900", colorLight: "#5b9400" },
+    ];
+    const l1Bar = el("div", { class: "mg-l1-bar mg-legend" });
+    const l1Chips = [];
+
+    function activeSpotlight() {
+      return hoverCat != null ? hoverCat : lockedCat;
+    }
+
+    function syncL1Chips() {
+      const act = activeSpotlight();
+      for (const ch of l1Chips) {
+        const col = nsDark ? ch.item.colorDark : ch.item.colorLight;
+        if (ch.sw) {
+          if (ch.item.hatch) {
+            ch.sw.style.background = `repeating-linear-gradient(-45deg,${col},${col} 2px,transparent 2px,transparent 4px)`;
+            ch.sw.style.border = `1px solid ${col}`;
+          } else {
+            ch.sw.style.background = col;
+          }
+        }
+        const isActive = ch.item.isAll ? (lockedCat == null) : (lockedCat === ch.item.key);
+        const isDimmed = act != null && !ch.item.isAll && ch.item.key !== act;
+        ch.btn.classList.toggle("active", isActive);
+        ch.btn.classList.toggle("dimmed", isDimmed);
+      }
+    }
+
+    for (const item of SPOTLIGHT_ITEMS) {
+      const swDot = item.isAll ? null : el("i", { class: "mg-l1-sw" });
+      const chip = el("button", {
+        class: "mg-l1-chip" + (item.isAll ? " active" : ""),
+        title: item.isAll ? "显示全部类别" : `悬停预览 / 点击高亮 ${item.label}（其余类别变暗）`,
+      }, swDot ? [swDot, item.label] : [item.label]);
+      chip.addEventListener("mouseenter", () => {
+        if (item.isAll) return;
+        hoverCat = item.key;
+        syncL1Chips();
+        draw();
+      });
+      chip.addEventListener("mouseleave", () => {
+        if (hoverCat === item.key) {
+          hoverCat = null;
+          syncL1Chips();
+          draw();
+        }
+      });
+      chip.addEventListener("click", () => {
+        if (item.isAll) lockedCat = null;
+        else lockedCat = (lockedCat === item.key) ? null : item.key;
+        hoverCat = null;
+        syncL1Chips();
+        draw();
+      });
+      l1Bar.appendChild(chip);
+      l1Chips.push({ item, btn: chip, sw: swDot });
+    }
+    syncL1Chips();
+    card.appendChild(l1Bar);
+
+    // Live Range Measurement Caliper Strip (hidden until drag-measure active)
+    const caliperBar = el("div", { class: "mg-caliper-bar" + (nsDark ? "" : " light"), hidden: "" });
+    card.appendChild(caliperBar);
+
+    // Pinned Nsight Event Inspector Strip (below canvas)
+    const inspectorStrip = el("div", { class: "mg-inspector empty" + (nsDark ? "" : " light") });
+    card.appendChild(inspectorStrip);
 
     const zoomBar = el("div", { class: "mg-zoombar" });
     card.appendChild(zoomBar);
@@ -1029,19 +1347,18 @@
       const hiS = (viewHi / 1000).toFixed(3);
       const srcPath = (sourceInfo && sourceInfo.path) || "<trace_dir>";
       const rArg = mode === "single" ? curRank : ranks[0];
-      winReadout.textContent = `${viewLo.toFixed(1)} – ${viewHi.toFixed(1)} ms (Δ ${(viewHi - viewLo).toFixed(1)} ms)`;
-      zoomBar.innerHTML = `<span class="meta">当前窗口离线切片导出 CLI:</span> <code>profiler_rsi mgraph export-trace "${esc(srcPath)}" --diagnose --window ${loS} ${hiS} --merge-rank ${esc(rArg)} -o zoom_${loS}_${hiS}s.json.gz</code>`;
+      winReadout.textContent = `${viewLo.toFixed(1)} – ${viewHi.toFixed(1)} ms · Δ ${fmtDurAdaptive(viewHi - viewLo)}`;
+      zoomBar.innerHTML = `<span class="meta">离线切片导出 CLI:</span> <code>profiler_rsi mgraph export-trace "${esc(srcPath)}" --diagnose --window ${loS} ${hiS} --merge-rank ${esc(rArg)} -o zoom_${loS}_${hiS}s.json.gz</code>`;
     }
 
     function sliceCovers(sl, lo, hi) {
       if (!sl || !sl.per_rank) return false;
-      const eps = Math.max(1.0, (hi - lo) * 0.01);
+      const eps = Math.max(0.5, (hi - lo) * 0.01);
       return sl.lo_ms <= lo + eps && sl.hi_ms >= hi - eps;
     }
 
     function getActiveSlice() {
       const curSpan = viewHi - viewLo;
-      // Prefer liveSlice if it covers viewport and matches resolution reasonably
       if (liveSlice && sliceCovers(liveSlice, viewLo, viewHi)) {
         const liveSpan = Math.max(1, liveSlice.hi_ms - liveSlice.lo_ms);
         if (liveSpan <= curSpan * 4.5 || liveSlice.lod_ms <= curSpan / 240) {
@@ -1054,15 +1371,51 @@
       return { slice: sw.overview, source: "overview" };
     }
 
+    function resolveSymbol(slice, nameIdx, fallback) {
+      if (slice && Array.isArray(slice.names) && nameIdx != null && nameIdx >= 0 && nameIdx < slice.names.length) {
+        const nm = slice.names[nameIdx];
+        if (nm) return String(nm);
+      }
+      return String(fallback || "");
+    }
+
+    function getNvtxList(rl) {
+      if (rl && Array.isArray(rl.nvtx) && rl.nvtx.length) return rl.nvtx;
+      if (rl && Array.isArray(rl.modules) && rl.modules.length) return rl.modules;
+      if (bookmarks.length) {
+        return bookmarks.map((b) => [b.start_ms, b.end_ms, b.phase, b.phase, 0]);
+      }
+      return [];
+    }
+
+    function findNvtxContext(rl, s, e) {
+      const list = getNvtxList(rl);
+      if (!list.length) return "";
+      const mid = (s + e) * 0.5;
+      let best = null;
+      let bestDur = Infinity;
+      for (let i = 0; i < list.length; i++) {
+        const it = list[i];
+        const ns = Number(it[0]), ne = Number(it[1]);
+        if (ns <= mid && mid <= ne) {
+          const d = ne - ns;
+          if (d < bestDur) { bestDur = d; best = it; }
+        }
+      }
+      if (!best) return "";
+      const lbl = String(best[2] || "");
+      const ph = String(best[3] || "");
+      if (ph && lbl && ph.toLowerCase() !== lbl.toLowerCase()) return `${ph} / ${lbl}`;
+      return lbl || ph;
+    }
+
     function scheduleLiveFetch() {
       if (!canLiveFetch || disposed) return;
       const curSpan = viewHi - viewLo;
-      // If embedded focus already covers this window at good resolution, no fetch needed
       if (sliceCovers(sw.focus, viewLo, viewHi) && (sw.focus.hi_ms - sw.focus.lo_ms) <= curSpan * 3.5) {
         setLivePill("live", "● 热点高清 (内嵌)");
         return;
       }
-      // If existing liveSlice already covers at good resolution, no fetch needed
       if (liveSlice && sliceCovers(liveSlice, viewLo, viewHi) && (liveSlice.hi_ms - liveSlice.lo_ms) <= curSpan * 3.0) {
         setLivePill("live", `● 实时索引 (${liveSlice.total_matched || 0} 块)`);
         return;
@@ -1100,50 +1453,88 @@
               hi_ms: Number(data.hi_ms != null ? data.hi_ms : reqHi),
               lod_ms: Number(data.lod_ms || 0),
               total_matched: Number(data.total_matched || 0),
+              names: Array.isArray(data.names) ? data.names : [],
               per_rank: data.per_rank,
               barriers: Array.isArray(data.barriers) ? data.barriers : [],
               syncs: Array.isArray(data.syncs) ? data.syncs : [],
             };
             const dt = Date.now() - t0;
             setLivePill("live", `● 实时索引 (${dt}ms · ${liveSlice.total_matched} 块)`);
+            renderCaliperBar();
+            renderInspector();
             draw();
           }
         } catch (err) {
           if (err && err.name === "AbortError") return;
           setLivePill("", "○ 概览回退");
         }
-      }, 200);
+      }, 180);
     }
 
-    const PAD_R = 16;
-    const PAD_T = 22;
-    const PAD_B = 26;
-    const MM_H = 44;
+    const PAD_R = 14;
+    const RULER_H = 26;
+    const PAD_B = 8;
+    const MM_H = 48;
 
-    function layoutMetrics() {
+    function layoutMetrics(slice) {
+      const perRank = (slice && slice.per_rank) || {};
+      const activeSyncs = (slice && slice.syncs && slice.syncs.length) ? slice.syncs : (sw.overview.syncs || []);
       if (mode === "single") {
-        const lanes = [
-          { id: "compute", label: "Compute 流", y: PAD_T, h: 38 },
-          { id: "comm", label: "Comm 流 (NCCL)", y: PAD_T + 46, h: 34 },
-          { id: "h2d", label: "DMA H2D 流", y: PAD_T + 88, h: 22 },
-          { id: "d2h", label: "DMA D2H 流", y: PAD_T + 116, h: 22 },
-          { id: "overlap", label: "Overlap 投影", y: PAD_T + 150, h: 26 },
-        ];
-        return { lanes, totalH: PAD_T + 182 + PAD_B };
+        const rl = perRank[curRank] || {};
+        const hasNvtx = getNvtxList(rl).length > 0;
+        const hasRankSync = activeSyncs.some((sy) => String(sy.rank) === curRank);
+        let y = RULER_H;
+        const lanes = [];
+        if (hasNvtx) {
+          lanes.push({ id: "nvtx", title: "NVTX · Module", sub: "Phase / Scope", y, h: 22 });
+          y += 23;
+        }
+        lanes.push({ id: "compute", title: "CUDA · Compute", sub: "Kernel", y, h: 42 });
+        y += 43;
+        lanes.push({ id: "comm", title: "NCCL · Comm", sub: "Wait w_p | Body c_p", y, h: 36 });
+        y += 37;
+        lanes.push({ id: "h2d", title: "DMA · HtoD", sub: "Host -> Dev", y, h: 22 });
+        y += 23;
+        lanes.push({ id: "d2h", title: "DMA · DtoH", sub: "Dev -> Host", y, h: 22 });
+        y += 23;
+        if (hasRankSync) {
+          lanes.push({ id: "sync", title: "SYNC · Stall", sub: "Stream / DevSync", y, h: 20 });
+          y += 21;
+        }
+        y += 5; // subtle dashed separator gap before overlap summary
+        lanes.push({ id: "overlap", title: "OVERLAP · Wall", sub: "Compute n Comm", y, h: 26, isLast: true });
+        y += 26;
+        return { lanes, totalH: y + PAD_B };
       }
-      const rowH = ranks.length <= 4 ? 42 : (ranks.length <= 8 ? 32 : 24);
-      const lanes = ranks.map((r, i) => ({
-        id: "rank",
-        rank: r,
-        label: `rank-${r}`,
-        y: PAD_T + i * (rowH + 5),
-        h: rowH,
-      }));
-      return { lanes, totalH: PAD_T + ranks.length * (rowH + 5) + PAD_B + 4 };
+
+      // Multi-rank synchronized view
+      const r0 = perRank[ranks[0]] || {};
+      const hasNvtx = getNvtxList(r0).length > 0;
+      let y = RULER_H;
+      const lanes = [];
+      if (hasNvtx) {
+        lanes.push({ id: "nvtx", rank: ranks[0], title: "NVTX · Phase", sub: "Step Scope", y, h: 20 });
+        y += 21;
+      }
+      const rowH = ranks.length <= 4 ? 44 : (ranks.length <= 8 ? 34 : 26);
+      for (let i = 0; i < ranks.length; i++) {
+        const r = ranks[i];
+        lanes.push({
+          id: "rank",
+          rank: r,
+          title: `GPU · Rank ${r}`,
+          sub: rowH >= 32 ? "CUDA | NCCL" : "",
+          y,
+          h: rowH,
+          isLast: i === ranks.length - 1,
+        });
+        y += rowH + 1;
+      }
+      return { lanes, totalH: y + PAD_B };
     }
 
     function clampView(lo, hi) {
-      const minSpan = Math.max(1.0, spanMs * 0.0005);
+      const minSpan = Math.max(0.2, spanMs * 0.0001);
       let s = Math.max(minSpan, Math.min(spanMs, hi - lo));
       let a = Math.max(0, Math.min(spanMs - s, lo));
       viewLo = a;
@@ -1153,27 +1544,39 @@
     const OV_STATE_NAMES = [
       "Idle",
       "Pure Compute",
-      "Compute ∩ Comm",
+      "Compute n Comm",
       "Exposed Comm",
-      "Compute ∩ DMA",
+      "Compute n DMA",
       "Exposed DMA",
     ];
 
-    function overlapColor(state, tk) {
-      if (state === 1) return tk.blue;
-      if (state === 2) return tk.accent;
-      if (state === 3) return tk.crimson;
-      if (state === 4) return tk.s6;
-      if (state === 5) return tk.s2;
+    function overlapColor(state, p) {
+      if (state === 1) return p.ovPureComp;
+      if (state === 2) return p.ovCompComm;
+      if (state === 3) return p.ovExpComm;
+      if (state === 4) return p.ovCompDma;
+      if (state === 5) return p.ovExpDma;
       return "transparent";
     }
 
-    function phaseTint(name, dark) {
+    function nvtxBandColor(name, p) {
       const s = String(name || "").toLowerCase();
-      if (s.includes("fwd") || s.includes("forward")) return dark ? "rgba(96,165,250,0.22)" : "rgba(29,95,167,0.14)";
-      if (s.includes("bwd") || s.includes("backward")) return dark ? "rgba(34,197,139,0.22)" : "rgba(13,122,95,0.14)";
-      if (s.includes("opt")) return dark ? "rgba(245,158,11,0.24)" : "rgba(180,83,9,0.16)";
-      return dark ? "rgba(154,162,177,0.18)" : "rgba(82,82,91,0.12)";
+      if (s.includes("fwd") || s.includes("forward")) return p.dark ? "#1e3a5f" : "#dbeafe";
+      if (s.includes("bwd") || s.includes("backward") || s.includes("recomp")) return p.dark ? "#1d3d23" : "#dcfce7";
+      if (s.includes("opt") || s.includes("adam")) return p.dark ? "#422c10" : "#fef3c7";
+      if (s.includes("attn") || s.includes("qsa")) return p.dark ? "#1d3557" : "#dbeafe";
+      if (s.includes("moe") || s.includes("mlp") || s.includes("ffn")) return p.dark ? "#331e4d" : "#f3e8ff";
+      if (s.includes("comm") || s.includes("nccl")) return p.dark ? "#451a1a" : "#fee2e2";
+      return p.dark ? "#1e293b" : "#e2e8f0";
+    }
+
+    function nvtxAccentColor(name, p) {
+      const s = String(name || "").toLowerCase();
+      if (s.includes("fwd") || s.includes("forward")) return "#3b82f6";
+      if (s.includes("bwd") || s.includes("backward")) return p.nvGreen;
+      if (s.includes("opt") || s.includes("adam")) return "#eab308";
+      if (s.includes("moe") || s.includes("mlp")) return "#a855f7";
+      return "#06b6d4";
     }
 
     function clientToCoords(targetCanvas, ev) {
@@ -1188,7 +1591,48 @@
       };
     }
 
-    function drawMinimap(tk, dark, cssW, padL, pw, dpr) {
+    function computeLaneUtilText(rl, laneId, lo, hi) {
+      const st = rl && rl.stats;
+      const vSpan = Math.max(1e-6, hi - lo);
+      if (laneId === "compute") {
+        if (st && st.compute && st.compute.util_pct != null && Math.abs(lo - viewLo) < 1e-3 && sliceCovers(sw.focus, viewLo, viewHi) && (viewHi - viewLo) >= (sw.focus.hi_ms - sw.focus.lo_ms) * 0.85) {
+          return `${Number(st.compute.util_pct).toFixed(1)}%`;
+        }
+        const ms = sumIntervals(mergeIntervalsClamped(rl && rl.compute, lo, hi));
+        return `${Math.min(100, (100 * ms) / vSpan).toFixed(1)}%`;
+      }
+      if (laneId === "comm") {
+        const ms = sumIntervals(mergeIntervalsClamped(rl && rl.comm, lo, hi));
+        return `${Math.min(100, (100 * ms) / vSpan).toFixed(1)}%`;
+      }
+      if (laneId === "h2d") {
+        const ms = sumIntervals(mergeIntervalsClamped(rl && rl.h2d, lo, hi));
+        return `${Math.min(100, (100 * ms) / vSpan).toFixed(1)}%`;
+      }
+      if (laneId === "d2h") {
+        const ms = sumIntervals(mergeIntervalsClamped(rl && rl.d2h, lo, hi));
+        return `${Math.min(100, (100 * ms) / vSpan).toFixed(1)}%`;
+      }
+      if (laneId === "overlap") {
+        const bd = computeRangeBreakdown(rl, lo, hi);
+        return `${bd.ovPct.toFixed(1)}%`;
+      }
+      if (laneId === "rank") {
+        const bd = computeRangeBreakdown(rl, lo, hi);
+        return `${bd.busyPct.toFixed(1)}%`;
+      }
+      return "";
+    }
+
+    function formatStreamsSub(stLane, fallback) {
+      if (stLane && Array.isArray(stLane.streams) && stLane.streams.length) {
+        const shown = stLane.streams.slice(0, 3).join(",");
+        return `Stream ${shown}${stLane.streams.length > 3 ? "+" + (stLane.streams.length - 3) : ""}`;
+      }
+      return fallback;
+    }
+
+    function drawMinimap(p, tk, cssW, padL, pw, dpr) {
       const mctx = minimapCanvas.getContext && minimapCanvas.getContext("2d");
       if (!mctx) return;
       minimapCanvas.width = Math.round(cssW * dpr);
@@ -1196,51 +1640,66 @@
       minimapCanvas.style.height = MM_H + "px";
       mctx.setTransform(dpr, 0, 0, dpr, 0, 0);
 
-      mctx.fillStyle = tk.panel2;
+      mctx.fillStyle = p.mmBg;
       mctx.fillRect(0, 0, cssW, MM_H);
 
-      // Label on left
-      mctx.fillStyle = tk.ink3;
-      mctx.font = `600 10px ${tk.sans}`;
-      mctx.textAlign = "right";
+      // Left gutter header (pixel-aligned with main canvas gutter)
+      mctx.fillStyle = p.gutterBg;
+      mctx.fillRect(0, 0, padL, MM_H);
+      mctx.fillStyle = p.nvGreen;
+      mctx.fillRect(0, 0, 3, MM_H);
+      mctx.strokeStyle = p.gutterDiv;
+      mctx.lineWidth = 1;
+      mctx.beginPath();
+      mctx.moveTo(padL - 0.5, 0);
+      mctx.lineTo(padL - 0.5, MM_H);
+      mctx.stroke();
+
+      mctx.fillStyle = p.ink;
+      mctx.font = `700 9.5px ${tk.mono}`;
+      mctx.textAlign = "left";
       mctx.textBaseline = "middle";
-      mctx.fillText("全步缩略图", padL - 10, 15);
-      mctx.font = `9.5px ${tk.mono}`;
-      mctx.fillText(spanMs >= 1000 ? `${(spanMs / 1000).toFixed(2)}s` : `${spanMs.toFixed(0)}ms`, padL - 10, 31);
+      mctx.fillText("STEP OVERVIEW", 10, 15);
+      mctx.fillStyle = p.ink3;
+      mctx.font = `10px ${tk.mono}`;
+      const spanLbl = spanMs >= 1000 ? `${(spanMs / 1000).toFixed(2)} s` : `${spanMs.toFixed(1)} ms`;
+      mctx.fillText(`SPAN ${spanLbl}`, 10, 32);
 
       const mx = (ms) => padL + (Math.max(0, Math.min(spanMs, ms)) / spanMs) * pw;
-      const phaseH = 13;
-      const densY = phaseH + 1;
+      const phaseH = 14;
+      const densY = phaseH + 2;
       const densH = MM_H - densY - 3;
 
-      // Plot background
-      mctx.fillStyle = tk.surface;
-      mctx.fillRect(padL, 2, pw, MM_H - 4);
+      // Minimap plot surface
+      mctx.fillStyle = p.mmPlotBg;
+      mctx.fillRect(padL, 1, pw, MM_H - 2);
 
-      // 1. Phase bands (top 13px)
+      // 1. Phase bands (top 14px)
       const mmPhases = (minimapData && Array.isArray(minimapData.phases) && minimapData.phases.length)
         ? minimapData.phases
         : bookmarks;
-      mctx.font = `9px ${tk.mono}`;
+      mctx.font = `600 9px ${tk.mono}`;
       mctx.textBaseline = "middle";
       mctx.textAlign = "left";
       for (const ph of mmPhases) {
         const x1 = mx(ph.start_ms), x2 = mx(ph.end_ms);
         if (x2 - x1 < 2) continue;
-        mctx.fillStyle = phaseTint(ph.phase, dark);
-        mctx.fillRect(x1, 2, x2 - x1, phaseH - 1);
+        mctx.fillStyle = nvtxBandColor(ph.phase, p);
+        mctx.fillRect(x1, 1, x2 - x1, phaseH);
+        mctx.fillStyle = nvtxAccentColor(ph.phase, p);
+        mctx.fillRect(x1, phaseH, x2 - x1, 1.5);
         if (x2 - x1 >= 34) {
           mctx.save();
           mctx.beginPath();
-          mctx.rect(x1 + 2, 2, x2 - x1 - 4, phaseH - 1);
+          mctx.rect(x1 + 2, 1, x2 - x1 - 4, phaseH);
           mctx.clip();
-          mctx.fillStyle = tk.ink2;
-          mctx.fillText(String(ph.phase || ""), x1 + 3, 2 + (phaseH - 1) / 2);
+          mctx.fillStyle = p.ink;
+          mctx.fillText(String(ph.phase || ""), x1 + 4, 1 + phaseH / 2);
           mctx.restore();
         }
       }
 
-      // 2. Stacked Compute/Comm/DMA density bins
+      // 2. Stacked Compute (NVIDIA Green!) / Comm (Crimson) / DMA (Sky) density histogram
       if (minimapData && minimapData.n_bins > 0) {
         const nb = minimapData.n_bins;
         const bw = pw / nb;
@@ -1248,93 +1707,142 @@
         const cmArr = minimapData.comm_ratio || [];
         const dArr = minimapData.dma_ratio || [];
         for (let i = 0; i < nb; i++) {
-          const c = Math.min(1, Number(cArr[i] || 0));
-          const cm = Math.min(Math.max(0, 1 - c), Number(cmArr[i] || 0));
-          const dm = Math.min(Math.max(0, 1 - c - cm), Number(dArr[i] || 0));
+          const c = Math.min(1, Math.max(0, Number(cArr[i] || 0)));
+          const cm = Math.min(Math.max(0, 1 - c), Math.max(0, Number(cmArr[i] || 0)));
+          const dm = Math.min(Math.max(0, 1 - c - cm), Math.max(0, Number(dArr[i] || 0)));
           const bx = padL + i * bw;
-          const w = Math.max(0.8, bw + 0.25);
-          const ch = c * densH;
-          const cmh = cm * densH;
-          const dmh = dm * densH;
-          if (ch > 0.3) {
-            mctx.fillStyle = hexToRgba(tk.blue, dark ? 0.65 : 0.55);
+          const w = Math.max(1.0, bw + 0.3);
+          const ch = c > 0.0005 ? Math.max(2.0, c * densH) : 0;
+          const cmh = cm > 0.0005 ? Math.max(1.5, Math.min(densH - ch, cm * densH)) : 0;
+          const dmh = dm > 0.0005 ? Math.max(1.5, Math.min(densH - ch - cmh, dm * densH)) : 0;
+          if (ch > 0) {
+            mctx.fillStyle = hexToRgba(p.nvGreen, p.dark ? 0.85 : 0.78);
             mctx.fillRect(bx, densY + densH - ch, w, ch);
           }
-          if (cmh > 0.3) {
-            mctx.fillStyle = hexToRgba(tk.crimson, dark ? 0.78 : 0.72);
+          if (cmh > 0) {
+            mctx.fillStyle = hexToRgba(p.commBody, p.dark ? 0.88 : 0.80);
             mctx.fillRect(bx, densY + densH - ch - cmh, w, cmh);
           }
-          if (dmh > 0.3) {
-            mctx.fillStyle = hexToRgba(tk.s6, 0.75);
+          if (dmh > 0) {
+            mctx.fillStyle = hexToRgba(p.dmaH2d, 0.85);
             mctx.fillRect(bx, densY + densH - ch - cmh - dmh, w, dmh);
           }
         }
       }
 
-      // 3. Top barriers ticks along bottom edge of minimap
+      // 3. Top rendezvous ticks along bottom edge of minimap
       const topB = (minimapData && minimapData.top_barriers) || [];
       if (showBarriers && topB.length) {
-        mctx.fillStyle = tk.amber;
+        mctx.fillStyle = p.barrierCol;
         for (const b of topB) {
           const bx = mx(b.t_ms);
-          mctx.fillRect(bx - 0.75, MM_H - 7, 1.5, 5);
+          mctx.fillRect(bx - 0.75, MM_H - 6, 1.5, 5);
         }
       }
 
-      // 4. Dimmed outside scrim + emerald viewport bracket
+      // 4. Dimmed outside scrim + crisp NVIDIA Green resizable viewport bracket
       const vx1 = mx(viewLo);
-      const vx2 = Math.max(vx1 + 4, mx(viewHi));
-      mctx.fillStyle = dark ? "rgba(0,0,0,0.46)" : "rgba(24,24,27,0.14)";
-      if (vx1 > padL) mctx.fillRect(padL, 2, vx1 - padL, MM_H - 4);
-      if (vx2 < padL + pw) mctx.fillRect(vx2, 2, padL + pw - vx2, MM_H - 4);
+      const vx2 = Math.max(vx1 + 6, mx(viewHi));
+      mctx.fillStyle = p.scrim;
+      if (vx1 > padL) mctx.fillRect(padL, 1, vx1 - padL, MM_H - 2);
+      if (vx2 < padL + pw) mctx.fillRect(vx2, 1, padL + pw - vx2, MM_H - 2);
 
-      mctx.fillStyle = tk.accentWash;
-      mctx.fillRect(vx1, 2, vx2 - vx1, MM_H - 4);
-      mctx.strokeStyle = tk.accent;
-      mctx.lineWidth = 1.8;
-      mctx.strokeRect(vx1 + 0.5, 2.5, Math.max(3, vx2 - vx1 - 1), MM_H - 5);
+      mctx.fillStyle = p.nvGreenWash;
+      mctx.fillRect(vx1, 1, vx2 - vx1, MM_H - 2);
+      mctx.strokeStyle = p.nvGreen;
+      mctx.lineWidth = 1.6;
+      mctx.strokeRect(vx1 + 0.5, 1.5, Math.max(4, vx2 - vx1 - 1), MM_H - 3);
 
-      // Left / right resize grab handles
-      mctx.fillStyle = tk.accent;
-      mctx.fillRect(vx1 - 1, Math.floor(MM_H / 2) - 7, 3, 14);
-      mctx.fillRect(vx2 - 2, Math.floor(MM_H / 2) - 7, 3, 14);
+      // Left / right crisp resize handles
+      mctx.fillStyle = p.nvGreen;
+      mctx.fillRect(vx1 - 1.5, Math.floor(MM_H / 2) - 8, 3, 16);
+      mctx.fillRect(vx2 - 1.5, Math.floor(MM_H / 2) - 8, 3, 16);
     }
 
-    function drawBlock(ctx, x1, y, w, h, fill, label, textCol, borderCol, tk) {
-      const gap = w >= 4 ? 0.5 : 0;
+    function isSamePinned(kind, rank, s, e) {
+      if (!pinnedEvent || pinnedEvent.kind !== kind || String(pinnedEvent.rank) !== String(rank)) return false;
+      return Math.abs(pinnedEvent.s - s) < 1e-4 && Math.abs(pinnedEvent.e - e) < 1e-4;
+    }
+
+    function drawNsightBlock(ctx, x1, y, w, h, fill, label, textCol, borderCol, p, tk, optsB) {
+      const gap = w >= 3 ? 0.5 : 0;
       const bx = x1 + gap;
       const bw = Math.max(1.0, w - 2 * gap);
+      const dimmed = optsB && optsB.dimmed;
+      const selected = optsB && optsB.selected;
+      const textPill = optsB && optsB.textPill;
+      const topBar = optsB && optsB.topBar;
+
+      ctx.save();
+      if (dimmed) ctx.globalAlpha = 0.15;
+
+      // Razor-sharp 0px flat Nsight bar
       ctx.fillStyle = fill;
-      if (bw >= 5 && h >= 8) {
-        roundRectPath(ctx, bx, y, bw, h, 2);
-        ctx.fill();
-        if (borderCol) {
-          ctx.strokeStyle = borderCol;
-          ctx.lineWidth = 0.8;
-          ctx.stroke();
-        }
-      } else {
-        ctx.fillRect(bx, y, bw, h);
-        if (borderCol && bw >= 2.5) {
-          ctx.strokeStyle = borderCol;
-          ctx.lineWidth = 0.8;
-          ctx.strokeRect(bx + 0.4, y + 0.4, bw - 0.8, h - 0.8);
-        }
+      ctx.fillRect(bx, y, bw, h);
+
+      // Crisp 1px top highlight sheen + 1px darker right/bottom machined edge
+      if (bw >= 3 && h >= 9) {
+        ctx.fillStyle = p.edgeTop;
+        ctx.fillRect(bx, y, bw, 1);
       }
-      if (label && bw >= 44 && h >= 12) {
+      if (bw >= 3 && h >= 5) {
+        ctx.fillStyle = p.edgeDark;
+        ctx.fillRect(bx + bw - 1, y, 1, h);
+        ctx.fillRect(bx, y + h - 1, bw, 1);
+      }
+      if (topBar && bw >= 2) {
+        ctx.fillStyle = topBar;
+        ctx.fillRect(bx, y, bw, 2);
+      }
+      if (borderCol && bw >= 2) {
+        ctx.strokeStyle = borderCol;
+        ctx.lineWidth = 0.9;
+        ctx.strokeRect(bx + 0.45, y + 0.45, Math.max(0.5, bw - 0.9), Math.max(0.5, h - 0.9));
+      }
+
+      // Crisp inline monospace label (threshold lowered to 28px for Nsight legibility)
+      if (label && bw >= 28 && h >= 11 && !dimmed) {
         ctx.save();
         ctx.beginPath();
-        ctx.rect(bx + 3, y, bw - 6, h);
+        ctx.rect(bx + 2, y, bw - 4, h);
         ctx.clip();
-        ctx.fillStyle = textCol || "#ffffff";
-        ctx.font = `500 ${h >= 20 ? 10 : 9}px ${tk.mono}`;
+        const fz = h >= 22 ? 10 : 9;
+        ctx.font = `600 ${fz}px ${tk.mono}`;
         ctx.textAlign = "left";
         ctx.textBaseline = "middle";
-        const maxChars = Math.max(3, Math.floor((bw - 6) / 6.2));
+        const charW = fz * 0.61;
+        const maxChars = Math.max(3, Math.floor((bw - 6) / charW));
         const txt = label.length > maxChars ? label.slice(0, maxChars - 1) + "…" : label;
+        if (textPill) {
+          const tw = Math.min(bw - 4, txt.length * charW + 6);
+          ctx.fillStyle = p.waitTextBg;
+          ctx.fillRect(bx + 2, y + Math.max(1, (h - (fz + 4)) / 2), tw, Math.min(h - 2, fz + 4));
+        }
+        ctx.fillStyle = textCol || "#ffffff";
         ctx.fillText(txt, bx + 4, y + h / 2 + 0.5);
         ctx.restore();
       }
+      ctx.restore();
+
+      // Pinned selection outline in signature NVIDIA Green (#76B900)
+      if (selected) {
+        ctx.save();
+        ctx.strokeStyle = p.nvGreenHi;
+        ctx.lineWidth = 2;
+        ctx.strokeRect(bx - 0.5, y - 0.5, bw + 1, h + 1);
+        ctx.restore();
+      }
+    }
+
+    function drawDiamond(ctx, cx, cy, r, fill, stroke) {
+      ctx.beginPath();
+      ctx.moveTo(cx, cy - r);
+      ctx.lineTo(cx + r, cy);
+      ctx.lineTo(cx, cy + r);
+      ctx.lineTo(cx - r, cy);
+      ctx.closePath();
+      if (fill) { ctx.fillStyle = fill; ctx.fill(); }
+      if (stroke) { ctx.strokeStyle = stroke; ctx.lineWidth = 1; ctx.stroke(); }
     }
 
     function selectViewportBarriers(list, tx, padL, pw) {
@@ -1347,8 +1855,7 @@
       for (const b of vis) {
         const bx = tx(b.t_ms);
         if (bx < padL || bx > padL + pw) continue;
-        // Enforce >= 10px separation so barriers NEVER collapse into an unreadable barcode
-        if (xs.some((px) => Math.abs(px - bx) < 10)) continue;
+        if (xs.some((px) => Math.abs(px - bx) < 12)) continue;
         picked.push(b);
         xs.push(bx);
         if (picked.length >= 24) break;
@@ -1358,26 +1865,181 @@
 
     let lastDrawnBarriers = [];
 
+    function renderCaliperBar() {
+      caliperBar.className = "mg-caliper-bar" + (nsDark ? "" : " light");
+      let lo, hi;
+      if (dragStart != null && dragCur != null && dragMode === "caliper") {
+        const pw = Math.max(1, lastCssW - lastPadL - PAD_R);
+        const x1 = Math.max(lastPadL, Math.min(dragStart, dragCur));
+        const x2 = Math.min(lastPadL + pw, Math.max(dragStart, dragCur));
+        if (x2 - x1 >= 5) {
+          lo = viewLo + ((x1 - lastPadL) / pw) * (viewHi - viewLo);
+          hi = viewLo + ((x2 - lastPadL) / pw) * (viewHi - viewLo);
+        }
+      } else if (caliper) {
+        lo = caliper.lo;
+        hi = caliper.hi;
+      }
+      if (lo == null || hi == null || hi <= lo) {
+        caliperBar.hidden = true;
+        return;
+      }
+      const { slice } = getActiveSlice();
+      const perRank = (slice && slice.per_rank) || {};
+      const rk = mode === "single" ? curRank : ranks[0];
+      const bd = computeRangeBreakdown(perRank[rk] || {}, lo, hi);
+      const p = nsightPalette(nsDark);
+
+      caliperBar.hidden = false;
+      caliperBar.innerHTML = "";
+      caliperBar.append(
+        el("span", { class: "mg-caliper-dt", text: `Δt = ${fmtDurAdaptive(hi - lo)}` }),
+        el("span", { style: "opacity:.8", text: `[${lo.toFixed(2)} → ${hi.toFixed(2)} ms] · Rank ${rk}` }),
+        el("div", { class: "mg-caliper-stats" }, [
+          el("span", { class: "mg-caliper-stat" }, [el("i", { style: `background:${p.nvGreen}` }), `Compute ${bd.compPct.toFixed(1)}%`]),
+          el("span", { class: "mg-caliper-stat" }, [el("i", { style: `background:${p.commBody}` }), `Comm ${bd.commPct.toFixed(1)}%`]),
+          el("span", { class: "mg-caliper-stat" }, [el("i", { style: `background:${p.ovCompComm}` }), `Overlap ${bd.ovPct.toFixed(1)}%`]),
+          el("span", { class: "mg-caliper-stat" }, [el("i", { style: `background:${p.dmaH2d}` }), `DMA ${bd.dmaPct.toFixed(1)}%`]),
+          el("span", { class: "mg-caliper-stat" }, [el("i", { style: `background:${p.ink3}` }), `Idle ${bd.idlePct.toFixed(1)}%`]),
+        ]),
+        el("span", { class: "grow" })
+      );
+      const btnZoomCal = el("button", { class: "mg-caliper-btn", text: "放大到此区间" });
+      btnZoomCal.addEventListener("click", () => {
+        activePresetKey = "";
+        clampView(lo, hi);
+        caliper = null;
+        syncPhaseHighlight();
+        renderCaliperBar();
+        draw();
+        scheduleLiveFetch();
+      });
+      const btnClrCal = el("button", { class: "mg-caliper-clr", text: "清除标尺" });
+      btnClrCal.addEventListener("click", () => {
+        caliper = null;
+        renderCaliperBar();
+        draw();
+      });
+      caliperBar.append(btnZoomCal, btnClrCal);
+    }
+
+    function renderInspector() {
+      const p = nsightPalette(nsDark);
+      if (!pinnedEvent) {
+        inspectorStrip.className = "mg-inspector empty" + (nsDark ? "" : " light");
+        inspectorStrip.textContent = "Nsight Event Inspector — 点击泳道中任意 Kernel / Comm / DMA / NVTX / Sync / Barrier 块可固定查看完整符号、Stream ID、Wait vs Body 比例与并发重叠活动。";
+        return;
+      }
+      const ev = pinnedEvent;
+      inspectorStrip.className = "mg-inspector" + (nsDark ? "" : " light");
+      inspectorStrip.innerHTML = "";
+
+      const badgeBg = ev.badgeBg || p.nvGreen;
+      const badgeFg = ev.badgeFg || (nsDark ? "#080c10" : "#ffffff");
+      const btnFocusEv = el("button", { class: "mg-caliper-btn", style: "padding:1px 7px;font-size:10.5px", text: "放大定位" });
+      btnFocusEv.addEventListener("click", () => {
+        const dur = Math.max(0.2, ev.e - ev.s);
+        const pad = Math.max(dur * 2.5, 2.0);
+        activePresetKey = "";
+        clampView(ev.s - pad, ev.e + pad);
+        syncPhaseHighlight();
+        draw();
+        scheduleLiveFetch();
+      });
+      const btnUnpin = el("button", { class: "mg-caliper-clr", style: "padding:1px 6px;font-size:10.5px", text: "✕" });
+      btnUnpin.addEventListener("click", () => {
+        pinnedEvent = null;
+        renderInspector();
+        draw();
+      });
+
+      const head = el("div", { class: "mg-insp-head" }, [
+        el("span", { class: "mg-insp-badge", style: `background:${badgeBg};color:${badgeFg}`, text: ev.badge || ev.kind.toUpperCase() }),
+        el("span", { class: "mg-insp-sym", title: ev.symbol, text: ev.symbol }),
+        ev.rank != null ? el("span", { class: "mg-insp-chip", text: `Rank ${ev.rank}` }) : null,
+        ev.stream != null && ev.stream !== "" ? el("span", { class: "mg-insp-chip", text: `Stream ${ev.stream}` }) : null,
+        ev.mergedCnt && ev.mergedCnt > 1 ? el("span", { class: "mg-insp-chip", text: `Merged ×${ev.mergedCnt}` }) : null,
+        btnFocusEv,
+        btnUnpin,
+      ]);
+      inspectorStrip.appendChild(head);
+
+      const dur = Math.max(0, ev.e - ev.s);
+      const grid = el("div", { class: "mg-insp-grid" }, [
+        el("span", { html: `Range: <b>${ev.s.toFixed(3)} → ${ev.e.toFixed(3)} ms</b>` }),
+        el("span", { html: `Duration: <b>${fmtDurAdaptive(dur)}</b>` }),
+        ev.nvtx ? el("span", { html: `NVTX / Module: <b>${esc(ev.nvtx)}</b>` }) : null,
+        ev.pg ? el("span", { html: `PG: <b>${esc(ev.pg)}</b>` }) : null,
+        ev.straggler != null ? el("span", { html: `Straggler: <b style="color:${p.commBody}">Rank ${esc(ev.straggler)}</b>` }) : null,
+      ]);
+
+      if (ev.kind === "comm" && ev.waitMs != null && ev.bodyMs != null) {
+        const tot = Math.max(1e-6, ev.waitMs + ev.bodyMs);
+        const wPct = (100 * ev.waitMs) / tot;
+        const bPct = 100 - wPct;
+        grid.appendChild(
+          el("span", { class: "mg-insp-wb" }, [
+            el("span", { html: `Wait w_p <b>${fmtDurAdaptive(ev.waitMs)}</b> (${wPct.toFixed(0)}%)` }),
+            el("span", { class: "mg-insp-wb-bar" }, [
+              wPct > 0 ? el("span", { style: `width:${wPct.toFixed(1)}%;background:${p.commWait}` }) : null,
+              bPct > 0 ? el("span", { style: `width:${bPct.toFixed(1)}%;background:${p.commBody}` }) : null,
+            ]),
+            el("span", { html: `Body c_p <b>${fmtDurAdaptive(ev.bodyMs)}</b> (${bPct.toFixed(0)}%)` }),
+          ])
+        );
+      }
+      inspectorStrip.appendChild(grid);
+
+      // Concurrent overlapping activity scan on same rank
+      const { slice } = getActiveSlice();
+      const rl = slice && slice.per_rank && ev.rank != null ? slice.per_rank[String(ev.rank)] : null;
+      if (rl && dur > 1e-6) {
+        const ovItems = [];
+        if (ev.kind !== "compute" && rl.compute) {
+          const mC = mergeIntervalsClamped(rl.compute, ev.s, ev.e);
+          const ms = sumIntervals(mC);
+          if (ms > 1e-4) ovItems.push(`Compute ${fmtDurAdaptive(ms)} (${Math.min(100, (100 * ms) / dur).toFixed(0)}%)`);
+        }
+        if (ev.kind !== "comm" && rl.comm) {
+          const mCm = mergeIntervalsClamped(rl.comm, ev.s, ev.e);
+          const ms = sumIntervals(mCm);
+          if (ms > 1e-4) ovItems.push(`NCCL Comm ${fmtDurAdaptive(ms)} (${Math.min(100, (100 * ms) / dur).toFixed(0)}%)`);
+        }
+        if (ev.kind !== "h2d" && ev.kind !== "d2h") {
+          const mD = unionMerged([mergeIntervalsClamped(rl.h2d, ev.s, ev.e), mergeIntervalsClamped(rl.d2h, ev.s, ev.e)]);
+          const ms = sumIntervals(mD);
+          if (ms > 1e-4) ovItems.push(`DMA ${fmtDurAdaptive(ms)} (${Math.min(100, (100 * ms) / dur).toFixed(0)}%)`);
+        }
+        inspectorStrip.appendChild(
+          el("div", { class: "mg-insp-ov" }, [
+            el("span", { html: ovItems.length ? `Concurrent Overlap: <b>${esc(ovItems.join(" · "))}</b>` : "Concurrent Overlap: <span>None (100% Exposed / Serial)</span>" }),
+          ])
+        );
+      }
+    }
+
     function draw() {
       if (disposed) return;
       const ctx = canvas.getContext && canvas.getContext("2d");
       if (!ctx) return;
       const tk = readCssTokens();
-      const dark = isDarkSurface(tk);
-      const { lanes, totalH } = layoutMetrics();
+      const p = nsightPalette(nsDark);
+      const { slice, source } = getActiveSlice();
+      const { lanes, totalH } = layoutMetrics(slice);
+
       const measuredW = canvasWrap.clientWidth || (canvasWrap.getBoundingClientRect ? canvasWrap.getBoundingClientRect().width : 0) || 0;
-      const cssW = measuredW > 0 ? Math.max(280, Math.floor(measuredW)) : 920;
-      const padL = cssW < 440 ? 84 : 114;
+      const cssW = measuredW > 0 ? Math.max(360, Math.floor(measuredW)) : 1040;
+      const padL = cssW < 560 ? 136 : 190;
       lastCssW = cssW;
       lastPadL = padL;
 
       const dpr = (typeof window !== "undefined" && window.devicePixelRatio) ? Math.min(3, Math.max(1, window.devicePixelRatio)) : 1;
       const pw = Math.max(1, cssW - padL - PAD_R);
 
-      // Draw top 44px minimap first
-      drawMinimap(tk, dark, cssW, padL, pw, dpr);
+      // 1. Top 48px Nsight Minimap
+      drawMinimap(p, tk, cssW, padL, pw, dpr);
 
-      // Resize & clear main canvas
+      // 2. Main Canvas setup
       canvas.width = Math.round(cssW * dpr);
       canvas.height = Math.round(totalH * dpr);
       canvas.style.height = totalH + "px";
@@ -1386,61 +2048,39 @@
       const vSpan = Math.max(1e-6, viewHi - viewLo);
       const tx = (ms) => padL + ((ms - viewLo) / vSpan) * pw;
 
-      ctx.fillStyle = tk.plane;
+      // Full background
+      ctx.fillStyle = p.bg;
       ctx.fillRect(0, 0, cssW, totalH);
 
-      const hatchKey = `${tk.amber}|${dark ? 1 : 0}`;
+      // Left Gutter base
+      ctx.fillStyle = p.gutterBg;
+      ctx.fillRect(0, 0, padL, totalH);
+
+      // Top Precision Time Ruler surface
+      ctx.fillStyle = p.rulerBg;
+      ctx.fillRect(0, 0, cssW, RULER_H);
+      ctx.strokeStyle = p.border;
+      ctx.lineWidth = 1;
+      ctx.beginPath();
+      ctx.moveTo(0, RULER_H - 0.5);
+      ctx.lineTo(cssW, RULER_H - 0.5);
+      ctx.stroke();
+
+      // Gutter vertical divider
+      ctx.strokeStyle = p.gutterDiv;
+      ctx.beginPath();
+      ctx.moveTo(padL - 0.5, 0);
+      ctx.lineTo(padL - 0.5, totalH);
+      ctx.stroke();
+
+      // Hatch pattern for Comm Wait w_p
+      const hatchKey = `${p.commWait}|${nsDark ? 1 : 0}`;
       if (cachedHatchKey !== hatchKey) {
-        const hatchBg = hexToRgba(tk.amber, dark ? 0.22 : 0.15);
-        cachedHatchPat = makeHatchPattern(ctx, hatchBg, tk.amber);
+        cachedHatchPat = makeHatchPattern(ctx, p.commWaitBg, hexToRgba(p.commWait, nsDark ? 0.85 : 0.72));
         cachedHatchKey = hatchKey;
       }
-      const hatchWait = cachedHatchPat || tk.amber;
+      const hatchWait = cachedHatchPat || p.commWait;
 
-      // Phase header brackets in PAD_T strip
-      if (bookmarks.length) {
-        ctx.save();
-        ctx.font = `9.5px ${tk.mono}`;
-        ctx.textBaseline = "middle";
-        ctx.textAlign = "left";
-        for (const bm of bookmarks) {
-          if (bm.end_ms < viewLo || bm.start_ms > viewHi) continue;
-          const x1 = Math.max(padL, tx(bm.start_ms));
-          const x2 = Math.min(padL + pw, tx(bm.end_ms));
-          if (x2 - x1 < 4) continue;
-          ctx.fillStyle = phaseTint(bm.phase, dark);
-          ctx.fillRect(x1, 3, x2 - x1, PAD_T - 7);
-          ctx.fillStyle = tk.accent;
-          ctx.fillRect(x1, PAD_T - 5, x2 - x1, 1.5);
-          if (x2 - x1 >= 44) {
-            ctx.fillStyle = tk.ink2;
-            ctx.fillText(bm.phase.slice(0, Math.floor((x2 - x1 - 6) / 6)), x1 + 4, (PAD_T - 4) / 2 + 1);
-          }
-        }
-        ctx.restore();
-      }
-
-      // Time axis gridlines + ticks
-      ctx.font = `10px ${tk.mono}`;
-      ctx.textBaseline = "middle";
-      const nTicks = Math.max(4, Math.min(10, Math.floor(pw / 95)));
-      for (let i = 0; i <= nTicks; i++) {
-        const ms = viewLo + (vSpan * i) / nTicks;
-        const x = tx(ms);
-        ctx.strokeStyle = tk.grid;
-        ctx.lineWidth = 1;
-        ctx.beginPath();
-        ctx.moveTo(x, PAD_T - 4);
-        ctx.lineTo(x, totalH - PAD_B);
-        ctx.stroke();
-
-        ctx.fillStyle = tk.ink3;
-        ctx.textAlign = i === 0 ? "left" : (i === nTicks ? "right" : "center");
-        const lbl = vSpan >= 2000 ? `${(ms / 1000).toFixed(2)}s` : `${ms.toFixed(1)}ms`;
-        ctx.fillText(lbl, x, totalH - PAD_B + 13);
-      }
-
-      const { slice, source } = getActiveSlice();
       const perRank = (slice && slice.per_rank) || {};
       const activeBarriers = (slice && slice.barriers && slice.barriers.length) ? slice.barriers : (sw.overview.barriers || []);
       const activeSyncs = (slice && slice.syncs && slice.syncs.length) ? slice.syncs : (sw.overview.syncs || []);
@@ -1451,22 +2091,198 @@
         setLivePill("live", canLiveFetch ? "● 热点高清 · 实时索引就绪" : "● 热点高清 (内嵌)");
       }
 
-      function drawComputeBlocks(list, y, h, showLabels) {
+      // 3. Left Gutter Header inside top ruler strip: ▼ GPU · Rank N + busy %
+      ctx.fillStyle = p.nvGreen;
+      ctx.beginPath();
+      ctx.arc(11, RULER_H / 2, 3.2, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.fillStyle = p.ink;
+      ctx.font = `700 10.5px ${tk.mono}`;
+      ctx.textAlign = "left";
+      ctx.textBaseline = "middle";
+      const treeHead = mode === "single" ? `v GPU · Rank ${curRank}` : `v GPU · ${ranks.length} Ranks`;
+      ctx.fillText(treeHead, 20, RULER_H / 2 + 0.5);
+
+      const headerRl = perRank[mode === "single" ? curRank : ranks[0]] || {};
+      const headerBusy = computeRangeBreakdown(headerRl, viewLo, viewHi).busyPct;
+      if (padL >= 165) {
+        const bTxt = `${headerBusy.toFixed(0)}%`;
+        ctx.fillStyle = p.pillBg;
+        ctx.fillRect(padL - 42, 5, 34, RULER_H - 10);
+        ctx.strokeStyle = p.nvGreen;
+        ctx.lineWidth = 0.8;
+        ctx.strokeRect(padL - 41.5, 5.5, 33, RULER_H - 11);
+        ctx.fillStyle = p.nvGreen;
+        ctx.font = `700 9.5px ${tk.mono}`;
+        ctx.textAlign = "center";
+        ctx.fillText(bTxt, padL - 25, RULER_H / 2 + 0.5);
+      }
+
+      // 4. Precision Top Time Ruler ticks + vertical hairline gridlines
+      const ticks = computeNiceTicks(viewLo, viewHi, Math.max(4, Math.min(11, Math.floor(pw / 105))));
+      ctx.strokeStyle = p.border;
+      ctx.lineWidth = 1;
+      for (const mv of ticks.minors) {
+        const x = tx(mv);
+        if (x < padL || x > padL + pw) continue;
+        ctx.beginPath();
+        ctx.moveTo(x, RULER_H - 4);
+        ctx.lineTo(x, RULER_H - 1);
+        ctx.stroke();
+      }
+      ctx.font = `500 9.5px ${tk.mono}`;
+      ctx.textBaseline = "top";
+      for (const tv of ticks.majors) {
+        const x = tx(tv);
+        if (x < padL || x > padL + pw) continue;
+        // Major tick in ruler
+        ctx.strokeStyle = p.ink3;
+        ctx.lineWidth = 1;
+        ctx.beginPath();
+        ctx.moveTo(x, RULER_H - 8);
+        ctx.lineTo(x, RULER_H - 1);
+        ctx.stroke();
+
+        // Hairline gridline through plot
+        ctx.strokeStyle = p.grid;
+        ctx.beginPath();
+        ctx.moveTo(x + 0.5, RULER_H);
+        ctx.lineTo(x + 0.5, totalH - PAD_B);
+        ctx.stroke();
+
+        ctx.fillStyle = p.ink2;
+        const lbl = fmtRulerTick(tv, vSpan);
+        const nearL = x - padL < 28;
+        const nearR = (padL + pw) - x < 28;
+        ctx.textAlign = nearL ? "left" : (nearR ? "right" : "center");
+        ctx.fillText(lbl, nearL ? x + 2 : (nearR ? x - 2 : x), 4);
+      }
+
+      const spot = activeSpotlight();
+
+      function drawLaneChrome(ln, idx, utilTxt, subTxt, accentCol) {
+        // Plot track background (alternating subtle Nsight slate rows)
+        ctx.fillStyle = (idx % 2 === 0) ? p.laneBgA : p.laneBgB;
+        ctx.fillRect(padL, ln.y, pw, ln.h);
+        // Subtle vertical gridlines re-drawn lightly inside lane so tracks feel crisp
+        ctx.strokeStyle = p.gridSub;
+        ctx.lineWidth = 1;
+        for (const tv of ticks.majors) {
+          const x = tx(tv);
+          if (x <= padL + 1 || x >= padL + pw - 1) continue;
+          ctx.beginPath();
+          ctx.moveTo(x + 0.5, ln.y);
+          ctx.lineTo(x + 0.5, ln.y + ln.h);
+          ctx.stroke();
+        }
+        // Row bottom hairline separator
+        ctx.strokeStyle = p.grid;
+        ctx.beginPath();
+        ctx.moveTo(0, ln.y + ln.h + 0.5);
+        ctx.lineTo(cssW, ln.y + ln.h + 0.5);
+        ctx.stroke();
+
+        // Gutter background + tree branch lines
+        ctx.fillStyle = (idx % 2 === 0) ? p.gutterBg : p.gutterAlt;
+        ctx.fillRect(0, ln.y, padL - 1, ln.h);
+
+        // Tree stem + branch
+        const stemX = 11;
+        const midY = ln.y + ln.h / 2;
+        ctx.strokeStyle = p.treeLine;
+        ctx.lineWidth = 1;
+        ctx.beginPath();
+        ctx.moveTo(stemX + 0.5, ln.y);
+        ctx.lineTo(stemX + 0.5, ln.isLast ? midY : ln.y + ln.h + 1);
+        ctx.moveTo(stemX + 0.5, midY + 0.5);
+        ctx.lineTo(stemX + 7, midY + 0.5);
+        ctx.stroke();
+
+        // Small colored lane indicator bar
+        if (accentCol) {
+          ctx.fillStyle = accentCol;
+          ctx.fillRect(20, ln.y + 4, 2.5, Math.max(8, ln.h - 8));
+        }
+
+        // Title & optional stream subtitle
+        const txLeft = accentCol ? 27 : 22;
+        const hasSub = Boolean(subTxt && ln.h >= 28);
+        ctx.fillStyle = ln.id === "overlap" ? p.ink : p.ink;
+        ctx.font = `600 ${ln.h >= 26 ? 10.5 : 9.5}px ${tk.mono}`;
+        ctx.textAlign = "left";
+        ctx.textBaseline = "middle";
+        const maxTitlePx = padL - txLeft - (utilTxt ? 48 : 8);
+        const titleChars = Math.max(6, Math.floor(maxTitlePx / 6.3));
+        const tStr = ln.title.length > titleChars ? ln.title.slice(0, titleChars - 1) + "…" : ln.title;
+        ctx.fillText(tStr, txLeft, hasSub ? ln.y + ln.h * 0.35 : midY + 0.5);
+
+        if (hasSub) {
+          ctx.fillStyle = p.ink3;
+          ctx.font = `500 9px ${tk.mono}`;
+          const subChars = Math.max(6, Math.floor(maxTitlePx / 5.4));
+          const sStr = subTxt.length > subChars ? subTxt.slice(0, subChars - 1) + "…" : subTxt;
+          ctx.fillText(sStr, txLeft, ln.y + ln.h * 0.72);
+        }
+
+        // Right-aligned tabular util % pill
+        if (utilTxt && padL >= 145) {
+          const pillW = 40;
+          const pillH = 14;
+          const px = padL - pillW - 6;
+          const py = midY - pillH / 2;
+          ctx.fillStyle = p.pillBg;
+          ctx.fillRect(px, py, pillW, pillH);
+          ctx.strokeStyle = p.pillBd;
+          ctx.lineWidth = 0.8;
+          ctx.strokeRect(px + 0.4, py + 0.4, pillW - 0.8, pillH - 0.8);
+          ctx.fillStyle = p.ink2;
+          ctx.font = `600 9px ${tk.mono}`;
+          ctx.textAlign = "right";
+          ctx.fillText(utilTxt, px + pillW - 4, midY + 0.5);
+        }
+      }
+
+      function drawNvtxBlocks(list, rankKey, y, h) {
+        if (!list || !list.length) return;
+        for (let i = 0; i < list.length; i++) {
+          const it = list[i];
+          const s = Number(it[0]), e = Number(it[1]);
+          if (e < viewLo || s > viewHi) continue;
+          const x1 = Math.max(padL, tx(s));
+          const x2 = Math.min(padL + pw, tx(e));
+          const w = Math.max(1.5, x2 - x1);
+          const lbl = String(it[2] || it[3] || "NVTX");
+          const ph = String(it[3] || lbl);
+          const fill = nvtxBandColor(ph + " " + lbl, p);
+          const topCol = nvtxAccentColor(ph + " " + lbl, p);
+          drawNsightBlock(ctx, x1, y, w, h, fill, lbl, p.ink, p.border, p, tk, {
+            topBar: topCol,
+            selected: isSamePinned("nvtx", rankKey, s, e),
+          });
+        }
+      }
+
+      function drawComputeBlocks(list, rankKey, y, h, showLabels) {
         if (!list) return;
         for (let i = 0; i < list.length; i++) {
           const it = list[i];
-          const s = it[0], e = it[1];
+          const s = Number(it[0]), e = Number(it[1]);
           if (e < viewLo || s > viewHi) continue;
           const x1 = Math.max(padL, tx(s));
           const x2 = Math.min(padL + pw, tx(e));
           const w = Math.max(1.0, x2 - x1);
-          const col = l1Color(it[2], dark);
-          const label = showLabels ? (it[3] || String(it[2] || "")) : "";
-          drawBlock(ctx, x1, y, w, h, col, label, dark ? "#0c0d0f" : "#ffffff", null, tk);
+          const catKey = l1KeyFromLegacy(it[2]);
+          const col = l1Color(catKey, nsDark);
+          const lbl = showLabels ? String(it[3] || catKey) : "";
+          const dimmed = spot != null && spot !== catKey;
+          drawNsightBlock(ctx, x1, y, w, h, col, lbl, l1LabelInk(catKey, nsDark), null, p, tk, {
+            dimmed,
+            selected: isSamePinned("compute", rankKey, s, e),
+          });
         }
       }
 
-      function drawCommBlocks(list, y, h, showLabels) {
+      function drawCommBlocks(list, rankKey, y, h, showLabels) {
         if (!list) return;
         for (let i = 0; i < list.length; i++) {
           const it = list[i];
@@ -1476,53 +2292,90 @@
           const op = String(it[3] || "Comm");
           const pg = String(it[4] || "");
           const isStrag = Boolean(it[5]);
+          const isSel = isSamePinned("comm", rankKey, s, e);
 
-          // 1. Barrier Wait (w_p): [s, rv] flush against Comm Body
-          if (rv > s + 0.005) {
+          // 1. Barrier Wait (w_p): [s, rv] crisp diagonal amber hatch
+          if (rv > s + 0.002) {
             const wx1 = Math.max(padL, tx(s));
             const wx2 = Math.min(padL + pw, tx(rv));
             const ww = Math.max(1.0, wx2 - wx1);
             const wMs = rv - s;
-            const wLbl = showLabels ? `WAIT ${wMs >= 10 ? wMs.toFixed(1) : wMs.toFixed(2)}ms` : "";
-            drawBlock(ctx, wx1, y, ww, h, hatchWait, wLbl, tk.ink, tk.amber, tk);
+            const wLbl = showLabels ? `WAIT ${fmtDurAdaptive(wMs)}` : "";
+            const dimmed = spot != null && spot !== "comm_wait" && spot !== "comm";
+            drawNsightBlock(ctx, wx1, y, ww, h, hatchWait, wLbl, p.commWait, p.commWait, p, tk, {
+              dimmed,
+              selected: isSel,
+              textPill: true,
+            });
           }
-          // 2. Comm Body (c_p): [rv, e] solid crimson
-          if (e > rv + 0.005) {
+          // 2. Comm Body (c_p): [rv, e] solid crisp crimson
+          if (e > rv + 0.002) {
             const bx1 = Math.max(padL, tx(rv));
             const bx2 = Math.min(padL + pw, tx(e));
             const bw = Math.max(1.0, bx2 - bx1);
             const pgShort = pg.replace(/_GROUP.*$/i, "").replace(/\[.*\]$/, "").slice(0, 12);
             const bLbl = showLabels ? (pgShort ? `${pgShort} ${op}` : op) : "";
-            drawBlock(ctx, bx1, y, bw, h, tk.crimson, bLbl, "#ffffff", isStrag ? tk.ink : null, tk);
+            const dimmed = spot != null && spot !== "comm_body" && spot !== "comm";
+            drawNsightBlock(ctx, bx1, y, bw, h, p.commBody, bLbl, "#ffffff", null, p, tk, {
+              dimmed,
+              selected: isSel,
+              topBar: isStrag ? "#fde047" : null,
+            });
           }
         }
       }
 
-      function drawDmaBlocks(list, y, h, fillCol, defaultLbl, showLabels) {
+      function drawDmaBlocks(list, rankKey, kind, y, h, fillCol, defaultLbl, showLabels) {
         if (!list) return;
+        const dimmed = spot != null && spot !== "dma";
         for (let i = 0; i < list.length; i++) {
           const it = list[i];
-          const s = it[0], e = it[1];
+          const s = Number(it[0]), e = Number(it[1]);
           if (e < viewLo || s > viewHi) continue;
           const x1 = Math.max(padL, tx(s));
           const x2 = Math.min(padL + pw, tx(e));
           const w = Math.max(1.0, x2 - x1);
-          drawBlock(ctx, x1, y, w, h, fillCol, showLabels ? (it[2] || defaultLbl) : "", "#ffffff", null, tk);
+          drawNsightBlock(ctx, x1, y, w, h, fillCol, showLabels ? (it[2] || defaultLbl) : "", nsDark ? "#080c10" : "#ffffff", null, p, tk, {
+            dimmed,
+            selected: isSamePinned(kind, rankKey, s, e),
+          });
         }
       }
 
-      function drawOverlapBlocks(list, y, h) {
+      function drawSyncBlocks(list, rankKey, y, h) {
+        if (!list || !list.length) return;
+        for (let i = 0; i < list.length; i++) {
+          const sy = list[i];
+          if (String(sy.rank) !== String(rankKey)) continue;
+          const s = Number(sy.t_ms);
+          const e = s + Math.max(0.05, Number(sy.dur_ms || 0));
+          if (e < viewLo || s > viewHi) continue;
+          const x1 = Math.max(padL, tx(s));
+          const x2 = Math.min(padL + pw, tx(e));
+          const w = Math.max(2.5, x2 - x1);
+          drawNsightBlock(ctx, x1, y, w, h, p.syncCol, String(sy.kind || "Sync"), "#ffffff", null, p, tk, {
+            selected: isSamePinned("sync", rankKey, s, e),
+          });
+        }
+      }
+
+      function drawOverlapBlocks(list, rankKey, y, h) {
         if (!list) return;
         for (let i = 0; i < list.length; i++) {
           const it = list[i];
-          const s = it[0], e = it[1], st = Number(it[2] || 0);
+          const s = Number(it[0]), e = Number(it[1]), st = Number(it[2] || 0);
           if (st === 0 || e < viewLo || s > viewHi) continue;
           const x1 = Math.max(padL, tx(s));
           const x2 = Math.min(padL + pw, tx(e));
           const w = Math.max(1.0, x2 - x1);
-          const col = overlapColor(st, tk);
+          const col = overlapColor(st, p);
           const lbl = OV_STATE_NAMES[st] || "";
-          drawBlock(ctx, x1, y, w, h, col, lbl, dark && st === 2 ? "#0c0d0f" : "#ffffff", null, tk);
+          const dimmed = spot != null && spot !== "overlap" && !(spot === "comm_body" && st === 3);
+          const ink = (nsDark && (st === 2 || st === 4)) ? "#080c10" : "#ffffff";
+          drawNsightBlock(ctx, x1, y, w, h, col, lbl, ink, null, p, tk, {
+            dimmed,
+            selected: isSamePinned("overlap", rankKey, s, e),
+          });
         }
       }
 
@@ -1530,172 +2383,257 @@
 
       if (mode === "single") {
         const rl = perRank[curRank] || {};
-        for (const ln of lanes) {
-          ctx.fillStyle = tk.surface;
-          ctx.fillRect(padL, ln.y, pw, ln.h);
-          ctx.strokeStyle = tk.grid;
-          ctx.strokeRect(padL + 0.5, ln.y + 0.5, pw - 1, ln.h - 1);
+        const st = rl.stats || {};
+        const laneAccent = {
+          nvtx: "#06b6d4",
+          compute: p.nvGreen,
+          comm: p.commBody,
+          h2d: p.dmaH2d,
+          d2h: p.dmaD2h,
+          sync: p.syncCol,
+          overlap: p.ovCompComm,
+        };
 
-          ctx.fillStyle = ln.id === "overlap" ? tk.ink : tk.ink2;
-          ctx.font = `${ln.id === "overlap" ? "600 " : ""}11px ${tk.sans}`;
-          ctx.textAlign = "right";
-          ctx.fillText(ln.label, padL - 10, ln.y + ln.h / 2);
+        for (let i = 0; i < lanes.length; i++) {
+          const ln = lanes[i];
+          let sub = ln.sub;
+          let util = "";
+          if (ln.id === "compute") {
+            sub = formatStreamsSub(st.compute, "CUDA Kernels");
+            util = computeLaneUtilText(rl, "compute", viewLo, viewHi);
+          } else if (ln.id === "comm") {
+            sub = formatStreamsSub(st.comm, "Wait w_p | Body c_p");
+            util = computeLaneUtilText(rl, "comm", viewLo, viewHi);
+          } else if (ln.id === "h2d") {
+            util = computeLaneUtilText(rl, "h2d", viewLo, viewHi);
+          } else if (ln.id === "d2h") {
+            util = computeLaneUtilText(rl, "d2h", viewLo, viewHi);
+          } else if (ln.id === "sync") {
+            const cnt = activeSyncs.filter((sy) => String(sy.rank) === curRank && sy.t_ms >= viewLo && sy.t_ms <= viewHi).length;
+            util = `${cnt}x`;
+          } else if (ln.id === "overlap") {
+            util = computeLaneUtilText(rl, "overlap", viewLo, viewHi);
+            // Dashed separator above Overlap summary row
+            ctx.save();
+            ctx.strokeStyle = p.gutterDiv;
+            if (ctx.setLineDash) ctx.setLineDash([4, 3]);
+            ctx.beginPath();
+            ctx.moveTo(6, ln.y - 3);
+            ctx.lineTo(cssW - PAD_R, ln.y - 3);
+            ctx.stroke();
+            ctx.restore();
+          }
+          drawLaneChrome(ln, i, util, sub, laneAccent[ln.id]);
+
+          if (ln.id === "nvtx") drawNvtxBlocks(getNvtxList(rl), curRank, ln.y + 2, ln.h - 4);
+          else if (ln.id === "compute") drawComputeBlocks(rl.compute, curRank, ln.y + 3, ln.h - 6, true);
+          else if (ln.id === "comm") drawCommBlocks(rl.comm, curRank, ln.y + 3, ln.h - 6, true);
+          else if (ln.id === "h2d") drawDmaBlocks(rl.h2d, curRank, "h2d", ln.y + 3, ln.h - 6, p.dmaH2d, "H2D", true);
+          else if (ln.id === "d2h") drawDmaBlocks(rl.d2h, curRank, "d2h", ln.y + 3, ln.h - 6, p.dmaD2h, "D2H", true);
+          else if (ln.id === "sync") drawSyncBlocks(activeSyncs, curRank, ln.y + 3, ln.h - 6);
+          else if (ln.id === "overlap") drawOverlapBlocks(rl.overlap, curRank, ln.y + 3, ln.h - 6);
         }
 
-        const ovLane = lanes[4];
-        ctx.save();
-        ctx.strokeStyle = tk.rule;
-        ctx.setLineDash([4, 3]);
-        ctx.beginPath();
-        ctx.moveTo(8, ovLane.y - 6);
-        ctx.lineTo(cssW - PAD_R, ovLane.y - 6);
-        ctx.stroke();
-        ctx.restore();
-
-        drawComputeBlocks(rl.compute, lanes[0].y + 2, lanes[0].h - 4, true);
-        drawCommBlocks(rl.comm, lanes[1].y + 2, lanes[1].h - 4, true);
-        drawDmaBlocks(rl.h2d, lanes[2].y + 2, lanes[2].h - 4, tk.s6, "H2D", true);
-        drawDmaBlocks(rl.d2h, lanes[3].y + 2, lanes[3].h - 4, tk.s2, "D2H", true);
-        drawOverlapBlocks(rl.overlap, ovLane.y + 2, ovLane.h - 4);
-
+        // Delicate Rendezvous / Sync vertical hairlines in single-rank mode
         if (showBarriers) {
-          const yTop = lanes[0].y;
-          const yBot = lanes[3].y + lanes[3].h;
+          const commLn = lanes.find((l) => l.id === "comm");
+          const compLn = lanes.find((l) => l.id === "compute");
+          const d2hLn = lanes.find((l) => l.id === "d2h");
           ctx.save();
-          ctx.setLineDash([2, 3]);
-          ctx.lineWidth = 1.1;
-          for (const b of lastDrawnBarriers) {
-            const bx = tx(b.t_ms);
-            ctx.strokeStyle = tk.amber;
-            ctx.globalAlpha = 0.72;
-            ctx.beginPath();
-            ctx.moveTo(bx, lanes[1].y - 3);
-            ctx.lineTo(bx, lanes[1].y + lanes[1].h + 3);
-            ctx.stroke();
+          if (commLn) {
+            if (ctx.setLineDash) ctx.setLineDash([2, 3]);
+            ctx.lineWidth = 1;
+            for (const b of lastDrawnBarriers) {
+              const bx = tx(b.t_ms);
+              ctx.strokeStyle = hexToRgba(p.barrierCol, 0.72);
+              ctx.beginPath();
+              ctx.moveTo(bx + 0.5, commLn.y - 2);
+              ctx.lineTo(bx + 0.5, commLn.y + commLn.h + 2);
+              ctx.stroke();
+              drawDiamond(ctx, bx + 0.5, commLn.y + 2, 3, p.barrierCol, p.bg);
+            }
           }
-          for (const sy of activeSyncs) {
-            if (String(sy.rank) !== curRank) continue;
-            if (sy.t_ms < viewLo || sy.t_ms > viewHi) continue;
-            const sx = tx(sy.t_ms);
-            ctx.strokeStyle = tk.crimson;
-            ctx.globalAlpha = 0.8;
-            ctx.beginPath();
-            ctx.moveTo(sx, yTop);
-            ctx.lineTo(sx, yBot);
-            ctx.stroke();
+          if (compLn && d2hLn) {
+            if (ctx.setLineDash) ctx.setLineDash([]);
+            ctx.lineWidth = 1.2;
+            for (const sy of activeSyncs) {
+              if (String(sy.rank) !== curRank) continue;
+              if (sy.t_ms < viewLo || sy.t_ms > viewHi) continue;
+              const sx = tx(sy.t_ms);
+              ctx.strokeStyle = hexToRgba(p.syncCol, 0.75);
+              ctx.beginPath();
+              ctx.moveTo(sx + 0.5, compLn.y);
+              ctx.lineTo(sx + 0.5, d2hLn.y + d2hLn.h);
+              ctx.stroke();
+            }
           }
           ctx.restore();
         }
       } else {
-        // Multi-rank synchronized swimlanes: Compute/DMA top strip + Comm Wait/Body bottom strip
+        // Multi-rank synchronized view: top 60% Compute (L1) + bottom 40% Comm (w_p hatch | c_p crimson)
         const laneByRank = {};
-        for (const ln of lanes) {
+        let firstRankY = null;
+        let lastRankBot = null;
+
+        for (let i = 0; i < lanes.length; i++) {
+          const ln = lanes[i];
+          if (ln.id === "nvtx") {
+            drawLaneChrome(ln, i, "", "", "#06b6d4");
+            drawNvtxBlocks(getNvtxList(perRank[ln.rank] || {}), ln.rank, ln.y + 2, ln.h - 4);
+            continue;
+          }
           laneByRank[ln.rank] = ln;
+          if (firstRankY == null) firstRankY = ln.y;
+          lastRankBot = ln.y + ln.h;
+
           const rl = perRank[ln.rank] || {};
-          ctx.fillStyle = tk.surface;
-          ctx.fillRect(padL, ln.y, pw, ln.h);
-          ctx.strokeStyle = tk.grid;
-          ctx.strokeRect(padL + 0.5, ln.y + 0.5, pw - 1, ln.h - 1);
+          const util = computeLaneUtilText(rl, "rank", viewLo, viewHi);
+          drawLaneChrome(ln, i, util, ln.sub, p.nvGreen);
 
-          ctx.fillStyle = tk.ink2;
-          ctx.font = `11px ${tk.mono}`;
-          ctx.textAlign = "right";
-          ctx.fillText(ln.label, padL - 10, ln.y + ln.h / 2);
-
-          const hComp = Math.floor((ln.h - 4) * 0.54);
-          const hComm = (ln.h - 4) - hComp - 1;
+          const innerH = ln.h - 4;
+          const hComp = Math.max(6, Math.floor(innerH * 0.58));
+          const hComm = Math.max(4, innerH - hComp - 1);
           const yComp = ln.y + 2;
           const yComm = yComp + hComp + 1;
 
-          drawComputeBlocks(rl.compute, yComp, hComp, hComp >= 14);
-          drawDmaBlocks(rl.d2h, yComp, Math.max(3, Math.floor(hComp * 0.42)), tk.s2, "D2H", false);
-          drawDmaBlocks(rl.h2d, yComp + Math.floor(hComp * 0.56), Math.max(3, Math.floor(hComp * 0.42)), tk.s6, "H2D", false);
-          drawCommBlocks(rl.comm, yComm, hComm, hComm >= 12);
+          // Subtle horizontal micro-divider between Compute and Comm inside rank row
+          ctx.fillStyle = p.grid;
+          ctx.fillRect(padL, yComp + hComp, pw, 1);
+
+          drawComputeBlocks(rl.compute, ln.rank, yComp, hComp, hComp >= 13);
+          // Micro DMA ticks on top/bottom edges of Compute strip
+          drawDmaBlocks(rl.d2h, ln.rank, "d2h", yComp, Math.max(2, Math.floor(hComp * 0.28)), p.dmaD2h, "", false);
+          drawDmaBlocks(rl.h2d, ln.rank, "h2d", yComp + hComp - Math.max(2, Math.floor(hComp * 0.28)), Math.max(2, Math.floor(hComp * 0.28)), p.dmaH2d, "", false);
+          drawCommBlocks(rl.comm, ln.rank, yComm, hComm, hComm >= 12);
         }
 
-        if (showBarriers && lanes.length) {
-          const yTop = lanes[0].y;
-          const yBot = lanes[lanes.length - 1].y + lanes[lanes.length - 1].h;
+        // Delicate Nsight Collective Rendezvous Connectors (thin thread + tiny diamond markers + crisp straggler dot)
+        if (showBarriers && firstRankY != null && lastRankBot != null) {
           ctx.save();
           for (const b of lastDrawnBarriers) {
             const bx = tx(b.t_ms);
-            // Subtle arrival-to-rendezvous wait span highlight on straggler lane
-            const sln = laneByRank[String(b.straggler_rank)];
-            if (b.start_ms != null && b.t_ms > b.start_ms) {
-              const ax = Math.max(padL, tx(b.start_ms));
-              if (bx - ax >= 2) {
-                ctx.fillStyle = hexToRgba(tk.amber, dark ? 0.08 : 0.06);
-                ctx.fillRect(ax, yTop, bx - ax, yBot - yTop);
-              }
-            }
-            ctx.setLineDash([3, 3]);
-            ctx.lineWidth = 1.1;
-            ctx.strokeStyle = tk.amber;
-            ctx.globalAlpha = 0.68;
+            const isSelB = isSamePinned("barrier", b.straggler_rank, b.t_ms, b.t_ms + (b.dur_ms || 0));
+            if (ctx.setLineDash) ctx.setLineDash(isSelB ? [] : [2, 3]);
+            ctx.lineWidth = isSelB ? 1.6 : 1;
+            ctx.strokeStyle = isSelB ? p.nvGreenHi : hexToRgba(p.barrierCol, nsDark ? 0.58 : 0.65);
             ctx.beginPath();
-            ctx.moveTo(bx, yTop);
-            ctx.lineTo(bx, yBot);
+            ctx.moveTo(bx + 0.5, firstRankY);
+            ctx.lineTo(bx + 0.5, lastRankBot);
             ctx.stroke();
 
+            // Crisp small diamond marker at top of rendezvous thread
+            drawDiamond(ctx, bx + 0.5, firstRankY + 3, 3.2, isSelB ? p.nvGreenHi : p.barrierCol, p.bg);
+
+            // Straggler indicator on the straggler rank's Comm strip
+            const sln = laneByRank[String(b.straggler_rank)];
             if (sln) {
-              ctx.globalAlpha = 1;
-              ctx.fillStyle = tk.crimson;
-              ctx.strokeStyle = tk.surface;
-              ctx.lineWidth = 1;
+              const innerH = sln.h - 4;
+              const hComp = Math.max(6, Math.floor(innerH * 0.58));
+              const cy = sln.y + 2 + hComp + 1 + Math.max(2, (innerH - hComp - 1) / 2);
+              ctx.fillStyle = isSelB ? p.nvGreenHi : p.commBody;
+              ctx.strokeStyle = p.bg;
+              ctx.lineWidth = 1.2;
               ctx.beginPath();
-              ctx.arc(bx, sln.y + sln.h / 2, 3.3, 0, Math.PI * 2);
+              ctx.arc(bx + 0.5, cy, 3.0, 0, Math.PI * 2);
               ctx.fill();
               ctx.stroke();
             }
           }
-          ctx.setLineDash([]);
-          ctx.lineWidth = 1.6;
+          // Per-rank sync ticks
+          if (ctx.setLineDash) ctx.setLineDash([]);
+          ctx.lineWidth = 1.4;
           for (const sy of activeSyncs) {
             if (sy.t_ms < viewLo || sy.t_ms > viewHi) continue;
             const sln = laneByRank[String(sy.rank)];
             if (!sln) continue;
             const sx = tx(sy.t_ms);
-            ctx.strokeStyle = tk.crimson;
-            ctx.globalAlpha = 0.88;
+            ctx.strokeStyle = hexToRgba(p.syncCol, 0.85);
             ctx.beginPath();
-            ctx.moveTo(sx, sln.y + 1);
-            ctx.lineTo(sx, sln.y + sln.h - 1);
+            ctx.moveTo(sx + 0.5, sln.y + 1);
+            ctx.lineTo(sx + 0.5, sln.y + sln.h - 1);
             ctx.stroke();
           }
           ctx.restore();
         }
       }
 
-      // Drag-to-zoom selection brush
-      if (dragStart != null && dragCur != null) {
-        const x1 = Math.max(padL, Math.min(dragStart, dragCur));
-        const x2 = Math.min(padL + pw, Math.max(dragStart, dragCur));
-        ctx.fillStyle = tk.accentWash;
-        ctx.fillRect(x1, PAD_T, x2 - x1, totalH - PAD_T - PAD_B);
-        ctx.strokeStyle = tk.accent;
-        ctx.lineWidth = 1.2;
-        ctx.strokeRect(x1, PAD_T, x2 - x1, totalH - PAD_T - PAD_B);
+      // 5. Active Range Measurement Caliper / Drag Overlay (NVIDIA Green #76B900)
+      let calX1 = null, calX2 = null, calDtMs = 0;
+      if (dragStart != null && dragCur != null && Math.abs(dragCur - dragStart) >= 4) {
+        calX1 = Math.max(padL, Math.min(dragStart, dragCur));
+        calX2 = Math.min(padL + pw, Math.max(dragStart, dragCur));
+        calDtMs = ((calX2 - calX1) / pw) * vSpan;
+      } else if (caliper && caliper.hi > viewLo && caliper.lo < viewHi) {
+        calX1 = Math.max(padL, tx(caliper.lo));
+        calX2 = Math.min(padL + pw, tx(caliper.hi));
+        calDtMs = caliper.hi - caliper.lo;
       }
-
-      // Hover crosshair
-      if (hoverX != null && hoverX >= padL && hoverX <= padL + pw) {
+      if (calX1 != null && calX2 != null && calX2 - calX1 >= 2) {
         ctx.save();
-        ctx.strokeStyle = tk.ink;
-        ctx.globalAlpha = 0.55;
-        ctx.lineWidth = 1;
+        ctx.fillStyle = p.nvGreenWash;
+        ctx.fillRect(calX1, RULER_H, calX2 - calX1, totalH - RULER_H - PAD_B);
+        ctx.strokeStyle = p.nvGreen;
+        ctx.lineWidth = 1.4;
         ctx.beginPath();
-        ctx.moveTo(hoverX, PAD_T);
-        ctx.lineTo(hoverX, totalH - PAD_B);
+        ctx.moveTo(calX1 + 0.5, RULER_H);
+        ctx.lineTo(calX1 + 0.5, totalH - PAD_B);
+        ctx.moveTo(calX2 - 0.5, RULER_H);
+        ctx.lineTo(calX2 - 0.5, totalH - PAD_B);
         ctx.stroke();
+
+        // Floating Δt caliper pill centered in ruler
+        const dtTxt = `Δ ${fmtDurAdaptive(calDtMs)}`;
+        ctx.font = `700 9.5px ${tk.mono}`;
+        const pillW = Math.max(54, dtTxt.length * 6.2 + 12);
+        const cx = Math.max(padL + pillW / 2 + 2, Math.min(padL + pw - pillW / 2 - 2, (calX1 + calX2) / 2));
+        ctx.fillStyle = p.nvGreen;
+        ctx.fillRect(cx - pillW / 2, 3, pillW, RULER_H - 6);
+        ctx.fillStyle = "#080c10";
+        ctx.textAlign = "center";
+        ctx.textBaseline = "middle";
+        ctx.fillText(dtTxt, cx, RULER_H / 2);
         ctx.restore();
       }
+
+      // 6. Synchronized Vertical Crosshair + Floating Ruler Timestamp Pill
+      if (hoverX != null && hoverX >= padL && hoverX <= padL + pw) {
+        const hoverT = viewLo + ((hoverX - padL) / pw) * vSpan;
+        ctx.save();
+        ctx.strokeStyle = hexToRgba(p.nvGreen, 0.8);
+        ctx.lineWidth = 1;
+        ctx.beginPath();
+        ctx.moveTo(hoverX + 0.5, RULER_H);
+        ctx.lineTo(hoverX + 0.5, totalH - PAD_B);
+        ctx.stroke();
+
+        // Floating monospace timestamp pill pinned to top ruler
+        const tTxt = fmtCrosshairTime(hoverT, vSpan);
+        ctx.font = `700 9.5px ${tk.mono}`;
+        const pillW = Math.max(58, tTxt.length * 6.2 + 12);
+        const px = Math.max(padL + 2, Math.min(padL + pw - pillW - 2, hoverX - pillW / 2));
+        ctx.fillStyle = p.nvGreen;
+        ctx.fillRect(px, 3, pillW, RULER_H - 7);
+        // Tiny pointer triangle
+        ctx.beginPath();
+        ctx.moveTo(hoverX - 3.5, RULER_H - 4);
+        ctx.lineTo(hoverX + 3.5, RULER_H - 4);
+        ctx.lineTo(hoverX, RULER_H);
+        ctx.closePath();
+        ctx.fill();
+        ctx.fillStyle = "#080c10";
+        ctx.textAlign = "center";
+        ctx.textBaseline = "middle";
+        ctx.fillText(tTxt, px + pillW / 2, (RULER_H - 4) / 2 + 1.5);
+        ctx.restore();
+      }
+
       updateZoomBar();
     }
 
     function findSpan(list, tMs) {
       if (!list) return null;
       for (let i = 0; i < list.length; i++) {
-        if (list[i][0] <= tMs && tMs <= list[i][1]) return list[i];
+        if (Number(list[i][0]) <= tMs && tMs <= Number(list[i][1])) return list[i];
       }
       return null;
     }
@@ -1714,7 +2652,7 @@
       let best = null, bestD = tolMs;
       for (let i = 0; i < list.length; i++) {
         const sy = list[i];
-        if (rankFilter != null && String(sy.rank) !== rankFilter) continue;
+        if (rankFilter != null && String(sy.rank) !== String(rankFilter)) continue;
         const st = Number(sy.t_ms), dur = Math.max(0, Number(sy.dur_ms || 0));
         const d = (tMs >= st && tMs <= st + dur) ? 0 : Math.min(Math.abs(st - tMs), Math.abs(st + dur - tMs));
         if (d <= bestD) { bestD = d; best = sy; }
@@ -1722,27 +2660,171 @@
       return best;
     }
 
+    function hitTestEvent(x, y, pw, padL) {
+      if (x < padL || x > padL + pw) return null;
+      const tMs = viewLo + ((x - padL) / pw) * (viewHi - viewLo);
+      const { slice } = getActiveSlice();
+      const { lanes } = layoutMetrics(slice);
+      const ln = lanes.find((l) => y >= l.y && y <= l.y + l.h);
+      if (!ln) return null;
+      const perRank = (slice && slice.per_rank) || {};
+      const activeSyncs = (slice && slice.syncs && slice.syncs.length) ? slice.syncs : (sw.overview.syncs || []);
+      const rk = mode === "single" ? curRank : ln.rank;
+      const rl = perRank[rk] || {};
+      const p = nsightPalette(nsDark);
+      const tolMs = (6 / Math.max(1, pw)) * (viewHi - viewLo);
+
+      // Sync track click
+      if (ln.id === "sync") {
+        const sy = findNearestSync(activeSyncs, tMs, tolMs, rk);
+        if (sy) {
+          const s = Number(sy.t_ms), e = s + Math.max(0.05, Number(sy.dur_ms || 0));
+          return {
+            kind: "sync", rank: rk, s, e,
+            badge: "SYNC", badgeBg: p.syncCol, badgeFg: "#ffffff",
+            symbol: String(sy.kind || "cudaStreamSynchronize"),
+            nvtx: findNvtxContext(rl, s, e),
+          };
+        }
+      }
+
+      // NVTX track click
+      if (ln.id === "nvtx") {
+        const hit = findSpan(getNvtxList(rl), tMs);
+        if (hit) {
+          return {
+            kind: "nvtx", rank: rk, s: Number(hit[0]), e: Number(hit[1]),
+            badge: "NVTX", badgeBg: "#06b6d4", badgeFg: "#080c10",
+            symbol: String(hit[2] || hit[3] || "NVTX"),
+            nvtx: String(hit[3] || ""),
+          };
+        }
+      }
+
+      // Determine sub-lane in multi-rank mode
+      let targetKind = ln.id;
+      if (ln.id === "rank") {
+        const hComp = Math.max(6, Math.floor((ln.h - 4) * 0.58));
+        targetKind = (y <= ln.y + 2 + hComp) ? "compute" : "comm";
+      }
+
+      if (targetKind === "compute") {
+        const hit = findSpan(rl.compute, tMs);
+        if (hit) {
+          const s = Number(hit[0]), e = Number(hit[1]);
+          const catKey = l1KeyFromLegacy(hit[2]);
+          const sym = resolveSymbol(slice, hit[4], hit[3] || catKey);
+          return {
+            kind: "compute", rank: rk, s, e,
+            badge: (L1_PALETTE[catKey] && L1_PALETTE[catKey].en) || catKey,
+            badgeBg: l1Color(catKey, nsDark),
+            badgeFg: l1LabelInk(catKey, nsDark),
+            symbol: sym,
+            stream: hit[5] != null ? hit[5] : "",
+            mergedCnt: hit[6] != null ? Number(hit[6]) : 1,
+            nvtx: findNvtxContext(rl, s, e),
+          };
+        }
+      }
+      if (targetKind === "comm") {
+        const hit = findSpan(rl.comm, tMs);
+        if (hit) {
+          const s = Number(hit[0]), e = Number(hit[1]);
+          const rv = hit[2] != null ? Math.max(s, Math.min(e, Number(hit[2]))) : s;
+          const sym = resolveSymbol(slice, hit[6], `${hit[4] || "NCCL"} ${hit[3] || "Comm"}`);
+          return {
+            kind: "comm", rank: rk, s, e,
+            badge: hit[5] ? "NCCL · STRAGGLER" : "NCCL",
+            badgeBg: p.commBody, badgeFg: "#ffffff",
+            symbol: sym,
+            pg: String(hit[4] || ""),
+            waitMs: Math.max(0, rv - s),
+            bodyMs: Math.max(0, e - rv),
+            straggler: hit[5] ? rk : null,
+            stream: hit[7] != null ? hit[7] : "",
+            nvtx: findNvtxContext(rl, s, e),
+          };
+        }
+      }
+      if (targetKind === "h2d") {
+        const hit = findSpan(rl.h2d, tMs);
+        if (hit) {
+          const s = Number(hit[0]), e = Number(hit[1]);
+          return {
+            kind: "h2d", rank: rk, s, e,
+            badge: "DMA HtoD", badgeBg: p.dmaH2d, badgeFg: "#080c10",
+            symbol: resolveSymbol(slice, hit[3], hit[2] || "Memcpy HtoD"),
+            stream: hit[4] != null ? hit[4] : "",
+            nvtx: findNvtxContext(rl, s, e),
+          };
+        }
+      }
+      if (targetKind === "d2h") {
+        const hit = findSpan(rl.d2h, tMs);
+        if (hit) {
+          const s = Number(hit[0]), e = Number(hit[1]);
+          return {
+            kind: "d2h", rank: rk, s, e,
+            badge: "DMA DtoH", badgeBg: p.dmaD2h, badgeFg: "#080c10",
+            symbol: resolveSymbol(slice, hit[3], hit[2] || "Memcpy DtoH"),
+            stream: hit[4] != null ? hit[4] : "",
+            nvtx: findNvtxContext(rl, s, e),
+          };
+        }
+      }
+      if (targetKind === "overlap") {
+        const hit = findSpan(rl.overlap, tMs);
+        if (hit && Number(hit[2]) > 0) {
+          const s = Number(hit[0]), e = Number(hit[1]), st = Number(hit[2]);
+          return {
+            kind: "overlap", rank: rk, s, e,
+            badge: "OVERLAP", badgeBg: overlapColor(st, p), badgeFg: (nsDark && st === 2) ? "#080c10" : "#ffffff",
+            symbol: OV_STATE_NAMES[st] || "Overlap",
+            nvtx: findNvtxContext(rl, s, e),
+          };
+        }
+      }
+      if (showBarriers) {
+        const nearB = findNearestBarrier(tMs, tolMs);
+        if (nearB) {
+          return {
+            kind: "barrier", rank: nearB.straggler_rank,
+            s: Number(nearB.t_ms), e: Number(nearB.t_ms) + Math.max(0.05, Number(nearB.dur_ms || 0)),
+            badge: "RENDEZVOUS", badgeBg: p.barrierCol, badgeFg: "#080c10",
+            symbol: `${nearB.pg || "NCCL"} ${nearB.op || "Collective"} Rendezvous`,
+            pg: String(nearB.pg || ""),
+            waitMs: Number(nearB.wait_ms || 0),
+            bodyMs: Number(nearB.dur_ms || 0),
+            straggler: nearB.straggler_rank,
+          };
+        }
+      }
+      return null;
+    }
+
     function handleHover(ev) {
       const { x, y, pw, padL } = clientToCoords(canvas, ev);
       hoverX = x;
       hoverY = y;
-      if (x < padL || x > padL + pw) {
+      if (x < padL || x > padL + pw || y < RULER_H) {
         hideTip();
         draw();
         return;
       }
       const tMs = viewLo + ((x - padL) / pw) * (viewHi - viewLo);
-      const { lanes } = layoutMetrics();
-      const ln = lanes.find((l) => y >= l.y && y <= l.y + l.h);
       const { slice } = getActiveSlice();
+      const { lanes } = layoutMetrics(slice);
+      const ln = lanes.find((l) => y >= l.y && y <= l.y + l.h);
       const perRank = (slice && slice.per_rank) || {};
       const activeSyncs = (slice && slice.syncs && slice.syncs.length) ? slice.syncs : (sw.overview.syncs || []);
 
-      let html = `<b>t = ${tMs.toFixed(2)} ms</b> (${(tMs / 1000).toFixed(4)} s)`;
+      let html = `<b>t = ${fmtCrosshairTime(tMs, viewHi - viewLo)}</b>`;
       const hoveredRank = ln ? (mode === "single" ? curRank : ln.rank) : (mode === "single" ? curRank : null);
       if (ln && hoveredRank != null) {
         const rl = perRank[hoveredRank] || {};
-        html += ` · <b>${esc(ln.label)}</b>`;
+        html += ` · <b>${esc(ln.title)}</b>`;
+        const nvHit = findNvtxContext(rl, tMs, tMs);
+        if (nvHit) html += `<br>NVTX: <b>${esc(nvHit)}</b>`;
         const cHit = findSpan(rl.compute, tMs);
         const cmHit = findSpan(rl.comm, tMs);
         const hHit = findSpan(rl.h2d, tMs);
@@ -1750,28 +2832,31 @@
         const oHit = findSpan(rl.overlap, tMs);
         if (cHit) {
           const dur = Number(cHit[1]) - Number(cHit[0]);
-          html += `<br>Compute: <b>${esc(cHit[3] || cHit[2] || "Compute")}</b> (${esc(cHit[2] || "")}) [${fmtNum(cHit[0], 2)}–${fmtNum(cHit[1], 2)} ms, Δ${fmtNum(dur, 2)}ms]`;
+          const sym = resolveSymbol(slice, cHit[4], cHit[3] || cHit[2] || "Compute");
+          const sTxt = cHit[5] != null ? ` · s${cHit[5]}` : "";
+          const mTxt = cHit[6] && cHit[6] > 1 ? ` (×${cHit[6]})` : "";
+          html += `<br>Compute [${esc(cHit[2] || "")}]: <b>${esc(sym.slice(0, 72))}</b>${esc(mTxt)}<br>${fmtNum(cHit[0], 2)}–${fmtNum(cHit[1], 2)} ms (Δ${fmtDurAdaptive(dur)})${esc(sTxt)}`;
         }
         if (cmHit) {
           const s = Number(cmHit[0]), e = Number(cmHit[1]);
           const rv = cmHit[2] != null ? Math.max(s, Math.min(e, Number(cmHit[2]))) : s;
           const wMs = Math.max(0, rv - s), bMs = Math.max(0, e - rv);
           const part = tMs < rv ? "WAIT (w_p)" : "BODY (c_p)";
-          html += `<br>Comm ${part}: <b>${esc(cmHit[3] || "Comm")}</b> · ${esc(cmHit[4] || "")}<br>wait=${fmtNum(wMs, 2)}ms · body=${fmtNum(bMs, 2)}ms${cmHit[5] ? " · <b>straggler</b>" : ""}`;
+          html += `<br>NCCL ${part}: <b>${esc(cmHit[3] || "Comm")}</b> · ${esc(cmHit[4] || "")}<br>wait=${fmtDurAdaptive(wMs)} · body=${fmtDurAdaptive(bMs)}${cmHit[5] ? " · <b>straggler</b>" : ""}`;
         }
-        if (hHit) html += `<br>DMA H2D: <b>${esc(hHit[2] || "H2D")}</b> [${fmtNum(hHit[0], 2)}–${fmtNum(hHit[1], 2)} ms]`;
-        if (dHit) html += `<br>DMA D2H: <b>${esc(dHit[2] || "D2H")}</b> [${fmtNum(dHit[0], 2)}–${fmtNum(dHit[1], 2)} ms]`;
+        if (hHit) html += `<br>DMA HtoD: <b>${esc(resolveSymbol(slice, hHit[3], hHit[2] || "H2D").slice(0, 56))}</b> (Δ${fmtDurAdaptive(Number(hHit[1]) - Number(hHit[0]))})`;
+        if (dHit) html += `<br>DMA DtoH: <b>${esc(resolveSymbol(slice, dHit[3], dHit[2] || "D2H").slice(0, 56))}</b> (Δ${fmtDurAdaptive(Number(dHit[1]) - Number(dHit[0]))})`;
         if (oHit && oHit[2] > 0) html += `<br>Overlap: <b>${esc(OV_STATE_NAMES[oHit[2]] || "")}</b>`;
       }
       const tolMs = (6 / Math.max(1, pw)) * (viewHi - viewLo);
       if (showBarriers) {
         const nearB = findNearestBarrier(tMs, tolMs);
         if (nearB) {
-          html += `<br><b>Barrier @ ${fmtNum(nearB.t_ms, 2)} ms</b> · ${esc(nearB.pg || "")} ${esc(nearB.op || "")}<br>wait=${fmtNum(nearB.wait_ms, 2)}ms · body=${fmtNum(nearB.dur_ms, 2)}ms · straggler=<b>rank-${esc(nearB.straggler_rank)}</b>`;
+          html += `<br><b>Rendezvous @ ${fmtNum(nearB.t_ms, 2)} ms</b> · ${esc(nearB.pg || "")} ${esc(nearB.op || "")}<br>wait=${fmtDurAdaptive(nearB.wait_ms)} · body=${fmtDurAdaptive(nearB.dur_ms)} · straggler=<b>Rank ${esc(nearB.straggler_rank)}</b>`;
         }
         const nearS = findNearestSync(activeSyncs, tMs, tolMs, hoveredRank);
         if (nearS) {
-          html += `<br><b>Sync @ ${fmtNum(nearS.t_ms, 2)} ms</b> · ${esc(nearS.kind || "Sync")} (dur=${fmtNum(nearS.dur_ms, 2)}ms, rank-${esc(nearS.rank)})`;
+          html += `<br><b>Sync @ ${fmtNum(nearS.t_ms, 2)} ms</b> · ${esc(nearS.kind || "Sync")} (Δ${fmtDurAdaptive(nearS.dur_ms)}, Rank ${esc(nearS.rank)})`;
         }
       }
       showTip(ev, html);
@@ -1789,7 +2874,7 @@
       scheduleLiveFetch();
     }
 
-    // Minimap pointer interaction (drag viewport bracket, resize edges, click/brush to jump)
+    // Minimap pointer interaction
     minimapCanvas.addEventListener("mousemove", (ev) => {
       if (mmDrag) return;
       const { x, pw, padL } = clientToCoords(minimapCanvas, ev);
@@ -1815,7 +2900,6 @@
         mmDrag = { kind: "move", startX: x, lo: viewLo, hi: viewHi };
         minimapCanvas.style.cursor = "grabbing";
       } else {
-        // Click outside bracket -> jump centered there and allow brushing
         const clickMs = ((x - padL) / pw) * spanMs;
         const curW = viewHi - viewLo;
         activePresetKey = "";
@@ -1829,9 +2913,9 @@
     const onWindowMouseMove = (ev) => {
       if (disposed || !canvas.isConnected) { dispose(); return; }
       if (mmDrag != null) {
-        const { x, pw, padL } = clientToCoords(minimapCanvas, ev);
+        const { x, pw } = clientToCoords(minimapCanvas, ev);
         const dt = ((x - mmDrag.startX) / Math.max(1, pw)) * spanMs;
-        const minSpan = Math.max(2.0, spanMs * 0.001);
+        const minSpan = Math.max(1.0, spanMs * 0.0005);
         activePresetKey = "";
         if (mmDrag.kind === "move") {
           clampView(mmDrag.lo + dt, mmDrag.hi + dt);
@@ -1856,11 +2940,12 @@
         draw();
       } else if (dragStart != null) {
         dragCur = Math.max(padL, Math.min(padL + pw, x));
+        if (dragMode === "caliper") renderCaliperBar();
         draw();
       }
     };
 
-    const finishDrag = () => {
+    const finishDrag = (ev) => {
       if (mmDrag != null) {
         mmDrag = null;
         minimapCanvas.style.cursor = "crosshair";
@@ -1877,17 +2962,31 @@
         const pw = Math.max(1, lastCssW - lastPadL - PAD_R);
         const x1 = Math.max(lastPadL, Math.min(dragStart, dragCur));
         const x2 = Math.min(lastPadL + pw, Math.max(dragStart, dragCur));
-        if (x2 - x1 >= 8) {
+        if (x2 - x1 >= 6) {
           const nLo = viewLo + ((x1 - lastPadL) / pw) * (viewHi - viewLo);
           const nHi = viewLo + ((x2 - lastPadL) / pw) * (viewHi - viewLo);
-          activePresetKey = "";
-          clampView(nLo, nHi);
-          syncPhaseHighlight();
-          scheduleLiveFetch();
+          if (dragMode === "zoom") {
+            activePresetKey = "";
+            caliper = null;
+            clampView(nLo, nHi);
+            syncPhaseHighlight();
+            scheduleLiveFetch();
+          } else {
+            // Pin Nsight Range Measurement Caliper!
+            caliper = { lo: nLo, hi: nHi };
+          }
+        } else if (ev && typeof ev.clientX === "number") {
+          // Single click (< 6px): pin clicked event in Nsight Event Inspector!
+          const coords = clientToCoords(canvas, ev);
+          const hit = hitTestEvent(coords.x, coords.y, coords.pw, coords.padL);
+          pinnedEvent = hit;
+          renderInspector();
         }
       }
       dragStart = null;
       dragCur = null;
+      dragMode = null;
+      renderCaliperBar();
       draw();
     };
 
@@ -1923,11 +3022,30 @@
         const pw = Math.max(1, lastCssW - lastPadL - PAD_R);
         const frac = (isHovered && hoverX != null && hoverX >= lastPadL) ? (hoverX - lastPadL) / pw : 0.5;
         zoomAround(1.45, frac);
-      } else if (ev.key === "0" || ev.key === "Escape") {
+      } else if (ev.key === "Escape") {
+        ev.preventDefault();
+        if (caliper || pinnedEvent || lockedCat) {
+          caliper = null;
+          pinnedEvent = null;
+          lockedCat = null;
+          syncL1Chips();
+          renderCaliperBar();
+          renderInspector();
+          draw();
+        } else {
+          activePresetKey = "all";
+          clampView(0, spanMs);
+          syncPhaseHighlight();
+          draw();
+          scheduleLiveFetch();
+        }
+      } else if (ev.key === "0") {
         ev.preventDefault();
         activePresetKey = "all";
+        caliper = null;
         clampView(0, spanMs);
         syncPhaseHighlight();
+        renderCaliperBar();
         draw();
         scheduleLiveFetch();
       }
@@ -1939,19 +3057,20 @@
       handleHover(ev);
     });
     canvas.addEventListener("mousedown", (ev) => {
-      if (ev.button !== 0) return;
+      if (ev.button !== 0 && ev.button !== 1) return;
       ev.preventDefault();
       if (typeof canvas.focus === "function") {
         try { canvas.focus({ preventScroll: true }); } catch (_) { canvas.focus(); }
       }
       const { x, pw, padL } = clientToCoords(canvas, ev);
-      if (ev.shiftKey) {
+      if (ev.shiftKey || ev.button === 1) {
         hideTip();
         panAnchor = { x, lo: viewLo, hi: viewHi };
       } else if (x >= padL && x <= padL + pw) {
         hideTip();
         dragStart = x;
         dragCur = x;
+        dragMode = ev.altKey ? "zoom" : "caliper";
       }
     });
     canvas.addEventListener("mouseleave", () => {
@@ -1963,10 +3082,27 @@
         draw();
       }
     });
-    canvas.addEventListener("dblclick", () => {
+    canvas.addEventListener("dblclick", (ev) => {
+      // Double-clicking inside an active caliper zooms straight to it; otherwise resets to hotspot focus
+      if (caliper) {
+        const { x, pw, padL } = clientToCoords(canvas, ev);
+        const tMs = viewLo + ((x - padL) / pw) * (viewHi - viewLo);
+        if (tMs >= caliper.lo && tMs <= caliper.hi) {
+          activePresetKey = "";
+          clampView(caliper.lo, caliper.hi);
+          caliper = null;
+          syncPhaseHighlight();
+          renderCaliperBar();
+          draw();
+          scheduleLiveFetch();
+          return;
+        }
+      }
+      caliper = null;
       activePresetKey = hasDistinctFocus ? "focus" : "all";
       clampView(hasDistinctFocus ? fw.lo_ms : 0, hasDistinctFocus ? fw.hi_ms : spanMs);
       syncPhaseHighlight();
+      renderCaliperBar();
       draw();
       scheduleLiveFetch();
     });
@@ -1983,6 +3119,7 @@
       btnSingle.classList.add("active");
       btnMulti.classList.remove("active");
       rankWrap.style.display = ranks.length > 1 ? "" : "none";
+      renderCaliperBar();
       draw();
     });
     btnMulti.addEventListener("click", () => {
@@ -1990,16 +3127,39 @@
       btnMulti.classList.add("active");
       btnSingle.classList.remove("active");
       rankWrap.style.display = "none";
+      renderCaliperBar();
       draw();
     });
-    rankSel.addEventListener("change", () => { curRank = rankSel.value; draw(); scheduleLiveFetch(); });
+    btnNsDark.addEventListener("click", () => {
+      nsDark = true;
+      btnNsDark.classList.add("active");
+      btnNsLight.classList.remove("active");
+      canvasWrap.classList.remove("mg-nsight-light");
+      syncL1Chips();
+      renderCaliperBar();
+      renderInspector();
+      draw();
+    });
+    btnNsLight.addEventListener("click", () => {
+      nsDark = false;
+      btnNsLight.classList.add("active");
+      btnNsDark.classList.remove("active");
+      canvasWrap.classList.add("mg-nsight-light");
+      syncL1Chips();
+      renderCaliperBar();
+      renderInspector();
+      draw();
+    });
+    rankSel.addEventListener("change", () => { curRank = rankSel.value; renderCaliperBar(); draw(); scheduleLiveFetch(); });
     barChk.addEventListener("change", () => { showBarriers = barChk.checked; draw(); });
     btnZIn.addEventListener("click", () => zoomAround(0.6, 0.5));
     btnZOut.addEventListener("click", () => zoomAround(1.7, 0.5));
     btnReset.addEventListener("click", () => {
       activePresetKey = "all";
+      caliper = null;
       clampView(0, spanMs);
       syncPhaseHighlight();
+      renderCaliperBar();
       draw();
       scheduleLiveFetch();
     });
@@ -2076,6 +3236,55 @@
     }
     if (typeof registerCleanup === "function") registerCleanup(dispose);
 
+    card._swimApi = {
+      jumpTo(loMs, hiMs, jumpOpts) {
+        const jo = jumpOpts || {};
+        if (jo.mode && (jo.mode === "single" || (jo.mode === "multi" && ranks.length > 1))) {
+          mode = jo.mode;
+          btnSingle.classList.toggle("active", mode === "single");
+          btnMulti.classList.toggle("active", mode === "multi");
+          rankWrap.style.display = (mode === "single" && ranks.length > 1) ? "" : "none";
+        }
+        if (jo.rank != null && ranks.includes(String(jo.rank))) {
+          curRank = String(jo.rank);
+          rankSel.value = curRank;
+        }
+        if (jo.spotlight !== undefined) {
+          lockedCat = jo.spotlight || null;
+          hoverCat = null;
+          syncL1Chips();
+        }
+        if (isFinite(Number(loMs)) && isFinite(Number(hiMs)) && Number(hiMs) > Number(loMs)) {
+          activePresetKey = "";
+          clampView(Number(loMs), Number(hiMs));
+          syncPhaseHighlight();
+          if (jo.caliperLo != null && jo.caliperHi != null && jo.caliperHi > jo.caliperLo) {
+            caliper = { lo: Number(jo.caliperLo), hi: Number(jo.caliperHi) };
+          } else {
+            caliper = null;
+          }
+          renderCaliperBar();
+        }
+        draw();
+        scheduleLiveFetch();
+        if (typeof card.scrollIntoView === "function") {
+          try { card.scrollIntoView({ behavior: "smooth", block: "nearest" }); } catch (_) {}
+        }
+      },
+      spotlight(catKey) {
+        lockedCat = catKey || null;
+        hoverCat = null;
+        syncL1Chips();
+        draw();
+        if (typeof card.scrollIntoView === "function") {
+          try { card.scrollIntoView({ behavior: "smooth", block: "nearest" }); } catch (_) {}
+        }
+      },
+      spanMs,
+      focusWindow: fw,
+    };
+
+    renderInspector();
     if (typeof requestAnimationFrame === "function") {
       rafId = requestAnimationFrame(() => { rafId = null; draw(); });
     } else {
@@ -3293,6 +4502,882 @@
     return wrap;
   }
 
+  // ---------- 8B. Top Actionable Bottleneck Insights Strip ----------
+  function renderInsightsStrip(obs, diag, whatIf, swimApi) {
+    const s = obs.summary || {};
+    const spanMs = Math.max(Number(s.step_span_ms || (obs.critical_path && obs.critical_path.step_span_ms) || 0), 1e-6);
+    const co = obs.comm_overlap || {};
+    const kh = obs.kernel_hotspots || {};
+    const hs = obs.host_submission_stalls || {};
+    const sb = obs.sync_bubbles || {};
+    const ds = obs.device_sync_serialization || {};
+    const dma = obs.dma_window_analysis || {};
+    const mo = obs.module_overlap || {};
+    const wo = mo.wall_overlap || {};
+    const swRaw = obs.overlap_swimlane || {};
+
+    const findings = [];
+
+    // 1. Exposed Comm + Collective Wait w_p & Straggler
+    const commExp = Number(co.total_exposed_comm_ms != null ? co.total_exposed_comm_ms : (wo.comm_only_exposed_ms || 0));
+    const pgRows = Object.values(co.comm_by_pg || {});
+    const kindRows = Object.values(co.comm_by_kind || {});
+    const commList = pgRows.length ? pgRows : kindRows;
+    const totalWait = commList.reduce((acc, r) => acc + Number(r.barrier_wait_per_rank_ms || 0), 0);
+    const totalRawComm = commList.reduce((acc, r) => acc + Number(r.raw_per_rank_ms || 0), 0);
+    const waitShare = totalRawComm > 0 ? (100 * totalWait / totalRawComm) : 0;
+
+    // Locate worst barrier for one-click swimlane jump
+    const allBarriers = [
+      ...((swRaw.focus && Array.isArray(swRaw.focus.barriers)) ? swRaw.focus.barriers : []),
+      ...((swRaw.minimap && Array.isArray(swRaw.minimap.top_barriers)) ? swRaw.minimap.top_barriers : []),
+    ];
+    let worstB = null;
+    for (const b of allBarriers) {
+      if (!b || b.t_ms == null) continue;
+      const sc = Number(b.wait_ms || 0) * 1.5 + Number(b.dur_ms || 0);
+      if (!worstB || sc > (Number(worstB.wait_ms || 0) * 1.5 + Number(worstB.dur_ms || 0))) worstB = b;
+    }
+
+    if (commExp > 1.0 || totalWait > 1.0) {
+      const pctSpan = (100 * commExp) / spanMs;
+      const sev = pctSpan >= 10 || commExp >= 500 ? "crit" : (pctSpan >= 3 ? "high" : "info");
+      let txt = `暴露通信 <b>${fmtMs(commExp, 1)}</b> (${pctSpan.toFixed(1)}% 步长)`;
+      if (totalWait > 0.5) {
+        txt += `，其中集合等待 w_p <b>${fmtMs(totalWait, 1)}</b> (${waitShare.toFixed(0)}% of Comm)`;
+      }
+      if (worstB) {
+        txt += ` · 最大 Barrier 慢卡 <b>Rank ${esc(worstB.straggler_rank)}</b> @ ${fmtNum(worstB.t_ms, 1)} ms`;
+      }
+      findings.push({
+        scoreMs: Math.max(commExp, totalWait),
+        sev,
+        html: txt,
+        onJump: swimApi ? () => {
+          if (worstB) {
+            const bStart = worstB.start_ms != null ? Number(worstB.start_ms) : Math.max(0, Number(worstB.t_ms) - Number(worstB.wait_ms || 0));
+            const bEnd = worstB.end_ms != null ? Number(worstB.end_ms) : (Number(worstB.t_ms) + Number(worstB.dur_ms || 1));
+            const dur = Math.max(2, bEnd - bStart);
+            const pad = Math.max(25, dur * 1.8);
+            swimApi.jumpTo(bStart - pad, bEnd + pad, {
+              mode: "multi",
+              spotlight: Number(worstB.wait_ms || 0) > 0.5 ? "comm_wait" : "comm_body",
+              caliperLo: bStart,
+              caliperHi: bEnd,
+            });
+          } else {
+            swimApi.spotlight("comm_body");
+          }
+        } : null,
+      });
+    }
+
+    // 2. Top Compute/Bottleneck Kernel + Critical Path + 2x Speedup Gain
+    const hotspots = kh.hotspots || [];
+    if (hotspots.length) {
+      const topK = hotspots.find((k) => l1KeyFromLegacy(k.category) !== "comm") || hotspots[0];
+      const pctGpu = Number(topK.pct_of_total_kernel_ms != null ? topK.pct_of_total_kernel_ms : (topK.pct_of_total || 0));
+      const perRk = Number(topK.per_rank_ms || 0);
+      const onCp = Number(topK.on_critical_path_ms || 0);
+      const estSave = 0.5 * Math.min(perRk, onCp > 0 ? onCp : perRk);
+      const shortNm = String(topK.name || "").replace(/\(.*/, "").slice(0, 44);
+      const catKey = l1KeyFromLegacy(topK.category);
+      const sev = pctGpu >= 18 || perRk >= 1000 ? "high" : "info";
+      let txt = `热点算子 <b>${esc(shortNm)}</b> [${esc((L1_PALETTE[catKey] && L1_PALETTE[catKey].en) || topK.category)}] 占 GPU <b>${pctGpu.toFixed(1)}%</b> (${fmtMs(perRk, 1)}/rk`;
+      if (onCp > 0) txt += ` · CP ${fmtMs(onCp, 1)}`;
+      txt += `)，2× 提速预计省 <b>~${fmtMs(estSave, 1)}</b>/步`;
+      findings.push({
+        scoreMs: Math.max(perRk * 0.7, estSave),
+        sev,
+        html: txt,
+        onJump: swimApi ? () => swimApi.spotlight(catKey) : null,
+      });
+    }
+
+    // 3. Biggest Sync / DeviceSync / DMA HoL / Host Stall / Alg.3 Root Cause
+    const stallCands = [];
+    const devSerial = Number(ds.serialized_async_ms || 0);
+    const devBlocking = Number(ds.blocking_sync_count || 0);
+    const dmaExp = Number(co.total_exposed_memcpy_ms || 0);
+    const holMs = Number(dma.hol_blocked_ms || 0);
+    const syncDrain = Number(sb.sync_drain_bubble_ms || 0);
+    const hostStall = Number(hs.host_submission_stall_ms || 0);
+
+    if (devBlocking > 0 && (devSerial > 0.5 || Number(ds.total_device_sync_ms || 0) > 1.0)) {
+      const topEv = (ds.top_sync_events || [])[0];
+      stallCands.push({
+        scoreMs: Math.max(devSerial, Number(ds.total_device_sync_ms || 0)) + dmaExp * 0.3,
+        sev: devSerial > 20 || dmaExp > 100 ? "crit" : "high",
+        html: `检测到 <b>${devBlocking}</b> 次 <b>cudaDeviceSynchronize</b> 阻塞异步流（串行化 <b>${fmtMs(devSerial, 1)}</b> · 暴露 DMA <b>${fmtMs(dmaExp, 1)}</b>）`,
+        onJump: swimApi ? () => {
+          if (topEv && topEv.start_ms != null) {
+            const t = Number(topEv.start_ms);
+            swimApi.jumpTo(t - 80, t + 120, { mode: "single", rank: topEv.rank });
+          } else {
+            swimApi.spotlight("dma");
+          }
+        } : null,
+      });
+    }
+    if (syncDrain > 5.0) {
+      const topB = (sb.top_bubbles || [])[0];
+      const topCause = (sb.by_cpu_op || [])[0];
+      stallCands.push({
+        scoreMs: syncDrain,
+        sev: syncDrain > 200 ? "crit" : "high",
+        html: `Stream-Sync Drain 气泡 <b>${fmtMs(syncDrain, 1)}</b> (${(100 * syncDrain / spanMs).toFixed(1)}% 步长)${topCause ? ` · 主因 <b>${esc(topCause.cpu_op)}</b>` : ""}`,
+        onJump: swimApi && topB && topB.start_ms != null ? () => {
+          const t = Number(topB.start_ms);
+          swimApi.jumpTo(t - 80, t + 120, { mode: "single", rank: topB.rank });
+        } : null,
+      });
+    }
+    if (holMs > 2.0 || dmaExp > 20.0) {
+      const topH = (dma.top_hol_events || [])[0];
+      stallCands.push({
+        scoreMs: Math.max(holMs, dmaExp),
+        sev: holMs > 20 || dmaExp > 200 ? "high" : "info",
+        html: holMs > 2.0
+          ? `DMA 队头阻塞 (HoL) <b>${fmtMs(holMs, 1)}</b> · 暴露 DMA 总计 <b>${fmtMs(dmaExp, 1)}</b>`
+          : `暴露 PCIe DMA <b>${fmtMs(dmaExp, 1)}</b> (${(100 * dmaExp / spanMs).toFixed(1)}% 步长 · 双向重叠 ${fmtNum(dma.bidir_dma_overlap_pct_of_min || 0, 0)}%)`,
+        onJump: swimApi ? () => {
+          if (topH && topH.start_ms != null) {
+            const t = Number(topH.start_ms);
+            swimApi.jumpTo(t - 80, t + 120, { mode: "single", rank: topH.rank, spotlight: "dma" });
+          } else {
+            swimApi.spotlight("dma");
+          }
+        } : null,
+      });
+    }
+    const nRanks = Math.max(1, Array.isArray(s.ranks) ? s.ranks.length : (obs.per_rank_summary ? obs.per_rank_summary.length : 1));
+    const hostStallRaw = Number(hs.host_submission_stall_ms || 0);
+    const hostStallPerRk = (hs.gpu_span_ms && hs.gpu_span_ms > spanMs * 1.5) ? (hostStallRaw / nRanks) : hostStallRaw;
+    const hostStallPct = Number(hs.host_submission_stall_pct_of_span != null ? hs.host_submission_stall_pct_of_span : (hs.host_submission_stall_pct != null ? hs.host_submission_stall_pct : (100 * hostStallPerRk / spanMs)));
+    if (hostStallPerRk > 10.0) {
+      const cpuList = hs.top_cpu_stall_causes || hs.top_cpu_op_causes || [];
+      const topCpu = cpuList[0];
+      const topCpuName = topCpu ? (topCpu.op || topCpu.cpu_op || "") : "";
+      const topCpuMs = topCpu ? ((hs.gpu_span_ms && hs.gpu_span_ms > spanMs * 1.5) ? Number(topCpu.stall_ms || 0) / nRanks : Number(topCpu.stall_ms || 0)) : 0;
+      stallCands.push({
+        scoreMs: hostStallPerRk,
+        sev: hostStallPct >= 8 || hostStallPerRk > 500 ? "crit" : "high",
+        html: `Host 发射空闲 (Launch Stall) <b>${fmtMs(hostStallPerRk, 1)}/rk</b> (${hostStallPct.toFixed(1)}% 步长)${topCpuName ? ` · 主因 <b>${esc(topCpuName)}</b> (${fmtMs(topCpuMs, 1)}/rk)` : ""}`,
+        onJump: null,
+      });
+    }
+    if (diag && Array.isArray(diag.root_causes) && diag.root_causes.length) {
+      const rc = diag.root_causes[0];
+      stallCands.push({
+        scoreMs: Number(rc.evidence_ms || 0) * 1.1,
+        sev: "crit",
+        html: `Alg.3 慢卡根因 <b>${esc(rc.op || rc.node_id)}</b> (Rank ${esc(rc.rank)}) · 证据 <b>${fmtMs(rc.evidence_ms, 1)}</b> (${esc(rc.dominant_signal)})`,
+        onJump: swimApi && rc.start_ms != null ? () => {
+          const t = Number(rc.start_ms);
+          swimApi.jumpTo(t - 80, t + 120, { mode: "multi" });
+        } : null,
+      });
+    }
+
+    stallCands.sort((a, b) => b.scoreMs - a.scoreMs);
+    if (stallCands.length) findings.push(stallCands[0]);
+    if (findings.length < 3 && stallCands.length > 1) findings.push(stallCands[1]);
+
+    findings.sort((a, b) => b.scoreMs - a.scoreMs);
+    const top3 = findings.slice(0, 3);
+    if (!top3.length) return null;
+
+    const card = el("section", { class: "card mg-insights" });
+    card.appendChild(
+      el("div", { class: "head" }, [
+        el("h2", { text: "Top 瓶颈洞察 · Actionable Findings" }),
+        el("span", { class: "grow" }),
+        el("span", { class: "meta", text: `基于 ${fmtMs(spanMs, 1)} 步长自动归因，点击右侧按钮直接定位泳道` }),
+      ])
+    );
+    const list = el("div", { class: "mg-ins-list" });
+    top3.forEach((f, idx) => {
+      const sevLabel = f.sev === "crit" ? "CRIT" : (f.sev === "high" ? "HIGH" : "OPT");
+      const rowChildren = [
+        el("span", { class: "mg-ins-rank", text: `#${idx + 1}` }),
+        el("span", { class: `mg-sev ${f.sev}`, text: sevLabel }),
+        el("span", { class: "mg-ins-txt", html: f.html }),
+      ];
+      if (f.onJump) {
+        const jBtn = el("button", { class: "mg-ins-jump", text: "定位泳道 ↗" });
+        jBtn.addEventListener("click", f.onJump);
+        rowChildren.push(jBtn);
+      }
+      list.appendChild(el("div", { class: "mg-ins-row" }, rowChildren));
+    });
+    card.appendChild(list);
+    return card;
+  }
+
+  // ---------- 8C. Unified 2-Column Analytical Workspace Card ----------
+  function renderAnalyticalWorkspace(obs, payload, whatIf, swimApi) {
+    const mo = obs.module_overlap || {};
+    const wo = mo.wall_overlap || {};
+    const co = obs.comm_overlap || {};
+    const kh = obs.kernel_hotspots || {};
+    const prs = obs.per_rank_summary || [];
+    const ac = (payload && payload.analysis_compat) || {};
+    const spanMs = Math.max(Number(wo.span_ms || (obs.summary && obs.summary.step_span_ms) || ac.total_ms || 0), 1e-6);
+
+    const card = el("section", { class: "card" });
+    const grid = el("div", { class: "mg-workspace" });
+
+    // ==================== LEFT COLUMN: Budget Ribbon + 4-Tab Table ====================
+    const leftCol = el("div", { class: "mg-ws-col" });
+    leftCol.appendChild(
+      el("div", { class: "mg-ws-head" }, [
+        el("h3", { text: "时间预算与多维拆解" }),
+        el("span", { class: "grow" }),
+        el("span", {
+          class: "meta",
+          text: wo.span_ms
+            ? `GPU Busy ${fmtNum(wo.gpu_busy_pct, 1)}% · 并发 ${fmtNum(wo.stream_concurrency_x, 2)}× · 算通重叠 ${fmtNum(wo.comm_overlap_ratio_pct, 1)}%`
+            : `Span ${fmtMs(spanMs, 1)}`,
+        }),
+      ])
+    );
+
+    // Single crisp 14px 100% Wall-Clock Budget Ribbon
+    const segs = wo.span_ms ? [
+      { k: "纯计算", ms: Number(wo.compute_only_ms || 0), pct: Number(wo.compute_only_pct || 0), c: "#3b82f6" },
+      { k: "算∩通重叠", ms: Number(wo.compute_comm_overlap_ms || 0), pct: Number(wo.compute_comm_overlap_pct || 0), c: "#76b900" },
+      { k: "算∩DMA重叠", ms: Number(wo.compute_dma_overlap_ms || 0), pct: Number(wo.compute_dma_overlap_pct || 0), c: "#06b6d4" },
+      { k: "暴露通信", ms: Number(wo.comm_only_exposed_ms || 0), pct: Number(wo.comm_only_exposed_pct || 0), c: "#ef4444" },
+      { k: "暴露DMA", ms: Number(wo.dma_only_exposed_ms || 0), pct: Number(wo.dma_only_exposed_pct || 0), c: "#fb923c" },
+      { k: "GPU 空闲", ms: Number(wo.gpu_idle_ms || 0), pct: Number(wo.gpu_idle_pct || 0), c: "#64748b" },
+    ] : [
+      { k: "计算", ms: Number(ac.compute_only_ms || 0), pct: (100 * Number(ac.compute_only_ms || 0)) / spanMs, c: "#3b82f6" },
+      { k: "暴露通信", ms: Number(ac.comm_exposed_ms || 0), pct: (100 * Number(ac.comm_exposed_ms || 0)) / spanMs, c: "#ef4444" },
+      { k: "暴露DMA", ms: Number(ac.dma_exposed_ms || 0), pct: (100 * Number(ac.dma_exposed_ms || 0)) / spanMs, c: "#fb923c" },
+      { k: "空闲", ms: Number(ac.idle_ms || 0), pct: (100 * Number(ac.idle_ms || 0)) / spanMs, c: "#64748b" },
+    ];
+
+    const ribbon = el("div", { class: "mg-ribbon" });
+    const ribLeg = el("div", { class: "mg-ribbon-leg" });
+    for (const seg of segs) {
+      if (seg.pct > 0.08) {
+        const sEl = el("span", { style: `width:${seg.pct.toFixed(2)}%;background:${seg.c}` });
+        bindTip(sEl, `<b>${esc(seg.k)}</b><br>${fmtMs(seg.ms, 2)} (${seg.pct.toFixed(2)}% of step span)`);
+        ribbon.appendChild(sEl);
+      }
+      if (seg.ms > 0.05 || seg.pct >= 0.5) {
+        ribLeg.appendChild(
+          el("span", { class: "mg-leg-item" }, [
+            el("i", { class: "kdot", style: `background:${seg.c};width:7px;height:7px;margin-right:4px` }),
+            `${seg.k}`,
+            el("b", { text: `${fmtMs(seg.ms, 0)} (${seg.pct.toFixed(1)}%)` }),
+          ])
+        );
+      }
+    }
+    leftCol.append(ribbon, ribLeg);
+
+    // Micro inline % bar helper (subtle 3px bar inside % cell)
+    function pctMicroCell(pctVal, barColor) {
+      const p = Math.max(0, Math.min(100, Number(pctVal || 0)));
+      return el("td", { class: "num" }, [
+        el("div", { class: "mg-micro" }, [
+          el("span", { text: `${p.toFixed(1)}%` }),
+          el("span", { class: "mg-micro-track" }, [
+            el("i", { style: `width:${p.toFixed(1)}%;background:${barColor || "var(--nv-green, #76b900)"}` }),
+          ]),
+        ]),
+      ]);
+    }
+
+    // 4-Tab switcher
+    const tabDefs = [
+      { id: "l1", label: "算子类别 (L1)" },
+      { id: "mod", label: "模块与阶段" },
+      { id: "comm", label: "通信 PG (Wait/Body)" },
+    ];
+    if (prs.length > 1) tabDefs.push({ id: "rank", label: `多卡偏斜 (${prs.length}R)` });
+
+    let activeLeftTab = "l1";
+    let modScopeMode = "module"; // "module" | "scope"
+    const leftTabBar = el("div", { class: "mg-seg-tabs" });
+    const leftTabBtns = {};
+    const leftTabBody = el("div");
+
+    function renderLeftTab() {
+      leftTabBody.innerHTML = "";
+      for (const td of tabDefs) {
+        leftTabBtns[td.id].classList.toggle("active", td.id === activeLeftTab);
+      }
+
+      if (activeLeftTab === "l1") {
+        let rows = [];
+        if (Array.isArray(ac.categories) && ac.categories.length) {
+          rows = ac.categories.map((c) => ({
+            key: l1KeyFromLegacy(c.key),
+            label: c.label_en ? `${c.label_en} · ${c.label_zh || ""}`.replace(/ · $/, "") : c.key,
+            ms: Number(c.total_ms || 0),
+            pctGpu: Number(c.pct_of_gpu || 0),
+            pctSpan: Number(c.pct_of_span || 0),
+            count: Number(c.count || 0),
+          }));
+        } else {
+          const map = {};
+          let tot = 0;
+          for (const k of (kh.hotspots || [])) {
+            const lk = l1KeyFromLegacy(k.category);
+            if (!map[lk]) map[lk] = { key: lk, ms: 0, count: 0 };
+            map[lk].ms += Number(k.per_rank_ms || 0);
+            map[lk].count += Number(k.count || 0);
+            tot += Number(k.per_rank_ms || 0);
+          }
+          rows = Object.values(map).map((r) => ({
+            key: r.key,
+            label: L1_PALETTE[r.key] ? `${L1_PALETTE[r.key].en} · ${L1_PALETTE[r.key].zh}` : r.key,
+            ms: r.ms,
+            pctGpu: tot > 0 ? (100 * r.ms / tot) : 0,
+            pctSpan: (100 * r.ms) / spanMs,
+            count: r.count,
+          }));
+        }
+        rows.sort((a, b) => b.ms - a.ms);
+        const tbl = el("table", { class: swimApi ? "pick" : "" });
+        tbl.appendChild(
+          el("thead", null, [
+            el("tr", null, [
+              el("th", { text: "L1 类别 (点击高亮泳道)" }),
+              el("th", { class: "num", text: "耗时 ms/rk" }),
+              el("th", { class: "num", text: "GPU 占比" }),
+              el("th", { class: "num", text: "步长占比" }),
+              el("th", { class: "num", text: "Calls" }),
+            ]),
+          ])
+        );
+        const tb = el("tbody");
+        for (const r of rows) {
+          const col = l1Color(r.key, false);
+          const tr = el("tr", { title: swimApi ? `点击在泳道中高亮 ${r.label}` : r.label }, [
+            el("td", { class: "txt" }, [el("i", { class: "kdot", style: `background:${col}` }), r.label]),
+            el("td", { class: "num", style: "font-weight:600", text: fmtNum(r.ms, 1) }),
+            pctMicroCell(r.pctGpu, col),
+            el("td", { class: "num", text: `${r.pctSpan.toFixed(1)}%` }),
+            el("td", { class: "num", text: r.count.toLocaleString() }),
+          ]);
+          if (swimApi) {
+            tr.addEventListener("click", () => swimApi.spotlight(r.key === "comm" ? "comm_body" : r.key));
+          }
+          tb.appendChild(tr);
+        }
+        tbl.appendChild(tb);
+        leftTabBody.appendChild(el("div", { class: "mg-ws-tbl" }, [tbl]));
+      } else if (activeLeftTab === "mod") {
+        const phases = mo.phase_breakdown || [];
+        const mods = mo.module_breakdown || [];
+        const scopes = mo.cpu_scope_breakdown || [];
+        if (phases.length) {
+          const strip = el("div", { class: "mg-phase-strip", style: "margin-bottom:7px" });
+          for (const ph of phases) {
+            strip.appendChild(
+              el("span", { class: "mg-phase-pill" }, [
+                `${ph.phase}:`,
+                el("b", { text: `${fmtMs(ph.per_rank_ms, 0)} (${fmtNum(ph.pct_of_gpu, 1)}%)` }),
+              ])
+            );
+          }
+          leftTabBody.appendChild(strip);
+        }
+        if (mods.length && scopes.length) {
+          const swWrap = el("div", { class: "btns", style: "margin-bottom:6px" });
+          const bM = el("button", { class: modScopeMode === "module" ? "primary" : "", style: "font-size:11px;padding:1px 7px", text: "按功能模块" });
+          const bS = el("button", { class: modScopeMode === "scope" ? "primary" : "", style: "font-size:11px;padding:1px 7px", text: "按 Autograd Scope" });
+          bM.addEventListener("click", () => { modScopeMode = "module"; renderLeftTab(); });
+          bS.addEventListener("click", () => { modScopeMode = "scope"; renderLeftTab(); });
+          swWrap.append(bM, bS);
+          leftTabBody.appendChild(swWrap);
+        }
+        const rows = (modScopeMode === "module" && mods.length) ? mods : scopes;
+        const kField = (modScopeMode === "module" && mods.length) ? "module" : "scope";
+        if (!rows.length) {
+          leftTabBody.appendChild(el("div", { class: "empty", text: "当前 trace 无模块/阶段归因数据。" }));
+        } else {
+          const tbl = el("table");
+          tbl.appendChild(
+            el("thead", null, [
+              el("tr", null, [
+                el("th", { text: kField === "module" ? "功能模块" : "PyTorch Scope" }),
+                el("th", { class: "num", text: "总耗时" }),
+                el("th", { class: "num", text: "占比%" }),
+                el("th", { class: "num", text: "计算" }),
+                el("th", { class: "num", text: "通信" }),
+                el("th", { class: "num", text: "DMA" }),
+              ]),
+            ])
+          );
+          const tb = el("tbody");
+          for (const r of rows.slice(0, 30)) {
+            tb.appendChild(
+              el("tr", null, [
+                el("td", { class: "knm", title: r[kField], text: r[kField] }),
+                el("td", { class: "num", style: "font-weight:600", text: fmtNum(r.per_rank_ms, 1) }),
+                pctMicroCell(r.pct_of_gpu, "#3b82f6"),
+                el("td", { class: "num", text: fmtNum(r.compute_ms, 1) }),
+                el("td", { class: "num", style: Number(r.comm_ms || 0) > 50 ? "color:var(--crimson)" : "", text: fmtNum(r.comm_ms, 1) }),
+                el("td", { class: "num", style: Number(r.dma_ms || 0) > 50 ? "color:var(--warn)" : "", text: fmtNum(r.dma_ms, 1) }),
+              ])
+            );
+          }
+          tbl.appendChild(tb);
+          leftTabBody.appendChild(el("div", { class: "mg-ws-tbl" }, [tbl]));
+        }
+      } else if (activeLeftTab === "comm") {
+        const srcMap = Object.keys(co.comm_by_pg || {}).length ? co.comm_by_pg : (Object.keys(co.comm_by_op || {}).length ? co.comm_by_op : (co.comm_by_kind || {}));
+        const commRows = Object.entries(srcMap).map(([nm, d]) => {
+          const raw = Number(d.raw_per_rank_ms || 0);
+          const wait = Number(d.barrier_wait_per_rank_ms || 0);
+          const body = Number(d.comm_body_per_rank_ms != null ? d.comm_body_per_rank_ms : Math.max(0, raw - wait));
+          const exp = Number(d.exposed_per_rank_ms || 0);
+          return {
+            name: nm,
+            calls: Number(d.count || 0),
+            wait,
+            body,
+            waitPct: raw > 0 ? (100 * wait / raw) : 0,
+            exp,
+            covPct: Number(d.coverage_pct || 0),
+          };
+        }).sort((a, b) => (b.exp + b.wait) - (a.exp + a.wait));
+
+        const dmaRows = Object.entries(co.memcpy_by_kind || {}).map(([nm, d]) => ({
+          name: nm,
+          calls: Number(d.count || 0),
+          wait: 0,
+          body: Number(d.total_per_rank_ms || 0),
+          waitPct: 0,
+          exp: Number(d.exposed_per_rank_ms || 0),
+          covPct: Number(d.coverage_pct || 0),
+          isDma: true,
+        }));
+        const allC = [...commRows, ...dmaRows];
+        if (!allC.length) {
+          leftTabBody.appendChild(el("div", { class: "empty", text: "无集合通信 / Memcpy 事件。" }));
+        } else {
+          const tbl = el("table");
+          tbl.appendChild(
+            el("thead", null, [
+              el("tr", null, [
+                el("th", { text: "Process Group / Memcpy" }),
+                el("th", { class: "num", text: "Calls" }),
+                el("th", { class: "num", text: "Wait w_p" }),
+                el("th", { class: "num", text: "Body c_p" }),
+                el("th", { class: "num", text: "Wait%" }),
+                el("th", { class: "num", text: "Exposed" }),
+                el("th", { class: "num", text: "Cov%" }),
+              ]),
+            ])
+          );
+          const tb = el("tbody");
+          for (const r of allC) {
+            tb.appendChild(
+              el("tr", null, [
+                el("td", { class: "knm", title: r.name, text: r.name }),
+                el("td", { class: "num", text: r.calls.toLocaleString() }),
+                el("td", { class: "num", style: r.wait > 50 ? "color:var(--warn);font-weight:600" : "", text: r.isDma ? "—" : fmtNum(r.wait, 1) }),
+                el("td", { class: "num", text: fmtNum(r.body, 1) }),
+                r.isDma ? el("td", { class: "num", text: "—" }) : pctMicroCell(r.waitPct, "#f59e0b"),
+                el("td", { class: "num", style: r.exp > 50 ? "color:var(--crimson);font-weight:600" : "", text: fmtNum(r.exp, 1) }),
+                el("td", { class: "num", text: `${r.covPct.toFixed(1)}%` }),
+              ])
+            );
+          }
+          tbl.appendChild(tb);
+          leftTabBody.appendChild(el("div", { class: "mg-ws-tbl" }, [tbl]));
+        }
+      } else if (activeLeftTab === "rank") {
+        const busys = prs.map((r) => Number(r.busy_ms || 0)).sort((a, b) => a - b);
+        const medBusy = busys.length ? busys[Math.floor(busys.length / 2)] : 0;
+        const tbl = el("table");
+        tbl.appendChild(
+          el("thead", null, [
+            el("tr", null, [
+              el("th", { text: "Rank" }),
+              el("th", { class: "num", text: "Active ms" }),
+              el("th", { class: "num", text: "Busy%" }),
+              el("th", { class: "num", text: "Wait w_p" }),
+              el("th", { class: "num", text: "Comm Body" }),
+              el("th", { class: "num", text: "Δ vs Med" }),
+            ]),
+          ])
+        );
+        const tb = el("tbody");
+        for (const r of prs) {
+          const delta = Number(r.busy_ms || 0) - medBusy;
+          const isHot = Math.abs(delta) > Math.max(5, medBusy * 0.03);
+          tb.appendChild(
+            el("tr", null, [
+              el("td", { style: "font-weight:600", text: `Rank ${r.rank}` }),
+              el("td", { class: "num", text: fmtNum(r.busy_ms, 1) }),
+              pctMicroCell(r.busy_pct, "#76b900"),
+              el("td", { class: "num", style: Number(r.barrier_wait_ms || 0) > 50 ? "color:var(--warn)" : "", text: fmtNum(r.barrier_wait_ms, 1) }),
+              el("td", { class: "num", text: fmtNum(r.comm_body_ms, 1) }),
+              el("td", { class: "num", style: isHot ? (delta > 0 ? "color:var(--crimson);font-weight:600" : "color:var(--accent)") : "color:var(--ink-3)", text: fmtSigned(delta, " ms", 1) }),
+            ])
+          );
+        }
+        tbl.appendChild(tb);
+        leftTabBody.appendChild(el("div", { class: "mg-ws-tbl" }, [tbl]));
+      }
+    }
+
+    for (const td of tabDefs) {
+      const b = el("button", { class: td.id === activeLeftTab ? "active" : "", text: td.label });
+      b.addEventListener("click", () => { activeLeftTab = td.id; renderLeftTab(); });
+      leftTabBar.appendChild(b);
+      leftTabBtns[td.id] = b;
+    }
+    leftCol.append(leftTabBar, leftTabBody);
+    renderLeftTab();
+
+    // ==================== RIGHT COLUMN: Unified Sortable Bottleneck Kernel Table ====================
+    const rightCol = el("div", { class: "mg-ws-col" });
+    const hotspots = (kh.hotspots || []).map((k) => {
+      const pctGpu = Number(k.pct_of_total_kernel_ms != null ? k.pct_of_total_kernel_ms : (k.pct_of_total || 0));
+      const perRk = Number(k.per_rank_ms || 0);
+      const onCp = Number(k.on_critical_path_ms || 0);
+      const est2x = 0.5 * Math.min(perRk, onCp > 0 ? onCp : perRk);
+      return { ...k, _pctGpu: pctGpu, _est2x: est2x, _l1: l1KeyFromLegacy(k.category) };
+    });
+
+    let sortKey = "per_rank_ms";
+    let sortDir = -1;
+    let searchTxt = "";
+    let showQuad = false;
+    let selectedKernel = null;
+
+    const searchIn = el("input", { type: "search", class: "mg-ws-search", placeholder: "筛选 Kernel / 类别..." });
+    const btnQuad = el("button", { style: "font-size:11px;padding:2px 8px", text: "四象限图", title: "可选展开 Kernel 耗时×偏斜散点图" });
+    rightCol.appendChild(
+      el("div", { class: "mg-ws-head" }, [
+        el("h3", { text: `Top 瓶颈算子与收益评估 (${hotspots.length}/${kh.unique_kernels || hotspots.length})` }),
+        el("span", { class: "grow" }),
+        searchIn,
+        btnQuad,
+      ])
+    );
+
+    const quadWrap = el("div", { hidden: "" });
+    const kDetailStrip = el("div", { class: "mg-kdetail", style: "margin-top:0;padding:7px 10px", hidden: "" });
+    const kTblHost = el("div", { class: "mg-ws-tbl" });
+    rightCol.append(quadWrap, kDetailStrip, kTblHost);
+
+    function renderSelectedKernelDetail() {
+      if (!selectedKernel) {
+        kDetailStrip.hidden = true;
+        return;
+      }
+      const k = selectedKernel;
+      kDetailStrip.hidden = false;
+      kDetailStrip.innerHTML = "";
+      const col = l1Color(k._l1, false);
+      const btnSp = swimApi ? el("button", { class: "mg-ins-jump", text: "泳道高亮同类 ↗" }) : null;
+      if (btnSp) btnSp.addEventListener("click", () => swimApi.spotlight(k._l1 === "comm" ? "comm_body" : k._l1));
+      const btnX = el("button", { class: "ghost", style: "padding:0 5px", text: "×" });
+      btnX.addEventListener("click", () => { selectedKernel = null; renderKernelTable(); });
+      kDetailStrip.append(
+        el("div", { class: "mg-kd-top" }, [
+          el("i", { class: "kdot", style: `background:${col}` }),
+          el("b", { class: "trunc", style: "font-family:var(--mono);font-size:11.5px;user-select:all", title: k.name, text: k.name }),
+          btnSp,
+          btnX,
+        ]),
+        el("div", { class: "mg-kd-bot" }, [
+          el("span", {
+            class: "meta",
+            text: `p50=${fmtNum(k.p50_us, 0)}us · p95=${fmtNum(k.p95_us, 0)}us · max=${fmtNum(k.max_us, 0)}us · CV=${fmtNum(k.cv, 2)} · Skew=${fmtNum(k.rank_skew_ratio, 2)}× · Cnt=${Number(k.count || 0).toLocaleString()}`,
+          }),
+        ])
+      );
+    }
+
+    function renderKernelTable() {
+      renderSelectedKernelDetail();
+      kTblHost.innerHTML = "";
+      if (!hotspots.length) {
+        kTblHost.appendChild(el("div", { class: "empty", text: "无 Kernel 热点数据。" }));
+        return;
+      }
+      const q = searchTxt.trim().toLowerCase();
+      const filtered = q
+        ? hotspots.filter((k) => String(k.name || "").toLowerCase().includes(q) || String(k.category || "").toLowerCase().includes(q) || k._l1.includes(q))
+        : [...hotspots];
+      filtered.sort((a, b) => sortDir * (Number(a[sortKey] || 0) - Number(b[sortKey] || 0)));
+
+      const arrow = (key) => sortKey === key ? (sortDir < 0 ? " ▼" : " ▲") : "";
+      const mkTh = (label, key, cls) => {
+        const th = el("th", { class: cls || "", "data-sort": key, text: label + arrow(key) });
+        th.addEventListener("click", () => {
+          if (sortKey === key) sortDir = -sortDir;
+          else { sortKey = key; sortDir = -1; }
+          renderKernelTable();
+        });
+        return th;
+      };
+
+      const tbl = el("table", { class: "pick" });
+      tbl.appendChild(
+        el("thead", null, [
+          el("tr", null, [
+            el("th", { text: "Kernel" }),
+            el("th", { text: "L1" }),
+            mkTh("ms/rk", "per_rank_ms", "num"),
+            mkTh("GPU%", "_pctGpu", "num"),
+            mkTh("CP ms", "on_critical_path_ms", "num"),
+            mkTh("Skew", "rank_skew_ratio", "num"),
+            mkTh("2×省ms", "_est2x", "num"),
+          ]),
+        ])
+      );
+      const tb = el("tbody");
+      for (const k of filtered.slice(0, 40)) {
+        const col = l1Color(k._l1, false);
+        const l1Short = (L1_PALETTE[k._l1] && L1_PALETTE[k._l1].en) || k._l1;
+        const tr = el("tr", { class: selectedKernel && selectedKernel.name === k.name ? "on" : "" }, [
+          el("td", { class: "knm", title: k.name }, [
+            el("i", { class: "kdot", style: `background:${col}` }),
+            k.name,
+          ]),
+          el("td", { class: "kcat", text: l1Short }),
+          el("td", { class: "num", style: "font-weight:600", text: fmtNum(k.per_rank_ms, 1) }),
+          pctMicroCell(k._pctGpu, col),
+          el("td", { class: "num", text: fmtNum(k.on_critical_path_ms, 1) }),
+          el("td", { class: "num", style: Number(k.rank_skew_ratio || 1) > 1.15 ? "color:var(--warn);font-weight:600" : "", text: `${fmtNum(k.rank_skew_ratio || 1, 2)}×` }),
+          el("td", { class: "num", style: "color:var(--nv-green-dark, #5b9400);font-weight:600", text: `-${fmtNum(k._est2x, 1)}` }),
+        ]);
+        tr.addEventListener("click", () => {
+          selectedKernel = (selectedKernel && selectedKernel.name === k.name) ? null : k;
+          renderKernelTable();
+        });
+        tb.appendChild(tr);
+      }
+      tbl.appendChild(tb);
+      kTblHost.appendChild(tbl);
+    }
+
+    btnQuad.addEventListener("click", () => {
+      showQuad = !showQuad;
+      btnQuad.classList.toggle("primary", showQuad);
+      quadWrap.hidden = !showQuad;
+      if (showQuad && !quadWrap.children.length) {
+        const qCard = renderKernelQuadrant(obs);
+        // Extract only the SVG scatter from renderKernelQuadrant so there's no duplicate table
+        const svgHost = qCard && qCard.querySelector && qCard.querySelector(".mg-svg-host");
+        if (svgHost) quadWrap.appendChild(svgHost);
+      }
+    });
+    searchIn.addEventListener("input", () => { searchTxt = searchIn.value; renderKernelTable(); });
+    renderKernelTable();
+
+    grid.append(leftCol, rightCol);
+    card.appendChild(grid);
+    return card;
+  }
+
+  // ---------- 8D. Collapsed Drawer 1: Causal Critical Path, Alg.3 Root Causes & Sync/DMA Serialization ----------
+  function renderDeepDiagnosticsDrawer(obs, diag) {
+    const cp = obs.critical_path || {};
+    const hs = obs.host_submission_stalls || {};
+    const sb = obs.sync_bubbles || {};
+    const ds = obs.device_sync_serialization || {};
+    const dma = obs.dma_window_analysis || {};
+    const s = obs.summary || {};
+    const spanMs = Math.max(Number(s.step_span_ms || cp.step_span_ms || 0), 1e-6);
+
+    const wrap = el("div", { class: "mg-diag-grid" });
+
+    // Box 1: Critical Path Op-Kind Share Table
+    const cpBox = el("div", { class: "mg-diag-box" });
+    cpBox.appendChild(
+      el("h4", null, [
+        el("span", { text: "Critical Path |P| 构成" }),
+        el("span", { class: "meta", text: `|P|=${fmtMs(cp.path_length_ms, 1)} · Gap+Skew=${fmtMs(cp.gap_and_skew_ms, 1)}` }),
+      ])
+    );
+    const kindEntries = Object.entries(cp.kind_shares || {}).sort((a, b) => Number(b[1].total_ms || 0) - Number(a[1].total_ms || 0));
+    const cpTbl = el("table");
+    cpTbl.appendChild(el("thead", null, [el("tr", null, [el("th", { text: "Kind" }), el("th", { class: "num", text: "CP ms" }), el("th", { class: "num", text: "Share%" }), el("th", { class: "num", text: "Ops" })])]));
+    const cpTb = el("tbody");
+    for (const [k, v] of kindEntries.slice(0, 12)) {
+      cpTb.appendChild(el("tr", null, [
+        el("td", { text: k }),
+        el("td", { class: "num", style: "font-weight:600", text: fmtNum(v.total_ms, 1) }),
+        el("td", { class: "num", text: `${fmtNum(v.share_pct, 1)}%` }),
+        el("td", { class: "num", text: String(v.count || 0) }),
+      ]));
+    }
+    if (Number(cp.gap_and_skew_ms || 0) > 0) {
+      cpTb.appendChild(el("tr", { class: "pale" }, [
+        el("td", { text: "Gap + Cross-Rank Skew" }),
+        el("td", { class: "num", text: fmtNum(cp.gap_and_skew_ms, 1) }),
+        el("td", { class: "num", text: `${((100 * Number(cp.gap_and_skew_ms || 0)) / spanMs).toFixed(1)}%` }),
+        el("td", { class: "num", text: "—" }),
+      ]));
+    }
+    cpTbl.appendChild(cpTb);
+    cpBox.appendChild(el("div", { class: "scroll", style: "max-height:220px" }, [cpTbl]));
+    wrap.appendChild(cpBox);
+
+    // Box 2: Alg.3 Straggler Root Causes
+    const rcBox = el("div", { class: "mg-diag-box" });
+    const roots = (diag && Array.isArray(diag.root_causes)) ? diag.root_causes.slice(0, 15) : [];
+    rcBox.appendChild(
+      el("h4", null, [
+        el("span", { text: "慢卡因果回溯 (Alg. 3)" }),
+        el("span", { class: "meta", text: diag ? `roots=${diag.root_cause_count || 0} · blocking=${diag.blocking_count || 0}` : "未运行" }),
+      ])
+    );
+    if (roots.length) {
+      const rcTbl = el("table");
+      rcTbl.appendChild(el("thead", null, [el("tr", null, [el("th", { text: "Op" }), el("th", { class: "num", text: "Rk" }), el("th", { class: "num", text: "Start" }), el("th", { class: "num", text: "Evid ms" }), el("th", { text: "Signal" })])]));
+      const rcTb = el("tbody");
+      for (const rc of roots) {
+        rcTb.appendChild(el("tr", null, [
+          el("td", { class: "knm", title: rc.node_id, text: rc.op || rc.node_id }),
+          el("td", { class: "num", text: String(rc.rank) }),
+          el("td", { class: "num", text: rc.start_ms != null ? fmtNum(rc.start_ms, 1) : "—" }),
+          el("td", { class: "num", style: "color:var(--crimson);font-weight:600", text: fmtNum(rc.evidence_ms, 1) }),
+          el("td", { text: rc.dominant_signal || "" }),
+        ]));
+      }
+      rcTbl.appendChild(rcTb);
+      rcBox.appendChild(el("div", { class: "scroll", style: "max-height:220px" }, [rcTbl]));
+    } else {
+      rcBox.appendChild(el("div", { class: "hint", text: "未检测到超过阈值的跨卡阻塞根因节点。" }));
+    }
+    wrap.appendChild(rcBox);
+
+    // Box 3: Host Submission Stalls (CPU-Op)
+    const hsBox = el("div", { class: "mg-diag-box" });
+    const nRanksDiag = Math.max(1, Array.isArray(s.ranks) ? s.ranks.length : 1);
+    const hsSumAcrossRanks = Boolean(hs.gpu_span_ms && hs.gpu_span_ms > spanMs * 1.5);
+    const hsPerRk = hsSumAcrossRanks ? (Number(hs.host_submission_stall_ms || 0) / nRanksDiag) : Number(hs.host_submission_stall_ms || 0);
+    const hsPct = hs.host_submission_stall_pct_of_span != null ? hs.host_submission_stall_pct_of_span : hs.host_submission_stall_pct;
+    const cpuCauses = (hs.top_cpu_stall_causes || hs.top_cpu_op_causes || []).slice(0, 10);
+    hsBox.appendChild(
+      el("h4", null, [
+        el("span", { text: "Host Launch Stall (CPU-Op)" }),
+        el("span", { class: "meta", text: hs.applicable ? `stall=${fmtMs(hsPerRk, 1)}/rk (${fmtNum(hsPct, 1)}%)` : "n/a" }),
+      ])
+    );
+    if (cpuCauses.length) {
+      const hTbl = el("table");
+      hTbl.appendChild(el("thead", null, [el("tr", null, [el("th", { text: "CPU Op" }), el("th", { class: "num", text: "Stall ms/rk" }), el("th", { class: "num", text: "Max ms" }), el("th", { class: "num", text: "Cnt" })])]));
+      const hTb = el("tbody");
+      for (const c of cpuCauses) {
+        const cName = c.op || c.cpu_op || "";
+        const cMs = hsSumAcrossRanks ? (Number(c.stall_ms || 0) / nRanksDiag) : Number(c.stall_ms || 0);
+        const cMax = c.max_ms != null ? c.max_ms : c.max_stall_ms;
+        hTb.appendChild(el("tr", null, [
+          el("td", { class: "knm", title: cName, text: cName }),
+          el("td", { class: "num", style: "font-weight:600", text: fmtNum(cMs, 1) }),
+          el("td", { class: "num", text: fmtNum(cMax, 1) }),
+          el("td", { class: "num", text: String(c.count || 0) }),
+        ]));
+      }
+      hTbl.appendChild(hTb);
+      hsBox.appendChild(el("div", { class: "scroll", style: "max-height:200px" }, [hTbl]));
+    } else {
+      hsBox.appendChild(el("div", { class: "hint", text: "无显著 Host 发射停顿。" }));
+    }
+    wrap.appendChild(hsBox);
+
+    // Box 4: Stream-Sync, cudaDeviceSynchronize & DMA HoL Serialization
+    const syBox = el("div", { class: "mg-diag-box" });
+    const syCauses = (sb.by_cpu_op || []).slice(0, 8);
+    syBox.appendChild(
+      el("h4", null, [
+        el("span", { text: "Sync 序列化与 DMA HoL 阻塞" }),
+        el("span", { class: "meta", text: `drain=${fmtMs(sb.sync_drain_bubble_ms, 1)} · HoL=${fmtMs(dma.hol_blocked_ms, 1)}` }),
+      ])
+    );
+    const kvItems = [];
+    if (ds.applicable) {
+      kvItems.push(`cudaDeviceSynchronize: ${ds.blocking_sync_count || 0}/${ds.total_sync_count || 0} blocking (${fmtMs(ds.total_device_sync_ms, 1)}), serialized async=${fmtMs(ds.serialized_async_ms, 1)}`);
+    }
+    if (dma.applicable) {
+      kvItems.push(`DMA HoL blocked=${fmtMs(dma.hol_blocked_ms, 1)} · bidir overlap=${fmtNum(dma.bidir_dma_overlap_pct_of_min || 0, 1)}%`);
+    }
+    if (kvItems.length) {
+      syBox.appendChild(el("div", { class: "meta", style: "margin-bottom:6px;line-height:1.55", text: kvItems.join("  |  ") }));
+    }
+    if (syCauses.length) {
+      const sTbl = el("table");
+      sTbl.appendChild(el("thead", null, [el("tr", null, [el("th", { text: "Sync CPU Op" }), el("th", { class: "num", text: "Drain ms" }), el("th", { class: "num", text: "Direct ms" }), el("th", { class: "num", text: "Cnt" })])]));
+      const sTb = el("tbody");
+      for (const c of syCauses) {
+        sTb.appendChild(el("tr", null, [
+          el("td", { class: "knm", title: c.cpu_op, text: c.cpu_op }),
+          el("td", { class: "num", style: "font-weight:600", text: fmtNum(c.drain_bubble_ms, 1) }),
+          el("td", { class: "num", text: fmtNum(c.bubble_ms, 1) }),
+          el("td", { class: "num", text: String(c.count || 0) }),
+        ]));
+      }
+      sTbl.appendChild(sTb);
+      syBox.appendChild(el("div", { class: "scroll", style: "max-height:180px" }, [sTbl]));
+    } else if (!kvItems.length) {
+      syBox.appendChild(el("div", { class: "hint", text: "未检测到显著 Sync / DMA HoL 阻塞。" }));
+    }
+    wrap.appendChild(syBox);
+
+    const card = el("section", { class: "card" }, [wrap]);
+    return wrapFold(
+      "因果关键路径、慢卡回溯 (Alg. 3) 与 Sync / DMA 阻塞明细",
+      `|P|=${fmtMs(cp.path_length_ms, 1)} · roots=${diag ? (diag.root_cause_count || 0) : 0} · devSync=${fmtMs(ds.serialized_async_ms, 1)}`,
+      card,
+      false
+    );
+  }
+
+  // ---------- 8E. Collapsed Drawer 2: Compact What-If Simulation Table (Zero Bar Walls) ----------
+  function renderWhatIfTableDrawer(whatIfRows, whatIfMeta, sourceInfo) {
+    const inner = el("section", { class: "card" });
+    if (!whatIfRows || !whatIfRows.length) {
+      const reason = (whatIfMeta && whatIfMeta.skipped_reason) || "未运行 What-If 预设仿真。";
+      const src = (sourceInfo && sourceInfo.path) || "<trace_dir>";
+      inner.appendChild(
+        el("div", { class: "meta", html: `${esc(reason)} · CLI: <code>profiler_rsi mgraph report "${esc(src)}" --what-if-presets -o report.html</code>` })
+      );
+    } else {
+      const tbl = el("table");
+      tbl.appendChild(el("thead", null, [el("tr", null, [
+        el("th", { text: "Preset" }),
+        el("th", { text: "Transform" }),
+        el("th", { class: "num", text: "Saved ms" }),
+        el("th", { class: "num", text: "Δ%" }),
+        el("th", { class: "num", text: "Est. MFU" }),
+        el("th", { class: "num", text: "Drift%" }),
+      ])]));
+      const tb = el("tbody");
+      for (const r of whatIfRows) {
+        const saved = Number(r.saved_ms || 0);
+        tb.appendChild(el("tr", null, [
+          el("td", { class: "txt", style: "font-weight:600", text: r.label }),
+          el("td", { class: "knm", text: r.transform || "" }),
+          el("td", { class: "num", style: saved > 0 ? "color:var(--nv-green-dark, #5b9400);font-weight:600" : "", text: r.ok ? fmtSigned(-saved, " ms", 1) : "err" }),
+          el("td", { class: "num", text: r.ok ? fmtSigned(r.delta_pct, "%", 2) : "—" }),
+          el("td", { class: "num", text: r.ok ? fmtSigned(r.estimated_mfu_relative_gain_pct, "%", 2) : "—" }),
+          el("td", { class: "num", text: r.ok && r.self_consistency_drift_pct != null ? `${fmtNum(r.self_consistency_drift_pct, 4)}%` : "—" }),
+        ]));
+      }
+      tbl.appendChild(tb);
+      inner.appendChild(el("div", { class: "scroll", style: "max-height:260px" }, [tbl]));
+    }
+    return wrapFold(
+      "What-If 仿真收益排行 (Alg. 4 保间隙重放)",
+      whatIfRows && whatIfRows.length ? `${whatIfRows.length} presets · top=${fmtSigned(-(whatIfRows[0].saved_ms || 0), "ms", 1)}` : "按需运行",
+      inner,
+      false
+    );
+  }
+
   // ---------- Main Entrypoint ----------
   function renderReport(container, payload, opts) {
     cleanup(container);
@@ -3324,71 +5409,30 @@
     if (cmp) {
       container.appendChild(renderCompareSection(cmp));
     }
+
+    // Build Nsight Swimlane first so Insights Strip & Workspace can bind jump/spotlight controls
     const swimCard = renderOverlapSwimlaneCard(obs, src, registerCleanup, options);
+    const swimApi = (swimCard && swimCard._swimApi) || null;
+
+    // 1. Top Actionable Bottleneck Insights Strip (above Swimlane)
+    const insightsCard = renderInsightsStrip(obs, diag, whatIf, swimApi);
+    if (insightsCard) container.appendChild(insightsCard);
+
+    // 2. NVIDIA Nsight Systems Interactive Swimlane
     if (swimCard) container.appendChild(swimCard);
-    const ovCard = renderWallOverlapCard(obs);
-    if (ovCard) container.appendChild(ovCard);
-    const modCard = renderModulePhaseCard(obs);
-    if (modCard) container.appendChild(modCard);
 
-    // Compact EDF-style collapsible panels for deeper passes
-    const co = obs.comm_overlap || {};
-    const kh = obs.kernel_hotspots || {};
-    const cp = obs.critical_path || {};
-    const hs = obs.host_submission_stalls || {};
+    // 3. ONE Unified 2-Column Analytical Workspace Card (zero redundant histograms!)
+    const wsCard = renderAnalyticalWorkspace(obs, payload, whatIf, swimApi);
+    if (wsCard) container.appendChild(wsCard);
 
-    const commFold = wrapFold(
-      "多卡集合通信 (Wait vs Body) & DMA 重叠明细",
-      `exposed_comm=${fmtMs(co.total_exposed_comm_ms, 1)} · exposed_dma=${fmtMs(co.total_exposed_memcpy_ms, 1)}`,
-      renderCommBreakdown(obs),
-      true
-    );
-    if (commFold) container.appendChild(commFold);
+    // 4. Collapsed Bottom Diagnostic Drawer(s) — pure compact tables
+    const diagDrawer = renderDeepDiagnosticsDrawer(obs, diag);
+    if (diagDrawer) container.appendChild(diagDrawer);
 
-    const kernFold = wrapFold(
-      `Kernel 热点 × 关键路径 × 偏斜四象限 (${(kh.hotspots || []).length}/${kh.unique_kernels || 0})`,
-      `on_cp=${fmtMs(kh.total_on_critical_path_ms, 1)}`,
-      renderKernelQuadrant(obs),
-      true
-    );
-    if (kernFold) container.appendChild(kernFold);
-
-    const anatFold = wrapFold(
-      "关键路径构成 & Host/Sync Idle 因果归因",
-      `|P|=${fmtMs(cp.path_length_ms, 1)} · host_stall=${fmtMs(hs.host_submission_stall_ms, 1)}`,
-      renderStepAnatomy(obs),
-      false
-    );
-    if (anatFold) container.appendChild(anatFold);
-
-    const tempFold = wrapFold(
-      "250-Bin 宏观时间密度带 & 异常锚点",
-      `span=${fmtMs((obs.timeline_buckets || {}).span_ms, 1)}`,
-      renderTemporalStrip(obs, diag, src),
-      false
-    );
-    if (tempFold) container.appendChild(tempFold);
-
-    const diagCard = renderDiagnosePanel(diag);
-    if (diagCard) {
-      container.appendChild(
-        wrapFold(
-          "慢节点根因回溯 & 2×2 故障定位 (Alg. 3)",
-          `blocking=${diag.blocking_count || 0} · root_causes=${diag.root_cause_count || 0}`,
-          diagCard,
-          (diag.root_cause_count || 0) > 0
-        )
-      );
+    if (whatIf.length > 0 || options.standalone) {
+      const wiDrawer = renderWhatIfTableDrawer(whatIf, whatIfMeta, src);
+      if (wiDrawer) container.appendChild(wiDrawer);
     }
-
-    container.appendChild(
-      wrapFold(
-        "What-If 仿真收益排行 (Alg. 4 保间隙重放)",
-        whatIf.length ? `${whatIf.length} presets · top=${fmtSigned(-(whatIf[0].saved_ms || 0), "ms", 1)}` : "按需运行",
-        renderWhatIfPanel(whatIf, whatIfMeta, src),
-        whatIf.length > 0
-      )
-    );
   }
 
   global.MGraphCharts = {

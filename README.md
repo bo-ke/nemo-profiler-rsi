@@ -77,6 +77,11 @@ with tracker.step(step):
 profiler_rsi ingest <trace|dir> [--summary-only] [--cache-dir DIR] [--force]
 profiler_rsi analyze --all <trace|dir>                                  # 等价于统一 ingest
 
+# Agent-RSI 自动化性能调优四命令闭环（纯 stdlib，<=8KB token 预算，<50ms 窗口钻取，stdout 纯 JSON）
+profiler_rsi brief <trace|dir> [--json | --md] [--top 6] [--max-chars 8000] [--ingest]
+profiler_rsi query <trace|dir> [--window LO HI] [--rank R] [--lane compute|comm|h2d|d2h|sync|nvtx|all] [--op REGEX] [--summary] [--json | --md]
+profiler_rsi diff <base> <cand> [--json | --md] [--gate-pct 0.80] [--cache-dir DIR]
+
 # 确定性无头分析（统一底层引擎与 8+1 分类词表，纯 stdlib）
 profiler_rsi analyze overlap|kernels|streams|attribute <trace.sqlite> [--window LO HI]
 profiler_rsi report <chrome_trace.json[.gz]> [--top 30]
@@ -92,6 +97,8 @@ profiler_rsi mgraph export-trace <trace|dir> -o overlay.json.gz [--diagnose --wi
 # 统一交互工作台（需安装 optional extra: uv pip install -e 'third_party/nemo-profiler-rsi[view]'）
 profiler_rsi view --dir <trace_root> [--manifest <ladder.json>] [--host 0.0.0.0 --port 8351]
 ```
+
+> **Agent-RSI 规范与闭环手册**：详见 [docs/AGENT_RSI.md](docs/AGENT_RSI.md)（含 `ingest -> brief -> query -> diff` 闭环、退出码契约 `0/2/3`、`rsi.{brief,query,diff}.v1` JSON Schema 与防幻觉护栏）。
 
 `python -m profiler_rsi.{analyze,view,report,mgraph.cli}` 全部保持向后兼容。
 

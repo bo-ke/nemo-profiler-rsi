@@ -10,70 +10,70 @@ from __future__ import annotations
 import re
 from typing import Any
 
-# Canonical 8+1 L1 categories matching Cauldron light/dark design tokens (Contract A).
+# Canonical 8+1 L1 categories matching NVIDIA Nsight semantic palette (Contract A).
 L1_CATEGORIES: list[dict[str, str]] = [
     {
         "key": "attn",
         "label_en": "Attention",
         "label_zh": "注意力",
         "color_light": "#1d5fa7",
-        "color_dark": "#60a5fa",
+        "color_dark": "#3b82f6",
     },
     {
         "key": "comm",
         "label_en": "Communication",
         "label_zh": "集合通信",
-        "color_light": "#c23333",
-        "color_dark": "#f06565",
+        "color_light": "#dc2626",
+        "color_dark": "#ef4444",
     },
     {
         "key": "gemm",
         "label_en": "GEMM / FP8",
         "label_zh": "GEMM / 线性",
-        "color_light": "#0d7a5f",
-        "color_dark": "#22c58b",
+        "color_light": "#5b9400",
+        "color_dark": "#76b900",
     },
     {
         "key": "gdn",
         "label_en": "GDN / FLA",
         "label_zh": "GDN / 线性注意力",
-        "color_light": "#0f766e",
-        "color_dark": "#2dd4bf",
+        "color_light": "#0e7490",
+        "color_dark": "#06b6d4",
     },
     {
         "key": "moe",
         "label_en": "MoE",
         "label_zh": "MoE 路由/专家",
         "color_light": "#7c3aed",
-        "color_dark": "#a78bfa",
+        "color_dark": "#a855f7",
     },
     {
         "key": "norm",
         "label_en": "Norm",
         "label_zh": "归一化",
         "color_light": "#b45309",
-        "color_dark": "#f59e0b",
+        "color_dark": "#eab308",
     },
     {
         "key": "elementwise",
         "label_en": "Elementwise",
         "label_zh": "逐元素/访存",
-        "color_light": "#4b5563",
-        "color_dark": "#9ca3af",
+        "color_light": "#475569",
+        "color_dark": "#64748b",
     },
     {
         "key": "dma",
         "label_en": "DMA / Memcpy",
         "label_zh": "DMA 拷贝",
-        "color_light": "#0369a1",
+        "color_light": "#0284c7",
         "color_dark": "#38bdf8",
     },
     {
         "key": "other",
         "label_en": "Other",
         "label_zh": "其它",
-        "color_light": "#9ca3af",
-        "color_dark": "#64748b",
+        "color_light": "#94a3b8",
+        "color_dark": "#475569",
     },
 ]
 
@@ -199,11 +199,20 @@ def classify_kernel_detailed(name: str, cat: str = "") -> tuple[str, str, bool, 
             "chunk_dhu",
             "chunk_dqkwg",
             "chunk_bwd",
+            "chunk_fwd_kernel",
+            "chunk_bwd_kernel",
+            "chunk_local_cumsum",
             "gdn",
             "fla_",
             "wy_repr",
+            "prepare_wy",
+            "recompute_w_u",
             "l2norm",
             "solve_tril",
+            "merge_16x16_to_64x64",
+            "_conv_silu_project",
+            "causal_conv1d",
+            "fused_recurrent",
         )
     ):
         return "GDN/FLA", "gdn", False, False, None
@@ -230,7 +239,24 @@ def classify_kernel_detailed(name: str, cat: str = "") -> tuple[str, str, bool, 
     if any(k in low for k in ("cross_entropy", "xentropy")):
         return "CrossEntropy", "other", False, False, None
 
-    if any(k in low for k in ("layernorm", "rmsnorm", "rms_norm", "layer_norm", "_norm_", "norm", "rsqrt", "mean_mul_pow")):
+    if any(
+        k in low
+        for k in (
+            "layernorm",
+            "rmsnorm",
+            "rms_norm",
+            "layer_norm",
+            "_norm_",
+            "norm",
+            "rsqrt",
+            "mean_mul_pow",
+            "_gr_inject",
+            "_gr_mix",
+            "fusedgr",
+            "gatedresidual",
+            "gated_residual",
+        )
+    ):
         return "Norm", "norm", False, False, None
 
     if any(
@@ -399,16 +425,46 @@ def short_kernel_label(name: str, category: str = "", op_name: str = "") -> str:
         return "FlashAttn"
 
     # GDN / FLA
-    if any(k in low for k in ("gated_delta", "gdn", "fla_", "chunk_h", "chunk_o", "chunk_dhu", "chunk_dqkwg", "wy_repr", "solve_tril")):
+    if any(
+        k in low
+        for k in (
+            "gated_delta",
+            "gdn",
+            "fla_",
+            "chunk_h",
+            "chunk_o",
+            "chunk_dhu",
+            "chunk_dqkwg",
+            "chunk_fwd_kernel",
+            "chunk_bwd_kernel",
+            "chunk_local_cumsum",
+            "wy_repr",
+            "prepare_wy",
+            "recompute_w_u",
+            "solve_tril",
+            "merge_16x16_to_64x64",
+            "_conv_silu_project",
+            "causal_conv1d",
+            "fused_recurrent",
+        )
+    ):
+        if "_conv_silu_project" in low:
+            return "GDN_conv_silu"
+        if "causal_conv1d" in low:
+            return "GDN_conv1d_bwd" if "bwd" in low else "GDN_conv1d"
+        if "recompute_w_u" in low:
+            return "GDN_recomp_wu"
+        if "merge_16x16_to_64x64" in low:
+            return "GDN_inv_merge"
         if "dqkwg" in low:
             return "GDN_bwd_dqkwg"
         if "dhu" in low:
             return "GDN_bwd_dhu"
         if "chunk_h" in low:
             return "GDN_fwd_h"
-        if "chunk_o" in low:
+        if "chunk_o" in low or "chunk_fwd_kernel_o" in low:
             return "GDN_fwd_o"
-        if "wy_repr" in low:
+        if "wy_repr" in low or "prepare_wy" in low:
             return "GDN_wy"
         if "solve_tril" in low:
             return "GDN_tril"
@@ -445,11 +501,15 @@ def short_kernel_label(name: str, category: str = "", op_name: str = "") -> str:
         return "FP8_cast"
 
     # Norm / Loss / Optimizer
+    if "_gr_inject" in low:
+        return "GR_inject_bwd" if "bwd" in low else "GR_inject_fwd"
+    if "_gr_mix" in low:
+        return "GR_mix_bwd" if "bwd" in low else "GR_mix_fwd"
     if "rmsnorm" in low or "rms_norm" in low:
         return "RMSNorm"
     if "layernorm" in low or "layer_norm" in low:
         return "LayerNorm"
-    if "fusedgr" in low or "gatedresidual" in low:
+    if "fusedgr" in low or "gatedresidual" in low or "gated_residual" in low:
         return "GatedResidual"
     if "cross_entropy" in low or "xentropy" in low:
         return "CrossEntropy"

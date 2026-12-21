@@ -3255,10 +3255,12 @@ def overlap_swimlane(
             barriers_v2_all.append((score, b_dict, b_v1))
 
     # Collect per-rank compute / dma blocks (relative to lo_us)
-    r_comp_v2: dict[int, list[tuple[float, float, str, str]]] = defaultdict(list)
+    r_comp_v2: dict[int, list[tuple[float, float, str, str, str, str]]] = defaultdict(list)
     r_comp_raw: dict[int, list[tuple[float, float]]] = defaultdict(list)
-    r_h2d_v2: dict[int, list[tuple[float, float, str]]] = defaultdict(list)
-    r_d2h_v2: dict[int, list[tuple[float, float, str]]] = defaultdict(list)
+    r_h2d_v2: dict[int, list[tuple[float, float, str, str, str]]] = defaultdict(list)
+    r_d2h_v2: dict[int, list[tuple[float, float, str, str, str]]] = defaultdict(list)
+    r_h2d_raw: dict[int, list[tuple[float, float]]] = defaultdict(list)
+    r_d2h_raw: dict[int, list[tuple[float, float]]] = defaultdict(list)
     r_dma_raw: dict[int, list[tuple[float, float]]] = defaultdict(list)
     # Compact v1 mirrors
     cat_v1_list = ["QSA/Attn", "GEMM/FP8", "GDN/FLA", "MoE", "Norm", "Elementwise/Mem", "CrossEntropy", "Other"]
@@ -3277,19 +3279,22 @@ def overlap_swimlane(
                 continue
             s_rel, e_rel = cs - lo_us, ce - lo_us
             lbl = taxonomy.short_kernel_label(k.name, k.category)
+            st_str = str(k.stream or "")
             if k.is_memcpy:
                 r_dma_raw[k.rank].append((s_rel, e_rel))
                 if k.memcpy_dir == "HtoD":
-                    r_h2d_v2[k.rank].append((s_rel, e_rel, lbl))
+                    r_h2d_v2[k.rank].append((s_rel, e_rel, lbl, k.name, st_str))
+                    r_h2d_raw[k.rank].append((s_rel, e_rel))
                     r_h2d_v1[k.rank].append((s_rel, e_rel))
                 elif k.memcpy_dir == "DtoH":
-                    r_d2h_v2[k.rank].append((s_rel, e_rel, lbl))
+                    r_d2h_v2[k.rank].append((s_rel, e_rel, lbl, k.name, st_str))
+                    r_d2h_raw[k.rank].append((s_rel, e_rel))
                     r_d2h_v1[k.rank].append((s_rel, e_rel))
             else:
                 cat_l1 = taxonomy.l1_from_category(k.category)
                 if cat_l1 == "other" and k.category in ("", "Other"):
                     cat_l1 = taxonomy.classify_kernel_l1(k.name)
-                r_comp_v2[k.rank].append((s_rel, e_rel, cat_l1, lbl))
+                r_comp_v2[k.rank].append((s_rel, e_rel, cat_l1, lbl, k.name, st_str))
                 r_comp_raw[k.rank].append((s_rel, e_rel))
                 r_comp_v1[k.rank].append((s_rel, e_rel, cat_v1_idx.get(k.category, cat_v1_idx["Other"])))
     else:
@@ -3304,25 +3309,28 @@ def overlap_swimlane(
                 continue
             s_rel, e_rel = cs - lo_us, ce - lo_us
             lbl = taxonomy.short_kernel_label(n.op, n.kind, n.op)
+            st_str = str(n.stream or "")
             if n.meta.get("is_memcpy"):
                 r_dma_raw[n.rank].append((s_rel, e_rel))
                 mdir = n.meta.get("memcpy_dir")
                 if mdir == "HtoD":
-                    r_h2d_v2[n.rank].append((s_rel, e_rel, lbl))
+                    r_h2d_v2[n.rank].append((s_rel, e_rel, lbl, n.op, st_str))
+                    r_h2d_raw[n.rank].append((s_rel, e_rel))
                     r_h2d_v1[n.rank].append((s_rel, e_rel))
                 elif mdir == "DtoH":
-                    r_d2h_v2[n.rank].append((s_rel, e_rel, lbl))
+                    r_d2h_v2[n.rank].append((s_rel, e_rel, lbl, n.op, st_str))
+                    r_d2h_raw[n.rank].append((s_rel, e_rel))
                     r_d2h_v1[n.rank].append((s_rel, e_rel))
             else:
                 cat_l1 = taxonomy.l1_from_category(n.kind)
                 if cat_l1 == "other":
                     cat_l1 = taxonomy.classify_kernel_l1(n.op)
-                r_comp_v2[n.rank].append((s_rel, e_rel, cat_l1, lbl))
+                r_comp_v2[n.rank].append((s_rel, e_rel, cat_l1, lbl, n.op, st_str))
                 r_comp_raw[n.rank].append((s_rel, e_rel))
                 r_comp_v1[n.rank].append((s_rel, e_rel, cat_v1_idx.get(n.kind, cat_v1_idx["Other"])))
 
-    # Collect per-rank comm blocks (exact rendezvous_us, PG, straggler)
-    r_comm_v2: dict[int, list[tuple[float, float, float, str, str, int]]] = defaultdict(list)
+    # Collect per-rank comm blocks (exact rendezvous_us, PG, straggler, raw name & stream)
+    r_comm_v2: dict[int, list[tuple[float, float, float, str, str, int, str, str]]] = defaultdict(list)
     r_comm_raw: dict[int, list[tuple[float, float]]] = defaultdict(list)
     r_cwait_v1: dict[int, list[tuple[float, float, int]]] = defaultdict(list)
     r_cbody_v1: dict[int, list[tuple[float, float, int]]] = defaultdict(list)
@@ -3343,10 +3351,12 @@ def overlap_swimlane(
         crv = max(cs, min(ce, rv))
         pg = str(n.meta.get("pg_label") or n.comm_scope or n.meta.get("pg_domain") or n.op or "Comm")
         op_name = str(n.meta.get("nccl_op") or n.op or "Comm")
+        raw_comm_name = str(n.meta.get("kernel_name") or n.op or op_name)
+        st_str = str(n.stream or "")
         pidx = _pg_idx(pg)
         is_strag = 1 if n.node_id in straggler_nids else 0
         s_rel, e_rel, rv_rel = cs - lo_us, ce - lo_us, crv - lo_us
-        r_comm_v2[n.rank].append((s_rel, e_rel, rv_rel, op_name, pg, is_strag))
+        r_comm_v2[n.rank].append((s_rel, e_rel, rv_rel, op_name, pg, is_strag, raw_comm_name, st_str))
         r_comm_raw[n.rank].append((s_rel, e_rel))
         if rv > ns + 1e-6:
             ws, we = max(ns, lo_us), min(rv, hi_us)
@@ -3395,8 +3405,13 @@ def overlap_swimlane(
             }
         )
 
-    # Contiguous deduplicated phase bookmarks (rank 0 / first rank with phases)
+    # Contiguous deduplicated phase bookmarks & hierarchical NVTX/module ranges
     raw_phases = _tindex._extract_contiguous_phases(inst, lo_us, hi_us, ranks)
+    raw_nvtx = _tindex._extract_nvtx_spans(inst, lo_us, hi_us, ranks, phase_rows=raw_phases)
+    nvtx_by_rank: dict[int, list[tuple[float, float, str, str, int]]] = defaultdict(list)
+    for nr, ns_rel, ne_rel, nlbl, nph, ndepth in raw_nvtx:
+        nvtx_by_rank[nr].append((ns_rel, ne_rel, nlbl, nph, ndepth))
+
     phase_bookmarks: list[dict[str, Any]] = []
     first_phase_rank = raw_phases[0][0] if raw_phases else None
     if first_phase_rank is not None:
@@ -3416,7 +3431,7 @@ def overlap_swimlane(
             )
     phase_bookmarks = phase_bookmarks[:16]
 
-    # Minimap density strips (180 bins averaged across ranks) + auto focus_window selection
+    # Minimap density strips (180 bins averaged across ranks)
     n_mbins = 180
     m_bin_us = span_us / n_mbins
     m_comp = [0.0] * n_mbins
@@ -3429,6 +3444,8 @@ def overlap_swimlane(
     merged_comp_by_r: dict[int, list[tuple[float, float]]] = {}
     merged_comm_by_r: dict[int, list[tuple[float, float]]] = {}
     merged_dma_by_r: dict[int, list[tuple[float, float]]] = {}
+    merged_all_by_r: dict[int, list[tuple[float, float]]] = {}
+    merged_exp_by_r: dict[int, list[tuple[float, float]]] = {}
     for r in ranks:
         mc = _merge_intervals(r_comp_raw.get(r, []))
         mn = _merge_intervals(r_comm_raw.get(r, []))
@@ -3438,6 +3455,8 @@ def overlap_swimlane(
         merged_comp_by_r[r] = mc
         merged_comm_by_r[r] = mn
         merged_dma_by_r[r] = md
+        merged_all_by_r[r] = ma
+        merged_exp_by_r[r] = m_exp
         bc = _accumulate_merged_to_bins(mc, 0.0, m_bin_us, n_mbins)
         bn = _accumulate_merged_to_bins(mn, 0.0, m_bin_us, n_mbins)
         bd = _accumulate_merged_to_bins(md, 0.0, m_bin_us, n_mbins)
@@ -3450,85 +3469,193 @@ def overlap_swimlane(
             m_idle[i] += max(0.0, 1.0 - ba[i]) / div_r
             m_exp_comm[i] += be[i] / div_r
 
-    # Auto-select ~1000ms focus_window maximizing min(comp, comm) + exposed_comm (full step if <=1500ms)
-    if span_ms <= 1500.0:
+    # Nsight-crisp auto focus_window (~200-350ms, trimmed of dead air, preferring annotated phase + overlap)
+    if span_ms <= 400.0:
         focus_lo_ms = 0.0
         focus_hi_ms = span_ms
         focus_reason = "full_step"
     else:
-        target_ms = 1000.0
-        w_bins = max(1, min(n_mbins, int(round(target_ms / max(m_bin_us / 1e3, 1e-6)))))
-        bin_scores = [
-            min(m_comp[i], m_comm[i]) + m_exp_comm[i] + 0.05 * (m_comp[i] + m_dma[i])
-            for i in range(n_mbins)
-        ]
-        cur_sum = sum(bin_scores[:w_bins])
-        best_sum = cur_sum
-        best_i = 0
-        for i in range(1, n_mbins - w_bins + 1):
-            cur_sum += bin_scores[i + w_bins - 1] - bin_scores[i - 1]
-            if cur_sum > best_sum:
-                best_sum = cur_sum
-                best_i = i
-        focus_lo_ms = round((best_i * m_bin_us) / 1e3, 2)
-        focus_hi_ms = round(min(span_ms, ((best_i + w_bins) * m_bin_us) / 1e3), 2)
-        has_comm = any(x > 0.0 for x in m_comm)
-        focus_reason = "peak_overlap_and_exposed_comm" if has_comm else "peak_activity"
+        n_fbins = min(1200, max(180, int(round(span_ms / 10.0))))
+        f_bin_us = span_us / n_fbins
+        f_bin_ms = f_bin_us / 1e3
+        f_comp = [0.0] * n_fbins
+        f_comm = [0.0] * n_fbins
+        f_dma = [0.0] * n_fbins
+        f_active = [0.0] * n_fbins
+        f_exp_comm = [0.0] * n_fbins
+        for r in ranks:
+            bc = _accumulate_merged_to_bins(merged_comp_by_r[r], 0.0, f_bin_us, n_fbins)
+            bn = _accumulate_merged_to_bins(merged_comm_by_r[r], 0.0, f_bin_us, n_fbins)
+            bd = _accumulate_merged_to_bins(merged_dma_by_r[r], 0.0, f_bin_us, n_fbins)
+            ba = _accumulate_merged_to_bins(merged_all_by_r[r], 0.0, f_bin_us, n_fbins)
+            be = _accumulate_merged_to_bins(merged_exp_by_r[r], 0.0, f_bin_us, n_fbins)
+            for i in range(n_fbins):
+                f_comp[i] += bc[i] / div_r
+                f_comm[i] += bn[i] / div_r
+                f_dma[i] += bd[i] / div_r
+                f_active[i] += ba[i] / div_r
+                f_exp_comm[i] += be[i] / div_r
+
+        active_bins = [i for i, a in enumerate(f_active) if a >= 0.02]
+        if active_bins:
+            env_lo_ms = active_bins[0] * f_bin_ms
+            env_hi_ms = min(span_ms, (active_bins[-1] + 1) * f_bin_ms)
+            env_span_ms = env_hi_ms - env_lo_ms
+        else:
+            env_lo_ms, env_hi_ms, env_span_ms = 0.0, span_ms, span_ms
+
+        if 0.0 < env_span_ms <= 420.0:
+            # Tightly frame compact active core (eliminates empty leading/trailing whitespace)
+            pad_ms = min(10.0, max(3.0, env_span_ms * 0.025))
+            focus_lo_ms = round(max(0.0, env_lo_ms - pad_ms), 2)
+            focus_hi_ms = round(min(span_ms, env_hi_ms + pad_ms), 2)
+            focus_reason = "active_core"
+        else:
+            # Mark annotated phase bins so we prefer Forward/Backward/Optimizer over unannotated warmup
+            f_in_phase = [False] * n_fbins
+            for bm in phase_bookmarks:
+                b0 = max(0, min(n_fbins - 1, int(bm["start_ms"] / max(f_bin_ms, 1e-6))))
+                b1 = max(0, min(n_fbins - 1, int(bm["end_ms"] / max(f_bin_ms, 1e-6))))
+                for bi in range(b0, b1 + 1):
+                    f_in_phase[bi] = True
+
+            bin_scores = []
+            for i in range(n_fbins):
+                sc = (
+                    min(f_comp[i], f_comm[i]) * 1.4
+                    + f_exp_comm[i] * 1.2
+                    + 0.15 * f_comp[i]
+                    + 0.08 * f_dma[i]
+                )
+                if f_active[i] < 0.05:
+                    sc -= 0.45
+                if f_in_phase[i] and f_active[i] >= 0.15:
+                    sc += 0.35
+                bin_scores.append(sc)
+
+            def _best_window(width_ms: float) -> tuple[int, int]:
+                wb = max(1, min(n_fbins, int(round(width_ms / max(f_bin_ms, 1e-6)))))
+                csum = sum(bin_scores[:wb])
+                bsum = csum
+                bi = 0
+                for idx in range(1, n_fbins - wb + 1):
+                    csum += bin_scores[idx + wb - 1] - bin_scores[idx - 1]
+                    if csum > bsum:
+                        bsum = csum
+                        bi = idx
+                return bi, bi + wb
+
+            # Probe ~260ms peak region to adapt window width to kernel density (~100-180 crisp kernels)
+            p_lo_i, p_hi_i = _best_window(260.0)
+            p_lo_us = p_lo_i * f_bin_us
+            p_hi_us = p_hi_i * f_bin_us
+            focal_r = ranks[0]
+            probe_kcnt = sum(
+                1 for s, e, _c, _l, _rn, _st in r_comp_v2.get(focal_r, []) if e > p_lo_us and s < p_hi_us
+            )
+            probe_ms = max(1.0, (p_hi_us - p_lo_us) / 1e3)
+            k_per_ms = probe_kcnt / probe_ms
+            if k_per_ms > 0.0:
+                target_ms = max(200.0, min(350.0, 140.0 / k_per_ms))
+            else:
+                target_ms = 280.0
+
+            b_lo_i, b_hi_i = _best_window(target_ms)
+            # Trim purely-idle leading/trailing bins inside the chosen focus window
+            while b_lo_i + 1 < b_hi_i and f_active[b_lo_i] < 0.02:
+                b_lo_i += 1
+            while b_hi_i - 1 > b_lo_i and f_active[b_hi_i - 1] < 0.02:
+                b_hi_i -= 1
+            focus_lo_ms = round(b_lo_i * f_bin_ms, 2)
+            focus_hi_ms = round(min(span_ms, b_hi_i * f_bin_ms), 2)
+            has_comm = any(x > 0.0 for x in f_comm)
+            focus_reason = "peak_overlap_and_exposed_comm" if has_comm else "peak_activity"
 
     focus_lo_us = focus_lo_ms * 1e3
     focus_hi_us = focus_hi_ms * 1e3
+    focus_span_ms = max(1e-3, focus_hi_ms - focus_lo_ms)
 
-    # Build crisp un-blurred focus payload (exact Contract B shape, bounded JSON budget for 8 ranks)
-    focus_cap = max(80, min(280, int(1000 / max(1, n_ranks))))
-    focus_per_rank: dict[str, dict[str, Any]] = {}
-    for r in ranks:
-        f_comp = [
-            (max(s, focus_lo_us), min(e, focus_hi_us), cat, lbl)
-            for s, e, cat, lbl in r_comp_v2.get(r, [])
-            if e > focus_lo_us and s < focus_hi_us
-        ]
-        f_comm = [
-            (
-                max(s, focus_lo_us),
-                min(e, focus_hi_us),
-                max(max(s, focus_lo_us), min(min(e, focus_hi_us), rv)),
-                op,
-                pg,
-                strag,
-            )
-            for s, e, rv, op, pg, strag in r_comm_v2.get(r, [])
-            if e > focus_lo_us and s < focus_hi_us
-        ]
-        f_h2d = [
-            (max(s, focus_lo_us), min(e, focus_hi_us), lbl)
-            for s, e, lbl in r_h2d_v2.get(r, [])
-            if e > focus_lo_us and s < focus_hi_us
-        ]
-        f_d2h = [
-            (max(s, focus_lo_us), min(e, focus_hi_us), lbl)
-            for s, e, lbl in r_d2h_v2.get(r, [])
-            if e > focus_lo_us and s < focus_hi_us
-        ]
-        comp_out, _ = _tindex._coalesce_compute_blocks(f_comp, 20.0, focus_cap)
-        comm_out, _ = _tindex._coalesce_comm_blocks(f_comm, 20.0, focus_cap)
-        h2d_out, _ = _tindex._coalesce_dma_blocks(f_h2d, 20.0, max(40, focus_cap // 2))
-        d2h_out, _ = _tindex._coalesce_dma_blocks(f_d2h, 20.0, max(40, focus_cap // 2))
-        ov_out = _tindex._build_overlap_states(
-            merged_comp_by_r[r],
-            merged_comm_by_r[r],
-            merged_dma_by_r[r],
-            focus_lo_us,
-            focus_hi_us,
-            min_gap_us=20.0,
-            max_spans=focus_cap,
+    def _window_stats_for_rank(r: int, w_lo_us: float, w_hi_us: float, w_syncs: list[dict[str, Any]]) -> dict[str, Any]:
+        c_ivs: list[tuple[float, float]] = []
+        c_st: dict[str, float] = defaultdict(float)
+        c_cnt = 0
+        for s, e, _cat, _lbl, _rn, st in r_comp_v2.get(r, []):
+            if e <= w_lo_us or s >= w_hi_us:
+                continue
+            cs, ce = max(s, w_lo_us), min(e, w_hi_us)
+            c_ivs.append((cs, ce))
+            c_cnt += 1
+            if st:
+                c_st[st] += ce - cs
+
+        cm_ivs: list[tuple[float, float]] = []
+        cm_w_ivs: list[tuple[float, float]] = []
+        cm_st: dict[str, float] = defaultdict(float)
+        cm_cnt = 0
+        for s, e, rv, _op, _pg, _sg, _rn, st in r_comm_v2.get(r, []):
+            if e <= w_lo_us or s >= w_hi_us:
+                continue
+            cs, ce = max(s, w_lo_us), min(e, w_hi_us)
+            crv = max(cs, min(ce, rv))
+            cm_ivs.append((cs, ce))
+            if crv > cs:
+                cm_w_ivs.append((cs, crv))
+            cm_cnt += 1
+            if st:
+                cm_st[st] += ce - cs
+
+        h_ivs: list[tuple[float, float]] = []
+        h_st: dict[str, float] = defaultdict(float)
+        h_cnt = 0
+        for s, e, _lbl, _rn, st in r_h2d_v2.get(r, []):
+            if e <= w_lo_us or s >= w_hi_us:
+                continue
+            cs, ce = max(s, w_lo_us), min(e, w_hi_us)
+            h_ivs.append((cs, ce))
+            h_cnt += 1
+            if st:
+                h_st[st] += ce - cs
+
+        d_ivs: list[tuple[float, float]] = []
+        d_st: dict[str, float] = defaultdict(float)
+        d_cnt = 0
+        for s, e, _lbl, _rn, st in r_d2h_v2.get(r, []):
+            if e <= w_lo_us or s >= w_hi_us:
+                continue
+            cs, ce = max(s, w_lo_us), min(e, w_hi_us)
+            d_ivs.append((cs, ce))
+            d_cnt += 1
+            if st:
+                d_st[st] += ce - cs
+
+        dma_ivs = [(max(s, w_lo_us), min(e, w_hi_us)) for s, e in r_dma_raw.get(r, []) if e > w_lo_us and s < w_hi_us]
+        s_cnt = 0
+        s_blk_us = 0.0
+        for sy in w_syncs:
+            if int(sy.get("rank", -1)) == r:
+                s_cnt += 1
+                s_blk_us += max(float(sy.get("blocked_ms", 0.0)), float(sy.get("dur_ms", 0.0))) * 1e3
+
+        return _tindex._compute_rank_stats(
+            w_lo_us,
+            w_hi_us,
+            c_ivs,
+            c_st,
+            c_cnt,
+            cm_ivs,
+            cm_w_ivs,
+            cm_st,
+            cm_cnt,
+            h_ivs,
+            h_st,
+            h_cnt,
+            d_ivs,
+            d_st,
+            d_cnt,
+            dma_ivs,
+            sync_count=s_cnt,
+            sync_blocked_us=s_blk_us,
         )
-        focus_per_rank[str(r)] = {
-            "compute": comp_out,
-            "comm": comm_out,
-            "h2d": h2d_out,
-            "d2h": d2h_out,
-            "overlap": ov_out,
-        }
 
     barriers_v2_all.sort(key=lambda x: x[0], reverse=True)
     minimap_barriers = [
@@ -3556,8 +3683,98 @@ def overlap_swimlane(
     )[:40]
     focus_syncs.sort(key=lambda s: s["t_ms"])
 
-    # Compact full-step overview_per_rank (<=180 spans/lane, adaptive for 8-rank <220KB summary.json)
-    ov_cap = max(48, min(int(max_spans_per_lane), int(720 / max(1, n_ranks))))
+    # Build crisp category-preserving, gap-free focus payload with deduplicated symbol table & Nsight metadata
+    focus_names: list[str] = [""]
+    focus_name_to_idx: dict[str, int] = {"": 0}
+
+    def _intern_focus_name(text: str) -> int:
+        s = text or ""
+        idx = focus_name_to_idx.get(s)
+        if idx is None:
+            idx = len(focus_names)
+            focus_name_to_idx[s] = idx
+            focus_names.append(s)
+        return idx
+
+    focus_cap = max(200, min(380, int(1800 / max(1, n_ranks))))
+    focus_per_rank: dict[str, dict[str, Any]] = {}
+    for r in ranks:
+        f_comp = [
+            (max(s, focus_lo_us), min(e, focus_hi_us), cat, lbl, rn, st)
+            for s, e, cat, lbl, rn, st in r_comp_v2.get(r, [])
+            if e > focus_lo_us and s < focus_hi_us
+        ]
+        f_comm = [
+            (
+                max(s, focus_lo_us),
+                min(e, focus_hi_us),
+                max(max(s, focus_lo_us), min(min(e, focus_hi_us), rv)),
+                op,
+                pg,
+                strag,
+                rn,
+                st,
+            )
+            for s, e, rv, op, pg, strag, rn, st in r_comm_v2.get(r, [])
+            if e > focus_lo_us and s < focus_hi_us
+        ]
+        f_h2d = [
+            (max(s, focus_lo_us), min(e, focus_hi_us), lbl, rn, st)
+            for s, e, lbl, rn, st in r_h2d_v2.get(r, [])
+            if e > focus_lo_us and s < focus_hi_us
+        ]
+        f_d2h = [
+            (max(s, focus_lo_us), min(e, focus_hi_us), lbl, rn, st)
+            for s, e, lbl, rn, st in r_d2h_v2.get(r, [])
+            if e > focus_lo_us and s < focus_hi_us
+        ]
+        comp_out, _ = _tindex._coalesce_compute_blocks(
+            f_comp, 10.0, focus_cap, span_ms=focus_span_ms, intern_name=_intern_focus_name
+        )
+        comm_out, _ = _tindex._coalesce_comm_blocks(
+            f_comm, 15.0, focus_cap, span_ms=focus_span_ms, intern_name=_intern_focus_name
+        )
+        h2d_out, _ = _tindex._coalesce_dma_blocks(
+            f_h2d, 15.0, max(60, focus_cap // 2), span_ms=focus_span_ms, intern_name=_intern_focus_name
+        )
+        d2h_out, _ = _tindex._coalesce_dma_blocks(
+            f_d2h, 15.0, max(60, focus_cap // 2), span_ms=focus_span_ms, intern_name=_intern_focus_name
+        )
+        ov_out = _tindex._build_overlap_states(
+            merged_comp_by_r[r],
+            merged_comm_by_r[r],
+            merged_dma_by_r[r],
+            focus_lo_us,
+            focus_hi_us,
+            min_gap_us=15.0,
+            max_spans=focus_cap,
+        )
+        nvtx_out = _tindex._coalesce_nvtx_spans(nvtx_by_rank.get(r, []), focus_lo_us, focus_hi_us, max_items=120)
+        stats_out = _window_stats_for_rank(r, focus_lo_us, focus_hi_us, focus_syncs)
+        focus_per_rank[str(r)] = {
+            "compute": comp_out,
+            "comm": comm_out,
+            "h2d": h2d_out,
+            "d2h": d2h_out,
+            "overlap": ov_out,
+            "nvtx": nvtx_out,
+            "stats": stats_out,
+        }
+
+    # Compact full-step overview_per_rank (gap-free category-preserving LOD, bounded JSON budget)
+    ov_names: list[str] = [""]
+    ov_name_to_idx: dict[str, int] = {"": 0}
+
+    def _intern_ov_name(text: str) -> int:
+        s = text or ""
+        idx = ov_name_to_idx.get(s)
+        if idx is None:
+            idx = len(ov_names)
+            ov_name_to_idx[s] = idx
+            ov_names.append(s)
+        return idx
+
+    ov_cap = max(64, min(int(max_spans_per_lane), int(900 / max(1, n_ranks))))
     ov_gap_us = max(200.0, span_us / max(ov_cap * 1.5, 200.0))
     overview_per_rank: dict[str, dict[str, Any]] = {}
     # Ultra-compact v1 lanes mirror for backward compat
@@ -3566,10 +3783,18 @@ def overlap_swimlane(
     per_rank_lanes_v1: dict[str, dict[str, Any]] = {}
 
     for r in ranks:
-        comp_ov, _ = _tindex._coalesce_compute_blocks(list(r_comp_v2.get(r, [])), ov_gap_us, ov_cap)
-        comm_ov, _ = _tindex._coalesce_comm_blocks(list(r_comm_v2.get(r, [])), ov_gap_us, ov_cap)
-        h2d_ov, _ = _tindex._coalesce_dma_blocks(list(r_h2d_v2.get(r, [])), ov_gap_us, max(32, ov_cap // 2))
-        d2h_ov, _ = _tindex._coalesce_dma_blocks(list(r_d2h_v2.get(r, [])), ov_gap_us, max(32, ov_cap // 2))
+        comp_ov, _ = _tindex._coalesce_compute_blocks(
+            list(r_comp_v2.get(r, [])), ov_gap_us, ov_cap, span_ms=span_ms, intern_name=_intern_ov_name
+        )
+        comm_ov, _ = _tindex._coalesce_comm_blocks(
+            list(r_comm_v2.get(r, [])), ov_gap_us, ov_cap, span_ms=span_ms, intern_name=_intern_ov_name
+        )
+        h2d_ov, _ = _tindex._coalesce_dma_blocks(
+            list(r_h2d_v2.get(r, [])), ov_gap_us, max(32, ov_cap // 2), span_ms=span_ms, intern_name=_intern_ov_name
+        )
+        d2h_ov, _ = _tindex._coalesce_dma_blocks(
+            list(r_d2h_v2.get(r, [])), ov_gap_us, max(32, ov_cap // 2), span_ms=span_ms, intern_name=_intern_ov_name
+        )
         ov_strip = _tindex._build_overlap_states(
             merged_comp_by_r[r],
             merged_comm_by_r[r],
@@ -3579,12 +3804,16 @@ def overlap_swimlane(
             min_gap_us=ov_gap_us,
             max_spans=ov_cap,
         )
+        ov_nvtx = _tindex._coalesce_nvtx_spans(nvtx_by_rank.get(r, []), 0.0, span_us, max_items=48)
+        ov_stats = _window_stats_for_rank(r, 0.0, span_us, syncs_v2_all)
         overview_per_rank[str(r)] = {
             "compute": comp_ov,
             "comm": comm_ov,
             "h2d": h2d_ov,
             "d2h": d2h_ov,
             "overlap": ov_strip,
+            "nvtx": ov_nvtx,
+            "stats": ov_stats,
         }
 
         mc_abs = _merge_intervals([(s + lo_us, e + lo_us) for s, e in r_comp_raw.get(r, [])])
@@ -3639,10 +3868,12 @@ def overlap_swimlane(
             "hi_ms": round(focus_hi_ms, 3),
             "span_ms": round(focus_hi_ms - focus_lo_ms, 3),
             "lod_ms": 0.0,
+            "names": focus_names,
             "per_rank": focus_per_rank,
             "barriers": focus_barriers,
             "syncs": focus_syncs,
         },
+        "overview_names": ov_names,
         "overview_per_rank": overview_per_rank,
         "phase_bookmarks": phase_bookmarks,
         # Compact backward-compat v1 fields

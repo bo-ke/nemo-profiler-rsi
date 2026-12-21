@@ -1,0 +1,143 @@
+# Agent-RSI Playbook & Programmatic Interface
+
+`profiler_rsi` provides a **4-command, zero-dependency (pure Python stdlib), sub-second programmatic interface** built directly on the unified `.rsi/{summary.json, timeline.sqlite}` cache for autonomous LLM performance-optimization agents (Agent-RSI).
+
+## 1. Canonical RSI Closed Loop
+
+```bash
+# Step 0: Index raw trace once (writes .rsi/summary.json + .rsi/timeline.sqlite)
+profiler_rsi ingest <base_trace_or_dir>
+
+# Step 1: Read token-budgeted diagnostic brief (<= 8 KB / ~1.5k tokens, pure JSON on stdout)
+profiler_rsi brief <base_trace_or_dir> --json --top 6
+
+# Step 2: Sub-50ms drill-down on specific window/op/lane/rank (never re-parses raw traces)
+profiler_rsi query <base_trace_or_dir> --window 132 232 --lane comm --json
+profiler_rsi query <base_trace_or_dir> --window 1500 1700 --lane compute --summary --json
+
+# Step 3: Verify projected savings before coding (optional What-If counterfactual replay)
+profiler_rsi mgraph simulate <base_trace_or_dir> --kernel-pattern '_gqa_bwd_dkv' --factor 0.70 --json
+
+# Step 4: Implement optimization -> re-profile -> index candidate -> run keep/discard diff
+profiler_rsi ingest <cand_trace_or_dir>
+profiler_rsi diff <base_trace_or_dir> <cand_trace_or_dir> --gate-pct 0.80 --json
+```
+
+Use `--md` instead of `--json` when injecting diagnostics directly into an LLM prompt or human summary.
+
+## 2. Exit Code Contract
+
+All Agent-RSI commands strictly separate machine output (`stdout`) from progress/diagnostics/errors (`stderr`):
+
+| Exit Code | Meaning | Agent Action |
+|---:|---|---|
+| `0` | Success (`stdout` is 100% pure JSON when `--json` is passed) | Parse `stdout` directly |
+| `2` | Invalid arguments, nonexistent path, invalid regex/window, or corrupt cache | Fix invocation arguments; do not retry blindly |
+| `3` | Target exists but is **not indexed** (or missing `.rsi/timeline.sqlite`) | Inspect `stderr` hint and explicitly run `profiler_rsi ingest <target>` (or pass `--ingest` on `brief`/`diff` to opt in) |
+
+> **Fail-fast guarantee**: `brief`, `query`, and `diff` NEVER silently stall for minutes parsing raw multi-GB traces unless `--ingest` is explicitly passed.
+
+## 3. Command Reference & JSON Schemas
+
+### 3.1 `profiler_rsi ingest <target> [--summary-only] [--force] [--cache-dir DIR]`
+Parses `.nsys-rep`, `.sqlite`, `.json[.gz]`, `.jsonl`, or multi-rank session directories into `.rsi/{summary.json, timeline.sqlite}`.
+- Do **not** pass `--summary-only` if the agent plans to use `profiler_rsi query`.
+- Read-only source directories automatically fall back to `--cache-dir` or `~/.cache/profiler_rsi/`.
+
+### 3.2 `profiler_rsi brief <target> [--json | --md] [--top 6] [--max-chars 8000] [--cache-dir DIR] [--ingest]`
+Emits **`schema_version = "rsi.brief.v1"`** (guaranteed valid JSON within `--max-chars`):
+
+```json
+{
+  "schema_version": "rsi.brief.v1",
+  "meta": {
+    "target": "<path>",
+    "trace_kind": "torch_chrome | nsys | mgraph_tracker",
+    "n_ranks": 8,
+    "step_span_ms": 21860.46,
+    "clock_alignment_mode": "base_time_ns | nvtx_clock_anchor | single_rank | unaligned",
+    "has_timeline_index": true,
+    "run_meta": {}
+  },
+  "wall_clock_budget": {
+    "step_ms": 21860.46,
+    "gpu_busy_pct": 95.38,
+    "pure_compute_ms": 16306.436,
+    "overlap_ms": 493.63,
+    "exposed_comm_ms": 2801.461,
+    "comm_wait_ms": 1134.384,
+    "comm_body_ms": 1855.123,
+    "exposed_dma_ms": 1248.361,
+    "host_sync_stall_ms": 835.449,
+    "idle_ms": 1010.572
+  },
+  "opportunities": [
+    {
+      "rank": 1,
+      "id": "compute:qsa_bwd_dkv",
+      "kind": "compute_kernel | comm_wait_straggler | comm_body_exposed | device_sync_serialization | dma_hol_blocking | host_submission_stall",
+      "title": "...",
+      "target_symbol": "...",
+      "current_ms": 2777.858,
+      "pct_of_step": 12.71,
+      "estimated_save_ms": 833.357,
+      "estimated_speedup_pct": 3.81,
+      "confidence": "high | medium | low",
+      "evidence": {},
+      "window_ms": [0.0, 971.58],
+      "next_probe_cmd": "profiler_rsi query ..."
+    }
+  ],
+  "top_kernels": [
+    {
+      "short_label": "QSA_bwd_dkv",
+      "raw_name": "...",
+      "l1": "attn",
+      "total_ms": 2777.858,
+      "pct_gpu": 12.68,
+      "cp_share": 15.0,
+      "skew": 1.05,
+      "what_if_2x_save_ms": 1388.929
+    }
+  ],
+  "comm_pgs": [
+    {
+      "pg": "EXPERT_MODEL_PARALLEL_GROUP[0..7]",
+      "wait_ms": 551.813,
+      "body_ms": 1145.654,
+      "wait_ratio": 0.325,
+      "exposed_ms": 993.878,
+      "straggler_rank": 3
+    }
+  ],
+  "caveats": ["..."]
+}
+```
+
+**Conservation identity**: `pure_compute_ms + overlap_ms + exposed_comm_ms + exposed_dma_ms + idle_ms == step_ms` (100% wall-clock conserved, per-rank mean). `comm_wait_ms + comm_body_ms` decomposes total comm union, and `host_sync_stall_ms <= idle_ms` is the host/sync-attributed share of GPU idle.
+
+### 3.3 `profiler_rsi query <target> [--window LO HI] [--rank R] [--lane all|compute|comm|h2d|d2h|dma|sync|nvtx] [--op REGEX] [--category L1] [--min-dur-ms F] [--limit 30] [--summary] [--json | --md]`
+Emits **`schema_version = "rsi.query.v1"`** directly over `.rsi/timeline.sqlite` R-Tree in `<50 ms` for windowed queries:
+- Default mode returns chronological `events[]` (with `rank`, `lane`, `l1`, `stream_id`, `start_ms`, `end_ms`, `dur_ms`, `short_label`, `raw_name`, plus `pg`/`wait_ms`/`body_ms`/`is_straggler` for comm), exact `window_stats` (concurrent compute/comm/DMA overlap & active streams), and contextual `barriers[]`, `syncs[]`, `nvtx[]`.
+- `--summary` mode aggregates matched events by `(raw_name, l1, stream_id)` returning `count`, `sum_ms`, `avg_ms`, `p95_ms`, `max_ms`, and `rank_count`.
+
+### 3.4 `profiler_rsi diff <base> <cand> [--json | --md] [--gate-pct 0.80] [--cache-dir DIR] [--ingest]`
+Emits **`schema_version = "rsi.diff.v1"`** (supports cross-format `.nsys-rep` vs `.json.gz`):
+- `verdict`: `{base_step_ms, cand_step_ms, delta_step_ms, speedup_pct, gate_pct, passes_gate, summary}`
+- `causal_waterfall`: `{delta_compute_ms, delta_comm_wait_ms, delta_comm_body_ms, delta_dma_ms, delta_idle_ms}`
+- `wins[]`: top negative-delta improvements across kernels, L1 categories, comm PGs, and system stalls/syncs
+- `regressions[]`: top positive-delta regressions (catches hidden sync/DMA/memory side effects immediately)
+- `caveats[]`: flags rank-count mismatch, cross-format comparisons, step-span ratio skew, clock alignment gaps, high GPU idle, or stale caches.
+
+## 4. Anti-Hallucination Rules for RSI Agents
+
+1. **Read `caveats[]` before forming hypotheses**:
+   - If `clock_alignment_mode` is `"single_rank"` or `"unaligned"`, NEVER claim a rank is a straggler or quote `comm_wait_ms` savings.
+   - If `caveats[]` flags `partial_collective_matching`, do not assume `wait_ms == 0` means balanced ranks for unmatched collectives.
+   - If `caveats[]` flags high `other` kernel share (`>=8%`), run `profiler_rsi query <target> --category other --summary --json` before dismissing compute hotspots.
+   - If `caveats[]` flags high GPU idle (`>=50%`), verify active compute windows via `profiler_rsi query --window` before optimizing init/teardown artifacts.
+2. **Ground every target in observed data**:
+   - Select targets from `opportunities[]` / `top_kernels[]` / `comm_pgs[]` and inspect the exact `next_probe_cmd` before modifying code.
+   - Treat `estimated_save_ms` as an analytical upper bound unless `evidence.what_if` is present; confirm critical-path impact with `profiler_rsi mgraph simulate` when unsure.
+3. **Enforce gate + regression check on every iteration**:
+   - Only keep a candidate change when `diff.verdict.passes_gate == true` **and** `diff.regressions[]` contains no unexplained sync/DMA/comm regression **and** `diff.caveats[]` does not invalidate comparability (e.g., different rank counts or step counts).

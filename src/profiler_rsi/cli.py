@@ -1,6 +1,9 @@
 """Unified `profiler_rsi` entry point.
 
     profiler_rsi ingest <trace|dir> [--summary-only] [--force] [--cache-dir DIR]
+    profiler_rsi brief <trace|dir> [--json | --md] [--top N] [--max-chars 8000] [--ingest]
+    profiler_rsi query <trace|dir> [--window LO HI] [--rank R] [--lane ...] [--op REGEX] [--summary] [--json | --md]
+    profiler_rsi diff <base> <cand> [--json | --md] [--gate-pct 0.80] [--cache-dir DIR]
     profiler_rsi analyze {streams,overlap,kernels,attribute} <trace.sqlite> [...]
     profiler_rsi analyze --all <trace|session-dir>     # aliases unified ingest
     profiler_rsi mgraph {analyze,diagnose,simulate,compare,report,export-trace} <trace|dir> [...]
@@ -16,12 +19,15 @@ import sys
 def main(argv=None):
     argv = list(sys.argv[1:] if argv is None else argv)
     if not argv:
-        print("usage: profiler_rsi {ingest|analyze|mgraph|view|report} ...", file=sys.stderr)
+        print("usage: profiler_rsi {ingest|brief|query|diff|analyze|mgraph|view|report} ...", file=sys.stderr)
         return 2
     if argv[0] in ("-h", "--help"):
         print(
-            "usage: profiler_rsi {ingest|analyze|mgraph|view|report} ...\n"
+            "usage: profiler_rsi {ingest|brief|query|diff|analyze|mgraph|view|report} ...\n"
             "  ingest   Build unified .rsi/ cache (summary.json + timeline.sqlite R-Tree index)\n"
+            "  brief    Token-budgeted RSI diagnostic brief from .rsi/summary.json (--json | --md)\n"
+            "  query    Sub-50ms windowed drill-down & aggregation over .rsi/timeline.sqlite\n"
+            "  diff     Baseline-vs-candidate keep/discard diff with causal waterfall & regressions\n"
             "  analyze  Deterministic nsys SQLite analysis or --all unified ingest\n"
             "  mgraph   MGraph dependency-graph analyze/diagnose/simulate/compare/report/export-trace\n"
             "  view     Launch unified interactive workbench SPA server\n"
@@ -33,6 +39,15 @@ def main(argv=None):
     if cmd == "ingest":
         from profiler_rsi.mgraph import cli as mgraph_cli
         return mgraph_cli.main(["ingest", *rest])
+    if cmd == "brief":
+        from profiler_rsi import agent_rsi
+        return agent_rsi.main_brief(rest)
+    if cmd == "query":
+        from profiler_rsi import agent_rsi
+        return agent_rsi.main_query(rest)
+    if cmd == "diff":
+        from profiler_rsi import agent_rsi
+        return agent_rsi.main_diff(rest)
     if cmd == "analyze":
         if "--all" in rest:
             from profiler_rsi.cache import analyze_all

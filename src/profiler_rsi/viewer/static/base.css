@@ -17,6 +17,12 @@
   --accent-hi: #0a614b;
   --accent-wash: rgba(13, 122, 95, 0.09);
   --accent-bd: rgba(13, 122, 95, 0.25);
+  /* NVIDIA Nsight Systems accent tokens (swimlane timeline) */
+  --nv-green: #76b900;
+  --nv-green-dark: #5b9400;
+  --nv-green-hi: #8cd600;
+  --nv-green-wash: rgba(118, 185, 0, 0.14);
+  --nv-green-bd: rgba(118, 185, 0, 0.42);
   --warn: #b45309;
   --pin: #b45309;
   --blue: #1d5fa7;
@@ -47,6 +53,8 @@
     --grid: #232731; --rule: #2e3442; --hair: rgba(255, 255, 255, .08);
     --accent: #22c58b; --accent-hi: #1aa372;
     --accent-wash: rgba(34, 197, 139, 0.12); --accent-bd: rgba(34, 197, 139, 0.32);
+    --nv-green: #76b900; --nv-green-dark: #5b9400; --nv-green-hi: #8cd600;
+    --nv-green-wash: rgba(118, 185, 0, 0.16); --nv-green-bd: rgba(118, 185, 0, 0.45);
     --warn: #f59e0b; --pin: #f59e0b;
     --blue: #60a5fa; --amber: #f59e0b; --crimson: #f06565;
     --shadow: 0 1px 2px rgba(0, 0, 0, 0.32);
@@ -66,6 +74,8 @@
   --grid: #232731; --rule: #2e3442; --hair: rgba(255, 255, 255, .08);
   --accent: #22c58b; --accent-hi: #1aa372;
   --accent-wash: rgba(34, 197, 139, 0.12); --accent-bd: rgba(34, 197, 139, 0.32);
+  --nv-green: #76b900; --nv-green-dark: #5b9400; --nv-green-hi: #8cd600;
+  --nv-green-wash: rgba(118, 185, 0, 0.16); --nv-green-bd: rgba(118, 185, 0, 0.45);
   --warn: #f59e0b; --pin: #f59e0b;
   --blue: #60a5fa; --amber: #f59e0b; --crimson: #f06565;
   --shadow: 0 1px 2px rgba(0, 0, 0, 0.32);

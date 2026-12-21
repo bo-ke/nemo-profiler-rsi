@@ -2,8 +2,9 @@
 
 Builds a self-contained ``timeline.sqlite`` sidecar inside ``.rsi/`` using pure
 Python stdlib ``sqlite3`` + built-in ``rtree`` virtual tables (zero external
-dependencies). Supports adaptive LOD queries so 21.8s 8-rank traces with 1M+
-kernels render crisp, individual, labeled blocks in ``<50 ms`` at any zoom level.
+dependencies). Supports category-preserving, gap-free adaptive LOD queries so
+21.8s 8-rank traces with 1M+ kernels render crisp, individual, labeled blocks
+with NVTX/module context and per-lane stats in ``<50 ms`` at any zoom level.
 """
 
 from __future__ import annotations
@@ -13,8 +14,9 @@ from contextlib import closing
 import json
 import os
 from pathlib import Path
+import re
 import sqlite3
-from typing import Any
+from typing import Any, Callable
 
 from profiler_rsi.mgraph.ir import ExecutionInstance
 from profiler_rsi import taxonomy
@@ -26,10 +28,49 @@ LANE_COMPUTE = 0
 LANE_COMM = 1
 LANE_H2D = 2
 LANE_D2H = 3
+LANE_DMA_OTHER = 4  # Memcpy_DtoD / Memset (kept off Compute lane)
 
 # Contract B/C overlap state codes:
 #   0 = idle, 1 = compute_only, 2 = comp_comm_overlap,
 #   3 = comm_exposed, 4 = comp_dma_overlap, 5 = dma_exposed
+
+_NOISY_CPU_OP_PREFIXES = (
+    "aten::",
+    "c10d::",
+    "cuda",
+    "record_param_comms",
+    "profilerstep#",
+    "rsi:clock_anchor",
+    "rsi:comm:",
+    "rsi:phase=",
+    "nccl",
+    "torch.autograd",
+    "python_function",
+)
+_NOISY_AUTOGRAD_BASES = {
+    "accumulategrad",
+    "copyslices",
+    "clonebackward0",
+    "viewbackward0",
+    "reshapealiasbackward0",
+    "slicebackward0",
+    "transposebackward0",
+    "expandbackward0",
+    "addbackward0",
+    "mulbackward0",
+    "detachbackward0",
+    "unsqueezeBackward0".lower(),
+    "squeezeBackward0".lower(),
+    "tbackward0",
+    "selectbackward0",
+    "splitbackward0",
+    "catbackward0",
+    "contiguousbackward0",
+    "to_copybackward0",
+    "aliasbackward0",
+    "unsafeviewbackward0",
+}
+_RE_RSI_MOD = re.compile(r"rsi:mod=([^:\s]+)(?::layer=([^:\s]+))?(?::phase=([^:\s]+))?", re.IGNORECASE)
 
 
 def _merge_intervals(intervals: list[tuple[float, float]]) -> list[tuple[float, float]]:
@@ -46,6 +87,12 @@ def _merge_intervals(intervals: list[tuple[float, float]]) -> list[tuple[float, 
         else:
             merged.append((s, e))
     return merged
+
+
+def _merged_total(intervals: list[tuple[float, float]]) -> float:
+    if not intervals:
+        return 0.0
+    return sum(e - s for s, e in _merge_intervals(intervals))
 
 
 def _build_overlap_states(
@@ -116,7 +163,7 @@ def _build_overlap_states(
         else:
             raw.append((prev_t, hi_us, st))
 
-    # Drop tiny noise slivers if exceeding max_spans
+    # Drop tiny noise slivers if exceeding max_spans without creating gaps
     cur = raw
     cur_gap = max(min_gap_us, 10.0)
     span_total = max(hi_us - lo_us, 1000.0)
@@ -126,7 +173,7 @@ def _build_overlap_states(
         for s, e, st in cur:
             if nxt and nxt[-1][2] == st and s <= nxt[-1][1] + cur_gap:
                 nxt[-1] = (nxt[-1][0], max(nxt[-1][1], e), st)
-            elif nxt and (e - s) < cur_gap * 0.2 and (nxt[-1][1] - nxt[-1][0]) > (e - s) * 2.0:
+            elif nxt and (e - s) < cur_gap * 0.25 and (nxt[-1][1] - nxt[-1][0]) > (e - s) * 1.5:
                 nxt[-1] = (nxt[-1][0], max(nxt[-1][1], e), nxt[-1][2])
             else:
                 nxt.append((s, e, st))
@@ -139,8 +186,12 @@ def _build_overlap_states(
             a = (k * n_c) // max_spans
             b = ((k + 1) * n_c) // max_spans
             if b > a:
-                best = max(range(a, b), key=lambda idx: cur[idx][1] - cur[idx][0])
-                kept.append(cur[best])
+                # Contiguous dominant-state span over bucket [a, b)
+                by_st: dict[int, float] = defaultdict(float)
+                for idx in range(a, b):
+                    by_st[cur[idx][2]] += cur[idx][1] - cur[idx][0]
+                dom_st = max(by_st.items(), key=lambda kv: kv[1])[0]
+                kept.append((cur[a][0], cur[b - 1][1], dom_st))
         cur = kept
 
     return [[round(s / 1e3, 3), round(e / 1e3, 3), int(st)] for s, e, st in cur]
@@ -223,6 +274,303 @@ def _extract_contiguous_phases(
                     out.append((r, pn, s, e))
     out.sort(key=lambda x: (x[0], x[2], -(x[3] - x[2])))
     return out
+
+
+def _clean_nvtx_module_label(raw_name: str) -> tuple[str, str] | None:
+    """Parse an NVTX or high-level CPU scope into ``(label, phase)``, or ``None`` if noise."""
+    s = (raw_name or "").strip()
+    if not s:
+        return None
+    low = s.lower()
+
+    m = _RE_RSI_MOD.search(s)
+    if m:
+        mod = m.group(1).strip()
+        layer = m.group(2).strip() if m.group(2) else ""
+        ph_raw = (m.group(3) or "").strip().lower()
+        if ph_raw in ("fwd", "forward"):
+            phase = "Forward"
+        elif ph_raw in ("bwd", "backward", "recompute"):
+            phase = "Backward"
+        elif ph_raw in ("opt", "optimizer"):
+            phase = "Optimizer"
+        else:
+            phase = "Module"
+        lbl = f"{mod} · L{layer}" if layer else mod
+        return lbl[:32], phase
+
+    if low.startswith(_NOISY_CPU_OP_PREFIXES):
+        return None
+
+    # Strip PyTorch autograd wrapper prefix while filtering trivial tensor ops
+    ag_pref = "autograd::engine::evaluate_function: "
+    is_ag = False
+    if low.startswith(ag_pref):
+        s = s[len(ag_pref):].strip()
+        low = s.lower()
+        is_ag = True
+        if not s or low in _NOISY_AUTOGRAD_BASES:
+            return None
+        if low.startswith(("aten::", "c10d::")):
+            return None
+
+    if "backward" in low or "_bwd" in low or "bwd_" in low or "recompute" in low or is_ag:
+        phase = "Backward"
+    elif "optimizer" in low or "muon" in low or "fusedadam" in low or "adam" in low:
+        phase = "Optimizer"
+    elif "forward" in low or "_fwd" in low or "fwd_" in low or "checkpointfunction" in low:
+        phase = "Forward"
+    else:
+        phase = "Module"
+
+    # Trim long qualified names cleanly
+    if " " in s and not s.startswith(("Forward", "Backward", "Optimizer")):
+        s = s.split("(", 1)[0].strip()
+    if "::" in s:
+        s = s.rsplit("::", 1)[-1].strip()
+    if not s:
+        return None
+    if len(s) > 32:
+        s = s[:31] + "…"
+    return s, phase
+
+
+def _extract_nvtx_spans(
+    inst: ExecutionInstance,
+    t_min_us: float,
+    t_max_us: float,
+    ranks: list[int],
+    *,
+    phase_rows: list[tuple[int, str, float, float]] | None = None,
+    max_per_rank: int = 8000,
+) -> list[tuple[int, float, float, str, str, int]]:
+    """Extract hierarchical NVTX / Module ranges ``(rank, s_rel, e_rel, label, phase, depth)``.
+
+    Depth 0 = outer contiguous training phases (Forward / Backward / Optimizer).
+    Depth 1 = inner module / NVTX / high-level autograd scopes (e.g. ``attn · L0``, ``mlp · L0``).
+    """
+    if phase_rows is None:
+        phase_rows = _extract_contiguous_phases(inst, t_min_us, t_max_us, ranks)
+
+    span_us = max(0.0, t_max_us - t_min_us)
+    min_cpu_dur_us = 120.0 if span_us > 100_000.0 else 10.0
+
+    p_raw = inst.metadata.get("phase_ranges_by_rank") or {}
+    c_raw = inst.metadata.get("cpu_op_spans_by_rank") or {}
+
+    out: list[tuple[int, float, float, str, str, int]] = []
+    # Depth 0: phases
+    for r, pn, s_rel, e_rel in phase_rows:
+        if e_rel > s_rel:
+            out.append((r, s_rel, e_rel, pn, pn, 0))
+
+    # Depth 1: modules & meaningful NVTX/user annotations
+    for r in ranks:
+        mod_cands: list[tuple[float, float, str, str]] = []
+        plist = p_raw.get(r, p_raw.get(str(r), [])) if isinstance(p_raw, dict) else []
+        for ps, pe, pnm in plist:
+            parsed = _clean_nvtx_module_label(str(pnm))
+            if parsed is None:
+                continue
+            cs = max(float(ps), t_min_us) - t_min_us
+            ce = min(float(pe), t_max_us) - t_min_us
+            if ce > cs:
+                mod_cands.append((cs, ce, parsed[0], parsed[1]))
+
+        slist = c_raw.get(r, c_raw.get(str(r), [])) if isinstance(c_raw, dict) else []
+        for entry in slist:
+            if len(entry) < 4:
+                continue
+            s, e, nm, cat = entry[0], entry[1], entry[2], entry[3]
+            if cat not in ("user_annotation", "cpu_op"):
+                continue
+            sf, ef = float(s), float(e)
+            if ef <= t_min_us or sf >= t_max_us:
+                continue
+            cs = max(sf, t_min_us) - t_min_us
+            ce = min(ef, t_max_us) - t_min_us
+            dur = ce - cs
+            nm_s = str(nm)
+            is_explicit = (cat == "user_annotation") or nm_s.lower().startswith("rsi:mod=")
+            if dur <= 0.0 or (not is_explicit and dur < min_cpu_dur_us):
+                continue
+            parsed = _clean_nvtx_module_label(nm_s)
+            if parsed is None:
+                continue
+            mod_cands.append((cs, ce, parsed[0], parsed[1]))
+
+        if not mod_cands:
+            continue
+
+        # Deduplicate exact/near-duplicate (label, s, e) and cap per rank
+        mod_cands.sort(key=lambda x: (x[0], -(x[1] - x[0])))
+        dedup: list[tuple[float, float, str, str]] = []
+        for s, e, lbl, ph in mod_cands:
+            if dedup and dedup[-1][2] == lbl and s <= dedup[-1][1] + 5.0:
+                if e > dedup[-1][1]:
+                    dedup[-1] = (dedup[-1][0], e, lbl, dedup[-1][3])
+            else:
+                dedup.append((s, e, lbl, ph))
+
+        if len(dedup) > max_per_rank:
+            # Keep longest/most informative spans sorted back by start time
+            dedup = sorted(sorted(dedup, key=lambda x: x[1] - x[0], reverse=True)[:max_per_rank], key=lambda x: x[0])
+
+        for s, e, lbl, ph in dedup:
+            out.append((r, s, e, lbl, ph, 1))
+
+    out.sort(key=lambda x: (x[0], x[5], x[1], -(x[2] - x[1])))
+    return out
+
+
+def _coalesce_nvtx_spans(
+    spans: list[tuple[float, float, str, str, int]],
+    lo_us: float,
+    hi_us: float,
+    max_items: int = 160,
+) -> list[list[Any]]:
+    """Clip and coalesce NVTX/module ranges to ``[[s_ms, e_ms, label, phase, depth], ...]``."""
+    if not spans or hi_us <= lo_us:
+        return []
+    win_us = hi_us - lo_us
+    min_vis_us = win_us / max(max_items * 2.5, 250.0)
+    by_depth: dict[int, list[tuple[float, float, str, str]]] = defaultdict(list)
+    for s, e, lbl, ph, depth in spans:
+        cs = max(float(s), lo_us)
+        ce = min(float(e), hi_us)
+        if ce <= cs:
+            continue
+        by_depth[int(depth)].append((cs, ce, lbl, ph))
+
+    out: list[tuple[float, float, str, str, int]] = []
+    # Depth 0 (phases): always keep cleanly merged
+    d0 = sorted(by_depth.get(0, []), key=lambda x: (x[0], -(x[1] - x[0])))
+    d0_merged: list[tuple[float, float, str, str]] = []
+    for s, e, lbl, ph in d0:
+        if d0_merged and d0_merged[-1][2] == lbl and s <= d0_merged[-1][1] + min_vis_us * 2.0:
+            d0_merged[-1] = (d0_merged[-1][0], max(d0_merged[-1][1], e), lbl, ph)
+        else:
+            d0_merged.append((s, e, lbl, ph))
+    for s, e, lbl, ph in d0_merged[:32]:
+        out.append((s, e, lbl, ph, 0))
+
+    # Depth 1 (modules): merge adjacent same-label, drop microscopic clutter if over budget
+    d1 = sorted(by_depth.get(1, []), key=lambda x: (x[0], -(x[1] - x[0])))
+    d1_nonov: list[tuple[float, float, str, str]] = []
+    for s, e, lbl, ph in d1:
+        if d1_nonov and d1_nonov[-1][2] == lbl and s <= d1_nonov[-1][1] + max(20.0, min_vis_us):
+            d1_nonov[-1] = (d1_nonov[-1][0], max(d1_nonov[-1][1], e), lbl, d1_nonov[-1][3])
+        elif d1_nonov and s < d1_nonov[-1][1]:
+            # Nested inner span: prefer more specific inner if outer is generic wrapper, else trim
+            ps, pe, plbl, pph = d1_nonov[-1]
+            if e <= pe and (e - s) >= min_vis_us and plbl in ("CheckpointFunction", "CheckpointFunctionBackward"):
+                # Replace outer wrapper tail with more specific inner module
+                if s > ps + min_vis_us:
+                    d1_nonov[-1] = (ps, s, plbl, pph)
+                    d1_nonov.append((s, e, lbl, ph))
+                else:
+                    d1_nonov[-1] = (s, e, lbl, ph)
+            elif e > pe + min_vis_us:
+                d1_nonov.append((pe, e, lbl, ph))
+        else:
+            d1_nonov.append((s, e, lbl, ph))
+
+    rem_cap = max(16, max_items - len(out))
+    if len(d1_nonov) > rem_cap:
+        # Filter micro spans first, then keep longest spans preserving order
+        filtered = [x for x in d1_nonov if (x[1] - x[0]) >= min_vis_us]
+        if len(filtered) > rem_cap:
+            filtered = sorted(sorted(filtered, key=lambda x: x[1] - x[0], reverse=True)[:rem_cap], key=lambda x: x[0])
+        elif not filtered:
+            filtered = d1_nonov[:rem_cap]
+        d1_nonov = filtered
+
+    for s, e, lbl, ph in d1_nonov:
+        out.append((s, e, lbl, ph, 1))
+
+    out.sort(key=lambda x: (x[4], x[0]))
+    return [[round(s / 1e3, 3), round(e / 1e3, 3), lbl, ph, depth] for s, e, lbl, ph, depth in out]
+
+
+def _top_streams(dur_by_stream: dict[str, float], limit: int = 4) -> list[str]:
+    if not dur_by_stream:
+        return []
+    ordered = sorted(
+        ((st, dur) for st, dur in dur_by_stream.items() if st),
+        key=lambda kv: (-kv[1], kv[0]),
+    )
+    return [st for st, _ in ordered[:limit]]
+
+
+def _compute_rank_stats(
+    lo_us: float,
+    hi_us: float,
+    comp_ivs: list[tuple[float, float]],
+    comp_streams: dict[str, float],
+    comp_count: int,
+    comm_ivs: list[tuple[float, float]],
+    comm_wait_ivs: list[tuple[float, float]],
+    comm_streams: dict[str, float],
+    comm_count: int,
+    h2d_ivs: list[tuple[float, float]],
+    h2d_streams: dict[str, float],
+    h2d_count: int,
+    d2h_ivs: list[tuple[float, float]],
+    d2h_streams: dict[str, float],
+    d2h_count: int,
+    dma_all_ivs: list[tuple[float, float]],
+    sync_count: int = 0,
+    sync_blocked_us: float = 0.0,
+) -> dict[str, Any]:
+    """Compute exact per-lane utilization, active duration, counts & streams over ``[lo_us, hi_us]``."""
+    win_us = max(float(hi_us) - float(lo_us), 1.0)
+    mc = _merge_intervals([(max(s, lo_us), min(e, hi_us)) for s, e in comp_ivs])
+    mn = _merge_intervals([(max(s, lo_us), min(e, hi_us)) for s, e in comm_ivs])
+    mw = _merge_intervals([(max(s, lo_us), min(e, hi_us)) for s, e in comm_wait_ivs])
+    mh = _merge_intervals([(max(s, lo_us), min(e, hi_us)) for s, e in h2d_ivs])
+    md = _merge_intervals([(max(s, lo_us), min(e, hi_us)) for s, e in d2h_ivs])
+    mdma = _merge_intervals([(max(s, lo_us), min(e, hi_us)) for s, e in dma_all_ivs])
+    mall = _merge_intervals(mc + mn + mdma)
+
+    comp_us = sum(e - s for s, e in mc)
+    comm_us = sum(e - s for s, e in mn)
+    wait_us = sum(e - s for s, e in mw)
+    h2d_us = sum(e - s for s, e in mh)
+    d2h_us = sum(e - s for s, e in md)
+    busy_us = sum(e - s for s, e in mall)
+
+    return {
+        "compute": {
+            "util_pct": round(min(100.0, 100.0 * comp_us / win_us), 1),
+            "active_ms": round(comp_us / 1e3, 3),
+            "count": int(comp_count),
+            "streams": _top_streams(comp_streams, 4),
+        },
+        "comm": {
+            "util_pct": round(min(100.0, 100.0 * comm_us / win_us), 1),
+            "active_ms": round(comm_us / 1e3, 3),
+            "wait_ms": round(wait_us / 1e3, 3),
+            "count": int(comm_count),
+            "streams": _top_streams(comm_streams, 4),
+        },
+        "h2d": {
+            "util_pct": round(min(100.0, 100.0 * h2d_us / win_us), 1),
+            "active_ms": round(h2d_us / 1e3, 3),
+            "count": int(h2d_count),
+            "streams": _top_streams(h2d_streams, 3),
+        },
+        "d2h": {
+            "util_pct": round(min(100.0, 100.0 * d2h_us / win_us), 1),
+            "active_ms": round(d2h_us / 1e3, 3),
+            "count": int(d2h_count),
+            "streams": _top_streams(d2h_streams, 3),
+        },
+        "sync": {
+            "count": int(sync_count),
+            "blocked_ms": round(sync_blocked_us / 1e3, 3),
+        },
+        "busy_pct": round(min(100.0, 100.0 * busy_us / win_us), 1),
+    }
 
 
 def build_timeline_index(
@@ -309,6 +657,7 @@ def build_timeline_index(
         sync_rows.append((ts - t_min_us, dur, r, 0.0, api))
 
     phase_rows = _extract_contiguous_phases(inst, t_min_us, t_max_us, ranks)
+    nvtx_rows = _extract_nvtx_spans(inst, t_min_us, t_max_us, ranks, phase_rows=phase_rows)
 
     str_to_id: dict[str, int] = {"": 0}
     strings_list: list[tuple[int, str]] = [(0, "")]
@@ -363,7 +712,7 @@ def build_timeline_index(
         )
         rtree_rows.append((eid, s_rel, e_rel, rank, rank))
 
-    # Populate compute / H2D / D2H from KernelIR (or non-comm OpNodes if no KernelIR)
+    # Populate compute / H2D / D2H / DMA-other from KernelIR (or non-comm OpNodes if no KernelIR)
     if inst.kernels:
         for k in inst.kernels:
             if k.end_us <= k.start_us or k.is_comm:
@@ -376,7 +725,7 @@ def build_timeline_index(
                 elif k.memcpy_dir == "DtoH":
                     lane = LANE_D2H
                 else:
-                    lane = LANE_COMPUTE
+                    lane = LANE_DMA_OTHER
                 cat_l1 = "dma"
             else:
                 lane = LANE_COMPUTE
@@ -397,7 +746,7 @@ def build_timeline_index(
             e_rel = ne - t_min_us
             if n.meta.get("is_memcpy"):
                 mdir = n.meta.get("memcpy_dir")
-                lane = LANE_H2D if mdir == "HtoD" else (LANE_D2H if mdir == "DtoH" else LANE_COMPUTE)
+                lane = LANE_H2D if mdir == "HtoD" else (LANE_D2H if mdir == "DtoH" else LANE_DMA_OTHER)
                 cat_l1 = "dma"
             else:
                 lane = LANE_COMPUTE
@@ -420,6 +769,7 @@ def build_timeline_index(
         rv = max(ns, min(ne, rv))
         pg = str(n.meta.get("pg_label") or n.comm_scope or n.meta.get("pg_domain") or "Comm")
         op_label = str(n.meta.get("nccl_op") or n.op or "Comm")
+        raw_comm_name = str(n.meta.get("kernel_name") or n.op or op_label)
         short_lbl = taxonomy.short_kernel_label(op_label, "Comm", n.op)
         is_strag = 1 if n.node_id in straggler_nids else 0
         _push_event(
@@ -428,7 +778,7 @@ def build_timeline_index(
             n.stream,
             LANE_COMM,
             "comm",
-            op_label,
+            raw_comm_name,
             short_lbl,
             pg,
             ns - t_min_us,
@@ -503,6 +853,15 @@ def build_timeline_index(
                     start_us REAL NOT NULL,
                     end_us REAL NOT NULL
                 );
+                CREATE TABLE nvtx (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    rank INTEGER NOT NULL,
+                    start_us REAL NOT NULL,
+                    end_us REAL NOT NULL,
+                    label TEXT NOT NULL,
+                    phase TEXT NOT NULL,
+                    depth INTEGER NOT NULL
+                );
                 """
             )
             cur.executemany("INSERT INTO strings(id, text) VALUES (?, ?)", strings_list)
@@ -531,9 +890,15 @@ def build_timeline_index(
                     "INSERT INTO phases(rank, phase, start_us, end_us) VALUES (?, ?, ?, ?)",
                     phase_rows,
                 )
+            if nvtx_rows:
+                cur.executemany(
+                    "INSERT INTO nvtx(rank, start_us, end_us, label, phase, depth) VALUES (?, ?, ?, ?, ?, ?)",
+                    nvtx_rows,
+                )
             cur.execute("CREATE INDEX idx_barriers_t ON barriers(t_us)")
             cur.execute("CREATE INDEX idx_syncs_t ON syncs(t_us)")
             cur.execute("CREATE INDEX idx_phases_se ON phases(start_us, end_us)")
+            cur.execute("CREATE INDEX idx_nvtx_rse ON nvtx(rank, start_us, end_us)")
 
             meta_items = [
                 ("schema_version", TIMELINE_INDEX_SCHEMA),
@@ -546,6 +911,7 @@ def build_timeline_index(
                 ("barrier_count", str(len(barrier_rows))),
                 ("sync_count", str(len(sync_rows))),
                 ("phase_count", str(len(phase_rows))),
+                ("nvtx_count", str(len(nvtx_rows))),
             ]
             cur.executemany("INSERT INTO meta(k, v) VALUES (?, ?)", meta_items)
             con.commit()
@@ -565,117 +931,444 @@ def build_timeline_index(
         "barrier_count": len(barrier_rows),
         "sync_count": len(sync_rows),
         "phase_count": len(phase_rows),
+        "nvtx_count": len(nvtx_rows),
         "size_bytes": dst.stat().st_size if dst.exists() else 0,
     }
 
 
+def _merge_compute_pass(
+    items: list[list[Any]],
+    cur_gap_us: float,
+    *,
+    match_label: bool,
+) -> list[list[Any]]:
+    """Merge adjacent compute runs strictly within the SAME L1 category (never across categories).
+
+    Each item is ``[s, e, cat, lbl, raw_name, stream, cnt, best_dur]``.
+    """
+    if len(items) <= 1:
+        return items
+    out: list[list[Any]] = [items[0]]
+    for x in items[1:]:
+        p = out[-1]
+        if x[2] == p[2] and (not match_label or x[3] == p[3]) and x[0] <= p[1] + cur_gap_us:
+            if x[1] > p[1]:
+                p[1] = x[1]
+            p[6] += x[6]
+            if x[7] > p[7]:
+                p[3] = x[3]
+                p[4] = x[4]
+                p[5] = x[5]
+                p[7] = x[7]
+        else:
+            out.append(x)
+    return out
+
+
 def _coalesce_compute_blocks(
-    blocks: list[tuple[float, float, str, str]],
+    blocks: list[tuple[Any, ...]],
     gap_us: float,
     max_items: int,
+    *,
+    span_ms: float | None = None,
+    intern_name: Callable[[str], int] | None = None,
 ) -> tuple[list[list[Any]], bool]:
+    """Category-preserving, gap-free LOD coalescing for Compute kernels.
+
+    Guarantees:
+      1. NEVER merges adjacent blocks of different L1 categories (GEMM/Attn/GDN/MoE/Norm stay crisp).
+      2. Preserves short labels when ``span_ms <= 500ms`` unless adaptive LOD is needed.
+      3. NEVER drops blocks into Swiss-cheese blank gaps: when dense kernels exceed ``max_items``,
+         progressively coalesces same-category runs and absorbs sub-pixel contiguous slivers into
+         their immediate busy neighbor while keeping real GPU idle gaps intact.
+    """
     if not blocks:
         return [], False
-    blocks.sort(key=lambda x: (x[0], x[1]))
-    out: list[tuple[float, float, str, str]] = [blocks[0]]
-    for s, e, cat, lbl in blocks[1:]:
-        ps, pe, pcat, plbl = out[-1]
-        if cat == pcat and lbl == plbl and s <= pe + gap_us:
-            if e > pe:
-                out[-1] = (ps, e, pcat, plbl)
-        elif gap_us > 50.0 and cat == pcat and s <= pe + gap_us:
-            if e > pe:
-                out[-1] = (ps, e, pcat, plbl if (pe - ps) >= (e - s) else lbl)
-        elif s < pe:
-            if e > pe:
-                out.append((pe, e, cat, lbl))
+
+    # Normalize 4-tuple (legacy) or 6-tuple (rich) -> [s, e, cat, lbl, raw_name, stream, cnt, best_dur]
+    norm: list[list[Any]] = []
+    for b in blocks:
+        s = float(b[0])
+        e = float(b[1])
+        if e <= s:
+            continue
+        cat = str(b[2])
+        lbl = str(b[3])
+        raw_name = str(b[4]) if len(b) > 4 else lbl
+        stream = str(b[5]) if len(b) > 5 else ""
+        norm.append([s, e, cat, lbl, raw_name, stream, 1, e - s])
+    if not norm:
+        return [], False
+
+    norm.sort(key=lambda x: (x[0], -(x[1] - x[0])))
+
+    # Stage 0: Flatten overlapping concurrent compute streams without losing coverage or mixing L1 categories
+    cur: list[list[Any]] = [norm[0]]
+    for x in norm[1:]:
+        p = cur[-1]
+        if x[0] < p[1]:
+            if x[2] == p[2]:
+                if x[1] > p[1]:
+                    p[1] = x[1]
+                p[6] += x[6]
+                if x[7] > p[7]:
+                    p[3] = x[3]
+                    p[4] = x[4]
+                    p[5] = x[5]
+                    p[7] = x[7]
+            elif x[1] > p[1]:
+                # Keep non-overlapping tail of different category cleanly separated
+                tail_dur = x[1] - p[1]
+                cur.append([p[1], x[1], x[2], x[3], x[4], x[5], x[6], tail_dur])
         else:
-            out.append((s, e, cat, lbl))
+            cur.append(x)
 
+    eff_span_us = (float(span_ms) * 1e3) if (span_ms is not None and span_ms > 0) else max(1000.0, cur[-1][1] - cur[0][0])
+    preserve_labels = eff_span_us <= 500_000.0
+    px_us = eff_span_us / max(max_items, 1)
+
+    # Stage 1: Initial LOD merge (strictly same category; also same label when span <= 500ms)
+    cur = _merge_compute_pass(cur, gap_us, match_label=True)
+    if not preserve_labels and gap_us > 50.0:
+        cur = _merge_compute_pass(cur, gap_us, match_label=False)
+
+    # Stage 2: Adaptive same-category coalescing if exceeding max_items
+    if len(cur) > max_items:
+        g = max(gap_us, 15.0)
+        limit_g = max(g * 2.0, px_us * 1.5)
+        while len(cur) > max_items and g <= limit_g:
+            g *= 2.0
+            cur = _merge_compute_pass(cur, g, match_label=True)
+
+    if len(cur) > max_items:
+        g = max(gap_us, 15.0)
+        limit_g = max(g * 2.0, px_us * 1.5)
+        while len(cur) > max_items and g <= limit_g:
+            g *= 2.0
+            cur = _merge_compute_pass(cur, g, match_label=False)
+
+    # Stage 3: Bounded micro-sliver absorption (ONLY true sub-pixel glue < min(35us, 0.30*px_us), zero snowballing!)
+    if len(cur) > max_items:
+        idle_gap_us = max(25.0, px_us * 0.5)
+        max_sliver_us = min(35.0, max(10.0, px_us * 0.30))
+        sliver_us = min(max_sliver_us, max(5.0, px_us * 0.12))
+        while len(cur) > max_items and sliver_us <= max_sliver_us + 1e-6:
+            nxt: list[list[Any]] = []
+            n_cur = len(cur)
+            i = 0
+            changed = False
+            while i < n_cur:
+                item = cur[i]
+                dur_i = item[1] - item[0]
+                if dur_i < sliver_us:
+                    left = nxt[-1] if nxt else None
+                    right = cur[i + 1] if (i + 1) < n_cur else None
+                    cont_l = left is not None and (item[0] - left[1]) <= idle_gap_us
+                    cont_r = right is not None and (right[0] - item[1]) <= idle_gap_us
+                    if cont_l and cont_r and left[2] == right[2]:
+                        # Sandwiched micro-sliver between two same-category blocks -> bridge seamlessly
+                        left[1] = item[1]
+                        left[6] += item[6]
+                        changed = True
+                        i += 1
+                        continue
+                    # Only absorb ultra-tiny dust (< 18us) into a strictly larger original neighbor
+                    if dur_i < min(18.0, sliver_us):
+                        if cont_l and (not cont_r or left[7] >= right[7]) and left[7] >= dur_i * 2.5:
+                            left[1] = item[1]
+                            left[6] += item[6]
+                            changed = True
+                            i += 1
+                            continue
+                        if cont_r and right[7] >= dur_i * 2.5:
+                            right[0] = item[0]
+                            right[6] += item[6]
+                            changed = True
+                            i += 1
+                            continue
+                nxt.append(item)
+                i += 1
+            cur = _merge_compute_pass(nxt, max(gap_us, min(idle_gap_us, sliver_us)), match_label=False)
+            if not changed or sliver_us >= max_sliver_us:
+                break
+            sliver_us = min(max_sliver_us, sliver_us * 2.0)
+
+    # Stage 4: Cluster-aware dominant-category tiling (strictly <= max_items, ZERO Swiss-cheese holes, preserves real idle gaps!)
     truncated = False
-    if len(out) > max_items:
+    if len(cur) > max_items:
         truncated = True
-        n = len(out)
-        kept = []
-        for k in range(max_items):
-            a = (k * n) // max_items
-            b = ((k + 1) * n) // max_items
-            if b > a:
-                best = max(range(a, b), key=lambda i: out[i][1] - out[i][0])
-                kept.append(out[best])
-        out = kept
+        idle_gap_us = max(25.0, px_us * 0.6)
+        clusters: list[list[list[Any]]] = [[cur[0]]]
+        for it in cur[1:]:
+            if it[0] - clusters[-1][-1][1] > idle_gap_us:
+                clusters.append([it])
+            else:
+                clusters[-1].append(it)
 
-    return [[round(s / 1e3, 3), round(e / 1e3, 3), cat, lbl] for s, e, cat, lbl in out], truncated
+        def _tile_slice(slice_items: list[list[Any]], slots: int) -> list[list[Any]]:
+            m = len(slice_items)
+            if m <= slots:
+                return slice_items
+            tiled: list[list[Any]] = []
+            for k in range(slots):
+                a = (k * m) // slots
+                b = ((k + 1) * m) // slots
+                if b <= a:
+                    continue
+                b_start = slice_items[a][0]
+                b_end = slice_items[b - 1][1]
+                b_span = max(1e-6, b_end - b_start)
+                cat_dur: dict[str, float] = defaultdict(float)
+                cat_best: dict[str, list[Any]] = {}
+                tot_busy = 0.0
+                tot_cnt = 0
+                for idx in range(a, b):
+                    it = slice_items[idx]
+                    d = it[1] - it[0]
+                    tot_busy += d
+                    tot_cnt += it[6]
+                    cat_dur[it[2]] += d
+                    if it[2] not in cat_best or d > cat_best[it[2]][7]:
+                        cat_best[it[2]] = it
+                dom_cat = max(cat_dur.items(), key=lambda kv: kv[1])[0]
+                rep = cat_best[dom_cat]
+                if tot_busy / b_span >= 0.45:
+                    tiled.append([b_start, b_end, dom_cat, rep[3], rep[4], rep[5], tot_cnt, rep[7]])
+                else:
+                    tiled.append(rep)
+            return tiled
+
+        if len(clusters) <= max_items:
+            # Allocate slots proportionally to cluster item counts (each cluster gets >= 1 slot)
+            total_items = len(cur)
+            alloc = [1] * len(clusters)
+            rem = max_items - len(clusters)
+            if rem > 0:
+                extras = [
+                    (idx, max(0, len(cl) - 1))
+                    for idx, cl in enumerate(clusters)
+                ]
+                extra_sum = sum(ex for _, ex in extras)
+                if extra_sum > 0:
+                    fracs: list[tuple[float, int]] = []
+                    used = 0
+                    for idx, ex in extras:
+                        raw_add = (rem * ex) / extra_sum
+                        add_i = min(ex, int(raw_add))
+                        alloc[idx] += add_i
+                        used += add_i
+                        fracs.append((raw_add - add_i, idx))
+                    leftover = rem - used
+                    for _, idx in sorted(fracs, reverse=True):
+                        if leftover <= 0:
+                            break
+                        if alloc[idx] < len(clusters[idx]):
+                            alloc[idx] += 1
+                            leftover -= 1
+            kept: list[list[Any]] = []
+            for cl, slots in zip(clusters, alloc):
+                kept.extend(_tile_slice(cl, slots))
+        else:
+            kept = _tile_slice(cur, max_items)
+
+        cur = _merge_compute_pass(kept, 1.0, match_label=False)
+
+    if intern_name is not None:
+        return [
+            [
+                round(it[0] / 1e3, 3),
+                round(it[1] / 1e3, 3),
+                it[2],
+                it[3],
+                intern_name(it[4]),
+                it[5],
+                int(it[6]),
+            ]
+            for it in cur
+        ], truncated
+
+    return [[round(it[0] / 1e3, 3), round(it[1] / 1e3, 3), it[2], it[3]] for it in cur], truncated
 
 
 def _coalesce_dma_blocks(
-    blocks: list[tuple[float, float, str]],
+    blocks: list[tuple[Any, ...]],
     gap_us: float,
     max_items: int,
+    *,
+    span_ms: float | None = None,
+    intern_name: Callable[[str], int] | None = None,
 ) -> tuple[list[list[Any]], bool]:
     if not blocks:
         return [], False
-    blocks.sort(key=lambda x: (x[0], x[1]))
-    out: list[tuple[float, float, str]] = [blocks[0]]
-    for s, e, lbl in blocks[1:]:
-        ps, pe, plbl = out[-1]
-        if lbl == plbl and s <= pe + gap_us:
-            if e > pe:
-                out[-1] = (ps, e, plbl)
-        elif s < pe:
-            if e > pe:
-                out.append((pe, e, lbl))
-        else:
-            out.append((s, e, lbl))
+    norm: list[list[Any]] = []
+    for b in blocks:
+        s = float(b[0])
+        e = float(b[1])
+        if e <= s:
+            continue
+        lbl = str(b[2])
+        raw_name = str(b[3]) if len(b) > 3 else lbl
+        stream = str(b[4]) if len(b) > 4 else ""
+        norm.append([s, e, lbl, raw_name, stream, e - s])
+    if not norm:
+        return [], False
+    norm.sort(key=lambda x: (x[0], -(x[1] - x[0])))
+
+    def _merge_dma(items: list[list[Any]], g: float) -> list[list[Any]]:
+        if len(items) <= 1:
+            return items
+        out: list[list[Any]] = [items[0]]
+        for x in items[1:]:
+            p = out[-1]
+            if x[2] == p[2] and x[0] <= p[1] + g:
+                if x[1] > p[1]:
+                    p[1] = x[1]
+                if x[5] > p[5]:
+                    p[3], p[4], p[5] = x[3], x[4], x[5]
+            elif x[0] < p[1]:
+                if x[1] > p[1]:
+                    out.append([p[1], x[1], x[2], x[3], x[4], x[1] - p[1]])
+            else:
+                out.append(x)
+        return out
+
+    cur = _merge_dma(norm, gap_us)
+    eff_span_us = (float(span_ms) * 1e3) if (span_ms is not None and span_ms > 0) else max(1000.0, cur[-1][1] - cur[0][0])
+    px_us = eff_span_us / max(max_items, 1)
+    g = max(gap_us, 20.0)
+    limit_g = max(g * 2.0, px_us * 2.5)
+    while len(cur) > max_items and g <= limit_g:
+        g *= 2.0
+        cur = _merge_dma(cur, g)
+
     truncated = False
-    if len(out) > max_items:
+    if len(cur) > max_items:
         truncated = True
-        n = len(out)
+        n = len(cur)
         kept = []
         for k in range(max_items):
             a = (k * n) // max_items
             b = ((k + 1) * n) // max_items
             if b > a:
-                best = max(range(a, b), key=lambda i: out[i][1] - out[i][0])
-                kept.append(out[best])
-        out = kept
-    return [[round(s / 1e3, 3), round(e / 1e3, 3), lbl] for s, e, lbl in out], truncated
+                b_start, b_end = cur[a][0], cur[b - 1][1]
+                tot_busy = sum(cur[i][1] - cur[i][0] for i in range(a, b))
+                best = max(range(a, b), key=lambda i: cur[i][1] - cur[i][0])
+                rep = cur[best]
+                if tot_busy / max(1e-6, b_end - b_start) >= 0.45:
+                    kept.append([b_start, b_end, rep[2], rep[3], rep[4], rep[5]])
+                else:
+                    kept.append(rep)
+        cur = kept
+
+    if intern_name is not None:
+        return [
+            [round(it[0] / 1e3, 3), round(it[1] / 1e3, 3), it[2], intern_name(it[3]), it[4]]
+            for it in cur
+        ], truncated
+
+    return [[round(it[0] / 1e3, 3), round(it[1] / 1e3, 3), it[2]] for it in cur], truncated
 
 
 def _coalesce_comm_blocks(
-    blocks: list[tuple[float, float, float, str, str, int]],
+    blocks: list[tuple[Any, ...]],
     gap_us: float,
     max_items: int,
+    *,
+    span_ms: float | None = None,
+    intern_name: Callable[[str], int] | None = None,
 ) -> tuple[list[list[Any]], bool]:
     if not blocks:
         return [], False
-    blocks.sort(key=lambda x: (x[0], x[1]))
-    out: list[tuple[float, float, float, str, str, int]]
-    if gap_us <= 50.0:
-        out = blocks
-    else:
-        out = [blocks[0]]
-        for s, e, rv, op, pg, strag in blocks[1:]:
-            ps, pe, prv, pop, ppg, pstrag = out[-1]
-            if op == pop and pg == ppg and s <= pe + gap_us and (rv - s) <= gap_us and (prv - ps) <= gap_us:
-                out[-1] = (ps, max(pe, e), max(prv, rv), pop, ppg, 1 if (pstrag or strag) else 0)
+    norm: list[list[Any]] = []
+    for b in blocks:
+        s = float(b[0])
+        e = float(b[1])
+        if e <= s:
+            continue
+        rv = max(s, min(e, float(b[2])))
+        op = str(b[3])
+        pg = str(b[4])
+        strag = 1 if b[5] else 0
+        raw_name = str(b[6]) if len(b) > 6 else op
+        stream = str(b[7]) if len(b) > 7 else ""
+        norm.append([s, e, rv, op, pg, strag, raw_name, stream, e - s])
+    if not norm:
+        return [], False
+    norm.sort(key=lambda x: (x[0], -(x[1] - x[0])))
+
+    def _merge_comm(items: list[list[Any]], g: float, *, match_op: bool, preserve_wait: bool) -> list[list[Any]]:
+        if len(items) <= 1:
+            return items
+        out: list[list[Any]] = [items[0]]
+        for x in items[1:]:
+            p = out[-1]
+            same_key = (x[4] == p[4]) and (not match_op or x[3] == p[3])
+            wait_ok = (not preserve_wait) or ((x[2] - x[0]) <= g and (p[2] - p[0]) <= g)
+            if same_key and x[0] <= p[1] + g and wait_ok:
+                p[1] = max(p[1], x[1])
+                if preserve_wait:
+                    p[2] = max(p[2], x[2])
+                else:
+                    # Preserve dominant wait fraction across coalesced run
+                    w_tot = max(0.0, p[2] - p[0]) + max(0.0, x[2] - x[0])
+                    p[2] = min(p[1], p[0] + w_tot)
+                p[5] = 1 if (p[5] or x[5]) else 0
+                if x[8] > p[8]:
+                    p[3], p[6], p[7], p[8] = x[3], x[6], x[7], x[8]
             else:
-                out.append((s, e, rv, op, pg, strag))
+                out.append(x)
+        return out
+
+    cur = norm
+    if gap_us > 50.0:
+        cur = _merge_comm(cur, gap_us, match_op=True, preserve_wait=True)
+
+    eff_span_us = (float(span_ms) * 1e3) if (span_ms is not None and span_ms > 0) else max(1000.0, cur[-1][1] - cur[0][0])
+    px_us = eff_span_us / max(max_items, 1)
+    if len(cur) > max_items:
+        g = max(gap_us, 25.0)
+        limit_g = max(g * 2.0, px_us * 2.0)
+        while len(cur) > max_items and g <= limit_g:
+            g *= 2.0
+            cur = _merge_comm(cur, g, match_op=True, preserve_wait=False)
+    if len(cur) > max_items:
+        g = max(gap_us, 25.0)
+        limit_g = max(g * 2.0, px_us * 2.5)
+        while len(cur) > max_items and g <= limit_g:
+            g *= 2.0
+            cur = _merge_comm(cur, g, match_op=False, preserve_wait=False)
+
     truncated = False
-    if len(out) > max_items:
+    if len(cur) > max_items:
         truncated = True
-        n = len(out)
+        n = len(cur)
         kept = []
         for k in range(max_items):
             a = (k * n) // max_items
             b = ((k + 1) * n) // max_items
             if b > a:
-                best = max(range(a, b), key=lambda i: out[i][1] - out[i][0])
-                kept.append(out[best])
-        out = kept
+                best = max(range(a, b), key=lambda i: (cur[i][2] - cur[i][0]) * 1.5 + (cur[i][1] - cur[i][0]))
+                kept.append(cur[best])
+        cur = kept
+
+    if intern_name is not None:
+        return [
+            [
+                round(it[0] / 1e3, 3),
+                round(it[1] / 1e3, 3),
+                round(it[2] / 1e3, 3),
+                it[3],
+                it[4],
+                bool(it[5]),
+                intern_name(it[6]),
+                it[7],
+            ]
+            for it in cur
+        ], truncated
+
     return [
-        [round(s / 1e3, 3), round(e / 1e3, 3), round(rv / 1e3, 3), op, pg, bool(strag)]
-        for s, e, rv, op, pg, strag in out
+        [round(it[0] / 1e3, 3), round(it[1] / 1e3, 3), round(it[2] / 1e3, 3), it[3], it[4], bool(it[5])]
+        for it in cur
     ], truncated
 
 
@@ -699,6 +1392,7 @@ def query_timeline_window(
             "lod_ms": 0.0,
             "total_matched": 0,
             "truncated": False,
+            "names": [""],
             "per_rank": {},
             "barriers": [],
             "syncs": [],
@@ -708,9 +1402,9 @@ def query_timeline_window(
     hi_us = hi_f * 1e3
     span_ms = hi_f - lo_f
     px = max(320, min(int(px_width), 4096))
-    # <=2000ms: individual unmerged blocks (tiny 20us same-label dedup); wider: adaptive pixel LOD.
-    lod_ms = 0.0 if span_ms <= 2000.0 else max(0.05, span_ms / max(px * 0.75, 400.0))
-    merge_gap_us = 20.0 if lod_ms == 0.0 else (lod_ms * 1e3)
+    # <=500ms: exact individual kernels (tiny 10us same-label dedup); wider: category-preserving adaptive LOD.
+    lod_ms = 0.0 if span_ms <= 500.0 else max(0.05, span_ms / max(px * 0.85, 500.0))
+    merge_gap_us = 10.0 if lod_ms == 0.0 else (lod_ms * 1e3)
 
     uri = f"file:{p.resolve()}?mode=ro"
     with closing(sqlite3.connect(uri, uri=True)) as con:
@@ -730,6 +1424,7 @@ def query_timeline_window(
                 "lod_ms": round(lod_ms, 4),
                 "total_matched": 0,
                 "truncated": False,
+                "names": [""],
                 "per_rank": {},
                 "barriers": [],
                 "syncs": [],
@@ -740,47 +1435,122 @@ def query_timeline_window(
         want_set = set(want_ranks)
 
         sql = (
-            "SELECT e.rank, e.lane, e.cat_id, e.name_id, e.label_id, e.pg_id, "
+            "SELECT e.rank, e.lane, e.cat_id, e.name_id, e.label_id, e.pg_id, e.stream_id, "
             "e.s_us, e.e_us, e.rv_us, e.is_straggler "
             "FROM events_rtree rt JOIN events e ON e.id = rt.id "
             "WHERE rt.max_e > ? AND rt.min_s < ? AND rt.min_r >= ? AND rt.max_r <= ?"
         )
         rows = cur.execute(sql, (lo_us, hi_us, min_r, max_r)).fetchall()
 
-        per_rank_comp: dict[int, list[tuple[float, float, str, str]]] = defaultdict(list)
-        per_rank_comm: dict[int, list[tuple[float, float, float, str, str, int]]] = defaultdict(list)
-        per_rank_h2d: dict[int, list[tuple[float, float, str]]] = defaultdict(list)
-        per_rank_d2h: dict[int, list[tuple[float, float, str]]] = defaultdict(list)
+        per_rank_comp: dict[int, list[tuple[float, float, str, str, str, str]]] = defaultdict(list)
+        per_rank_comm: dict[int, list[tuple[float, float, float, str, str, int, str, str]]] = defaultdict(list)
+        per_rank_h2d: dict[int, list[tuple[float, float, str, str, str]]] = defaultdict(list)
+        per_rank_d2h: dict[int, list[tuple[float, float, str, str, str]]] = defaultdict(list)
         per_rank_comp_ivs: dict[int, list[tuple[float, float]]] = defaultdict(list)
         per_rank_comm_ivs: dict[int, list[tuple[float, float]]] = defaultdict(list)
+        per_rank_comm_wait_ivs: dict[int, list[tuple[float, float]]] = defaultdict(list)
+        per_rank_h2d_ivs: dict[int, list[tuple[float, float]]] = defaultdict(list)
+        per_rank_d2h_ivs: dict[int, list[tuple[float, float]]] = defaultdict(list)
         per_rank_dma_ivs: dict[int, list[tuple[float, float]]] = defaultdict(list)
 
+        comp_stream_dur: dict[int, dict[str, float]] = defaultdict(lambda: defaultdict(float))
+        comm_stream_dur: dict[int, dict[str, float]] = defaultdict(lambda: defaultdict(float))
+        h2d_stream_dur: dict[int, dict[str, float]] = defaultdict(lambda: defaultdict(float))
+        d2h_stream_dur: dict[int, dict[str, float]] = defaultdict(lambda: defaultdict(float))
+        comp_cnt: dict[int, int] = defaultdict(int)
+        comm_cnt: dict[int, int] = defaultdict(int)
+        h2d_cnt: dict[int, int] = defaultdict(int)
+        d2h_cnt: dict[int, int] = defaultdict(int)
+
+        # On-the-fly reclassification cache for pre-upgrade timeline.sqlite files
+        reclass_cache: dict[int, tuple[str, str]] = {}
+
         total_matched = 0
-        for r, lane, cat_id, name_id, label_id, pg_id, s_us, e_us, rv_us, is_strag in rows:
+        for r, lane, cat_id, name_id, label_id, pg_id, stream_id, s_us, e_us, rv_us, is_strag in rows:
             if r not in want_set:
                 continue
             cs = max(float(s_us), lo_us)
             ce = min(float(e_us), hi_us)
             if ce <= cs:
                 continue
+            dur = ce - cs
             total_matched += 1
             lbl = strings.get(label_id, "")
+            raw_name = strings.get(name_id, lbl)
+            stream_str = strings.get(stream_id, "")
+
             if lane == LANE_COMPUTE:
                 cat_l1 = taxonomy.L1_ID_TO_KEY[cat_id] if 0 <= cat_id < len(taxonomy.L1_ID_TO_KEY) else "other"
-                per_rank_comp[r].append((cs, ce, cat_l1, lbl))
+                # Keep Memset/Memcpy_DtoD off Compute even on older timeline.sqlite indexes
+                if cat_l1 == "dma":
+                    per_rank_dma_ivs[r].append((cs, ce))
+                    continue
+                if cat_l1 == "other" and raw_name:
+                    rc = reclass_cache.get(name_id)
+                    if rc is None:
+                        new_l1 = taxonomy.classify_kernel_l1(raw_name)
+                        new_lbl = taxonomy.short_kernel_label(raw_name) if new_l1 != "other" else lbl
+                        rc = (new_l1, new_lbl)
+                        reclass_cache[name_id] = rc
+                    cat_l1, lbl = rc
+                per_rank_comp[r].append((cs, ce, cat_l1, lbl, raw_name, stream_str))
                 per_rank_comp_ivs[r].append((cs, ce))
+                comp_cnt[r] += 1
+                if stream_str:
+                    comp_stream_dur[r][stream_str] += dur
             elif lane == LANE_COMM:
                 crv = max(cs, min(ce, float(rv_us)))
-                op_name = strings.get(name_id, lbl or "Comm")
+                op_name = lbl or raw_name or "Comm"
                 pg_name = strings.get(pg_id, "Comm")
-                per_rank_comm[r].append((cs, ce, crv, op_name, pg_name, int(is_strag)))
+                per_rank_comm[r].append((cs, ce, crv, op_name, pg_name, int(is_strag), raw_name, stream_str))
                 per_rank_comm_ivs[r].append((cs, ce))
+                if crv > cs:
+                    per_rank_comm_wait_ivs[r].append((cs, crv))
+                comm_cnt[r] += 1
+                if stream_str:
+                    comm_stream_dur[r][stream_str] += dur
             elif lane == LANE_H2D:
-                per_rank_h2d[r].append((cs, ce, lbl or "H2D"))
+                per_rank_h2d[r].append((cs, ce, lbl or "H2D", raw_name, stream_str))
+                per_rank_h2d_ivs[r].append((cs, ce))
                 per_rank_dma_ivs[r].append((cs, ce))
+                h2d_cnt[r] += 1
+                if stream_str:
+                    h2d_stream_dur[r][stream_str] += dur
             elif lane == LANE_D2H:
-                per_rank_d2h[r].append((cs, ce, lbl or "D2H"))
+                per_rank_d2h[r].append((cs, ce, lbl or "D2H", raw_name, stream_str))
+                per_rank_d2h_ivs[r].append((cs, ce))
                 per_rank_dma_ivs[r].append((cs, ce))
+                d2h_cnt[r] += 1
+                if stream_str:
+                    d2h_stream_dur[r][stream_str] += dur
+            elif lane == LANE_DMA_OTHER:
+                per_rank_dma_ivs[r].append((cs, ce))
+
+        # NVTX / Module ranges inside [lo_us, hi_us] (graceful fallback to phases table on older DBs)
+        per_rank_nvtx_raw: dict[int, list[tuple[float, float, str, str, int]]] = defaultdict(list)
+        has_nvtx_tbl = cur.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='nvtx'"
+        ).fetchone() is not None
+        if has_nvtx_tbl:
+            n_rows = cur.execute(
+                "SELECT rank, start_us, end_us, label, phase, depth FROM nvtx "
+                "WHERE rank >= ? AND rank <= ? AND end_us > ? AND start_us < ? "
+                "ORDER BY depth ASC, start_us ASC LIMIT 6000",
+                (min_r, max_r, lo_us, hi_us),
+            ).fetchall()
+            for r, ns, ne, nlbl, nph, ndepth in n_rows:
+                if r in want_set:
+                    per_rank_nvtx_raw[int(r)].append((float(ns), float(ne), str(nlbl), str(nph), int(ndepth)))
+        else:
+            p_rows = cur.execute(
+                "SELECT rank, start_us, end_us, phase FROM phases "
+                "WHERE rank >= ? AND rank <= ? AND end_us > ? AND start_us < ? "
+                "ORDER BY start_us ASC",
+                (min_r, max_r, lo_us, hi_us),
+            ).fetchall()
+            for r, ps, pe, pnm in p_rows:
+                if r in want_set:
+                    per_rank_nvtx_raw[int(r)].append((float(ps), float(pe), str(pnm), str(pnm), 0))
 
         # Barriers inside [lo_us, hi_us]
         b_rows = cur.execute(
@@ -812,6 +1582,8 @@ def query_timeline_window(
             (lo_us, hi_us),
         ).fetchall()
         syncs = []
+        sync_cnt_by_r: dict[int, int] = defaultdict(int)
+        sync_blk_by_r: dict[int, float] = defaultdict(float)
         for t_us, dur_us, r, blocked_us, kind in sorted(s_rows, key=lambda x: x[0]):
             if r not in want_set:
                 continue
@@ -819,6 +1591,8 @@ def query_timeline_window(
             ce = min(float(t_us) + float(dur_us), hi_us)
             if ce <= cs:
                 continue
+            sync_cnt_by_r[int(r)] += 1
+            sync_blk_by_r[int(r)] += max(float(blocked_us), ce - cs)
             syncs.append(
                 {
                     "t_ms": round(cs / 1e3, 3),
@@ -829,15 +1603,52 @@ def query_timeline_window(
                 }
             )
 
-    # Per-lane cap scales cleanly with viewport width & rank count
-    lane_cap = max(250, min(1000, int(px * 0.65)))
+    # Deduplicated symbol table for Nsight Event Inspector
+    names_list: list[str] = [""]
+    name_to_idx: dict[str, int] = {"": 0}
+
+    def _intern_resp_name(text: str) -> int:
+        s = text or ""
+        idx = name_to_idx.get(s)
+        if idx is None:
+            idx = len(names_list)
+            name_to_idx[s] = idx
+            names_list.append(s)
+        return idx
+
+    # Per-lane cap scales cleanly with viewport width
+    lane_cap = max(350, min(1400, int(px * 0.85)))
     any_truncated = False
     per_rank_out: dict[str, dict[str, Any]] = {}
     for r in want_ranks:
-        comp_out, t1 = _coalesce_compute_blocks(per_rank_comp.get(r, []), merge_gap_us, lane_cap)
-        comm_out, t2 = _coalesce_comm_blocks(per_rank_comm.get(r, []), merge_gap_us, lane_cap)
-        h2d_out, t3 = _coalesce_dma_blocks(per_rank_h2d.get(r, []), merge_gap_us, max(120, lane_cap // 2))
-        d2h_out, t4 = _coalesce_dma_blocks(per_rank_d2h.get(r, []), merge_gap_us, max(120, lane_cap // 2))
+        comp_out, t1 = _coalesce_compute_blocks(
+            per_rank_comp.get(r, []),
+            merge_gap_us,
+            lane_cap,
+            span_ms=span_ms,
+            intern_name=_intern_resp_name,
+        )
+        comm_out, t2 = _coalesce_comm_blocks(
+            per_rank_comm.get(r, []),
+            merge_gap_us,
+            lane_cap,
+            span_ms=span_ms,
+            intern_name=_intern_resp_name,
+        )
+        h2d_out, t3 = _coalesce_dma_blocks(
+            per_rank_h2d.get(r, []),
+            merge_gap_us,
+            max(160, lane_cap // 2),
+            span_ms=span_ms,
+            intern_name=_intern_resp_name,
+        )
+        d2h_out, t4 = _coalesce_dma_blocks(
+            per_rank_d2h.get(r, []),
+            merge_gap_us,
+            max(160, lane_cap // 2),
+            span_ms=span_ms,
+            intern_name=_intern_resp_name,
+        )
         ov_out = _build_overlap_states(
             per_rank_comp_ivs.get(r, []),
             per_rank_comm_ivs.get(r, []),
@@ -847,6 +1658,27 @@ def query_timeline_window(
             min_gap_us=merge_gap_us,
             max_spans=lane_cap,
         )
+        nvtx_out = _coalesce_nvtx_spans(per_rank_nvtx_raw.get(r, []), lo_us, hi_us, max_items=160)
+        stats_out = _compute_rank_stats(
+            lo_us,
+            hi_us,
+            per_rank_comp_ivs.get(r, []),
+            comp_stream_dur.get(r, {}),
+            comp_cnt.get(r, 0),
+            per_rank_comm_ivs.get(r, []),
+            per_rank_comm_wait_ivs.get(r, []),
+            comm_stream_dur.get(r, {}),
+            comm_cnt.get(r, 0),
+            per_rank_h2d_ivs.get(r, []),
+            h2d_stream_dur.get(r, {}),
+            h2d_cnt.get(r, 0),
+            per_rank_d2h_ivs.get(r, []),
+            d2h_stream_dur.get(r, {}),
+            d2h_cnt.get(r, 0),
+            per_rank_dma_ivs.get(r, []),
+            sync_count=sync_cnt_by_r.get(r, 0),
+            sync_blocked_us=sync_blk_by_r.get(r, 0.0),
+        )
         if t1 or t2 or t3 or t4:
             any_truncated = True
         per_rank_out[str(r)] = {
@@ -855,6 +1687,8 @@ def query_timeline_window(
             "h2d": h2d_out,
             "d2h": d2h_out,
             "overlap": ov_out,
+            "nvtx": nvtx_out,
+            "stats": stats_out,
         }
 
     return {
@@ -864,6 +1698,7 @@ def query_timeline_window(
         "lod_ms": round(lod_ms, 4),
         "total_matched": total_matched,
         "truncated": any_truncated,
+        "names": names_list,
         "per_rank": per_rank_out,
         "barriers": barriers,
         "syncs": syncs,
@@ -874,6 +1709,7 @@ __all__ = [
     "LANE_COMM",
     "LANE_COMPUTE",
     "LANE_D2H",
+    "LANE_DMA_OTHER",
     "LANE_H2D",
     "TIMELINE_INDEX_SCHEMA",
     "build_timeline_index",

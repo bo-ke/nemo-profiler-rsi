@@ -16,6 +16,7 @@ let SEL = new Set();
 let SORT = { key: 'order', dir: 1 };
 let LIB_FILTER = 'all'; // 'all' | 'manifest' | 'discovered' | 'indexed'
 let LIB_SEARCH = '';
+let CMP_TAB = 'l1';     // 'l1' | 'ops' | 'cfg'
 let ROUTE_SEQ = 0, ROUTE_ABORT = null;
 let BUSY_COUNT = 0;
 const ACTIVE_POLLS = new Set(); // active setTimeout handles cleared on route change
@@ -83,25 +84,37 @@ function num(v, f) {
 function delta(cur, base, dir) {
   if (cur == null || base == null || isNaN(cur) || isNaN(base) || base === 0) return { t: '', c: 'zero' };
   const pct = (cur / base - 1) * 100;
-  if (Math.abs(pct) < 0.5) return { t: '±0', c: 'zero' };
+  if (Math.abs(pct) < 0.5) return { t: '±0%', c: 'zero' };
   if (!dir) return { t: (pct > 0 ? '+' : '') + pct.toFixed(0) + '%', c: 'zero' };
   const better = (dir > 0) === (pct > 0);
   return { t: (pct > 0 ? '▲+' : '▼') + pct.toFixed(0) + '%', c: better ? 'up' : 'down' };
 }
 
 function catHue(c) {
-  if (META.palette && META.palette.hue && META.palette.hue[c]) return META.palette.hue[c];
+  const dark = isDarkTheme();
+  if (META.palette) {
+    const map = dark ? (META.palette.hue_dark || META.palette.hue) : META.palette.hue;
+    if (map && map[c]) return map[c];
+  }
   if (window.MGraphCharts && typeof window.MGraphCharts.l1Color === 'function') {
-    return window.MGraphCharts.l1Color(c, isDarkTheme());
+    return window.MGraphCharts.l1Color(c, dark);
   }
   return '#8a8a93';
 }
 
-function srcBadge(kind) {
+function kindShortLabel(kind) {
   const k = String(kind || '').toLowerCase();
-  if (k === 'nsys' || k === 'nsys_sqlite') return '<span class="src-badge src-nsys">nsys</span>';
-  if (k === 'torch_chrome' || k === 'mgraph' || k === 'chrome_trace') return '<span class="src-badge src-torch">torch</span>';
-  if (k === 'mgraph_tracker' || k === 'tracker') return '<span class="src-badge src-tracker">tracker</span>';
+  if (k === 'nsys' || k === 'nsys_sqlite' || k.includes('nsys')) return 'nsys';
+  if (k === 'mgraph_tracker' || k === 'tracker' || k.includes('tracker')) return 'tracker';
+  if (k === 'torch_chrome' || k === 'mgraph' || k === 'chrome_trace' || k.includes('torch') || k.includes('chrome')) return 'torch';
+  return '';
+}
+
+function srcBadge(kind) {
+  const short = kindShortLabel(kind);
+  if (short === 'nsys') return '<span class="src-badge src-nsys">nsys</span>';
+  if (short === 'torch') return '<span class="src-badge src-torch">torch</span>';
+  if (short === 'tracker') return '<span class="src-badge src-tracker">tracker</span>';
   return '';
 }
 
@@ -163,29 +176,24 @@ function normalizeLibItem(raw, idx) {
   };
 }
 
-// Wall-clock span budget bar (4 or 5 slices summing to ~100%)
+// Compact inline wall-clock budget strip used ONLY inside the Compare Core Metrics Matrix
 const BUDGET_SEG = [
-  ['compute', '计算', 'var(--blue)'],
+  ['compute', '纯计算', 'var(--blue)'],
   ['overlap_comm', '算通重叠', 'var(--accent)'],
   ['exposed_comm', '暴露通信', 'var(--crimson)'],
   ['exposed_dma', '暴露DMA', 'var(--s2)'],
-  ['idle', 'Idle 气泡', 'var(--pad-span)'],
+  ['idle', 'Idle', 'var(--pad-span)'],
 ];
-function budgetSegs(an) {
-  const b = (an && an.budget) || {};
-  const spanTxt = an && an.span_s != null ? `span ${an.span_s}s` : (an && an.total_ms != null ? `span ${(an.total_ms / 1000).toFixed(2)}s` : 'span');
-  return BUDGET_SEG.map(([k, lab, c]) => {
+function inlineBudgetStrip(an, label) {
+  const b = an && an.budget;
+  if (!b) return '<span class="meta dim">—</span>';
+  const segs = BUDGET_SEG.map(([k, lab, c]) => {
     const p = Number(b[k] || 0);
-    return p > 0.1
-      ? `<div class=seg data-cat="${esc(lab)}" data-pct="${p.toFixed(1)}" data-unit="of span" data-s="${esc(spanTxt)}" style="width:${p}%;background:${c}"></div>`
+    return p > 0.2
+      ? `<span class="seg" data-cat="${esc(lab)}" data-pct="${p.toFixed(1)}" data-unit="of step" data-s="${esc(label || '')}" style="width:${p}%;background:${c};height:100%;display:block"></span>`
       : '';
   }).join('');
-}
-function budgetLegend(b, withVal) {
-  const segs = b ? BUDGET_SEG.filter(([k]) => Number(b[k] || 0) > 0.05) : BUDGET_SEG;
-  return '<div class=legend>' + segs.map(([k, lab, c]) =>
-    `<span class="item" style="cursor:default"><i class=sw style="background:${c}"></i>${esc(lab)}${withVal ? ` ${Number(b[k] || 0).toFixed(1)}%` : ''}</span>`
-  ).join('') + '</div>';
+  return `<div style="display:inline-flex;width:118px;height:9px;border-radius:3px;overflow:hidden;background:var(--plane);border:1px solid var(--grid);vertical-align:middle">${segs}</div>`;
 }
 
 /* ── Async Analyze Job Launcher & Poller (Contract C) ──────── */
@@ -283,7 +291,6 @@ async function redirectLegacyMGraph(q, seq, signal) {
   const cand = q.get('cand') || '';
   const path = q.get('path') || '';
   if (!base && !cand && !path) { go('#/'); return; }
-  // Try resolving rel paths to experiment IDs from unified /api/library
   let items = [];
   try {
     const lib = await api('/api/library', { signal });
@@ -331,6 +338,7 @@ async function route() {
     if (h.startsWith('#/mgraph')) {
       await redirectLegacyMGraph(new URLSearchParams(h.split('?')[1] || ''), seq, signal);
     } else if (h.startsWith('#/compare')) {
+      document.title = '跨实验对比 · profiler_rsi';
       await renderCompare(new URLSearchParams(h.split('?')[1] || ''), seq, signal);
     } else if (h.startsWith('#/exp?')) {
       const qs = new URLSearchParams(h.slice(6));
@@ -338,6 +346,7 @@ async function route() {
     } else if (h.startsWith('#/exp/')) {
       await renderProfile({ id: decodeURIComponent(h.slice(6).split('?')[0]) }, seq, signal);
     } else {
+      document.title = '实验库 · profiler_rsi';
       await renderLibrary(seq, signal);
     }
   } catch (e) {
@@ -351,15 +360,17 @@ async function route() {
 
 /* ── place 1: UNIFIED EXPERIMENT LIBRARY (#/) ──────────────── */
 const LIB_COLS = [
-  { key: 'name', lab: '实验 / Trace', sort: s => s.name || s.id, cls: '' },
-  { key: 'model', lab: '配置 / 拓扑', sort: s => (s.config && s.config.model) || '', cls: 'txt' },
-  { key: 'tok_s', lab: 'tok/s', sort: s => (s.declared && s.declared.tok_s) || 0, cls: 'num' },
-  { key: 'mfu', lab: 'MFU', sort: s => (s.declared && s.declared.mfu) || 0, cls: 'num' },
-  { key: 'step_ms', lab: 'Step ms', sort: s => (s.measured && s.measured.step_ms) || 0, cls: 'num' },
-  { key: 'busy', lab: 'GPU Busy', sort: s => (s.measured && s.measured.gpu_busy_pct) || 0, cls: 'num' },
-  { key: 'exp_comm', lab: '暴露通信', sort: s => (s.measured && s.measured.exposed_comm_pct) || 0, cls: 'num' },
-  { key: 'indexed', lab: '索引状态', sort: s => (s.has_timeline_index ? 3 : (s.indexed ? 2 : 0)), cls: 'num' },
+  { key: 'name', lab: '实验 / Trace', sort: s => s.name || s.id, cls: '', title: '点击按名称排序' },
+  { key: 'model', lab: '配置 / 拓扑', sort: s => (s.config && s.config.model) || '', cls: 'txt', title: '模型与并行拓扑' },
+  { key: 'tok_s', lab: 'tok/s', sort: s => (s.declared && s.declared.tok_s) || 0, cls: 'num', src: 'decl', title: '声明吞吐 (manifest / run_meta)' },
+  { key: 'mfu', lab: 'MFU', sort: s => (s.declared && s.declared.mfu) || 0, cls: 'num', src: 'decl', title: '声明 MFU (manifest / run_meta)' },
+  { key: 'step_ms', lab: 'Step ms', sort: s => (s.measured && s.measured.step_ms) || 0, cls: 'num', src: 'meas', title: '实测单步墙钟跨度 (ms)' },
+  { key: 'busy', lab: 'GPU Busy', sort: s => (s.measured && s.measured.gpu_busy_pct) || 0, cls: 'num', src: 'meas', title: '实测 GPU 有效活跃占比' },
+  { key: 'exp_comm', lab: '暴露通信', sort: s => (s.measured && s.measured.exposed_comm_pct) || 0, cls: 'num', src: 'meas', title: '实测暴露通信占步长比例' },
+  { key: 'indexed', lab: '状态', sort: s => (s.has_timeline_index ? 3 : (s.indexed ? 2 : (s.legacy_cache ? 1 : 0))), cls: 'num', title: '索引状态：已索引 / 旧缓存 / 未分析' },
 ];
+
+const REDUNDANT_STATUS_FLAGS = new Set(['待索引分析', '待 MGraph 分析', '无 trace', '旧缓存']);
 
 async function renderLibrary(seq, signal) {
   const d = await api('/api/library', { signal });
@@ -368,41 +379,22 @@ async function renderLibrary(seq, signal) {
   const rawList = Array.isArray(d.items) ? d.items : (d.strategies || []);
   const allItems = rawList.map(normalizeLibItem);
   const indexedCount = allItems.filter(x => x.indexed).length;
+  const manifestCount = allItems.filter(x => x.source_origin === 'manifest').length;
   const discCount = allItems.filter(x => x.source_origin === 'discovered').length;
-  telemetry(`<span>indexed <b>${indexedCount}/${allItems.length}</b></span>` + (discCount ? `<span>discovered <b>${discCount}</b></span>` : ''));
+  telemetry(
+    `<span>indexed <b>${indexedCount}/${allItems.length}</b></span>` +
+    (discCount ? `<span>discovered <b>${discCount}</b></span>` : '')
+  );
   SEL = new Set([...SEL].filter(id => allItems.some(s => s.id === id)));
-
-  const q = LIB_SEARCH.trim().toLowerCase();
-  const filtered = allItems.filter(s => {
-    if (LIB_FILTER === 'manifest' && s.source_origin !== 'manifest') return false;
-    if (LIB_FILTER === 'discovered' && s.source_origin !== 'discovered') return false;
-    if (LIB_FILTER === 'indexed' && !s.indexed) return false;
-    if (q) {
-      const hay = `${s.name} ${s.id} ${s.sub} ${s.target} ${s.trace_kind} ${(s.config && s.config.model) || ''}`.toLowerCase();
-      if (!hay.includes(q)) return false;
-    }
-    return true;
-  });
-
-  const col = LIB_COLS.find(c => c.key === SORT.key);
-  const sorted = [...filtered].sort((a, b) => {
-    if (!col) return (a.order || 0) - (b.order || 0);
-    const x = col.sort(a), y = col.sort(b);
-    const c = (typeof x === 'string') ? x.localeCompare(y) : (x - y);
-    return c * SORT.dir;
-  });
-
-  const arr = k => SORT.key === k ? `<span class=arr>${SORT.dir > 0 ? '▲' : '▼'}</span>` : '';
-  const head = `<tr><th class="pickcell nosort"></th>` +
-    LIB_COLS.map(c => `<th class="${c.cls === 'num' ? 'num' : ''}" data-sort="${esc(c.key)}" title="点击按此列排序">${esc(c.lab)}${arr(c.key)}</th>`).join('') +
-    `<th class="nosort"></th></tr>`;
 
   const cfgSummary = (s) => {
     const c = s.config || {};
     const parts = [];
     if (c.model) parts.push(c.model);
     if (c.attn) parts.push(c.attn);
-    const topo = ['tp', 'pp', 'ep', 'cp', 'dp'].filter(k => c[k] != null && c[k] !== '').map(k => `${k.toUpperCase()}${c[k]}`);
+    const topo = ['tp', 'pp', 'ep', 'cp', 'dp']
+      .filter(k => c[k] != null && c[k] !== '')
+      .map(k => `${k.toUpperCase()}${c[k]}`);
     if (topo.length) parts.push(topo.join('·'));
     else if (c.experts != null) parts.push(`${c.experts}E·top${c.topk ?? '?'}`);
     return parts.length ? parts.join(' · ') : '—';
@@ -412,144 +404,187 @@ async function renderLibrary(seq, signal) {
     const job = ACTIVE_JOBS.get(s.target);
     if (job) {
       const pct = Math.max(4, Math.min(100, Number(job.progress_pct || 10)));
-      return `<span class="job-inline" data-job-target="${esc(s.target)}"><span class="mini-track"><i style="width:${pct}%"></i></span>${esc(job.stage || '运行中')} ${Math.round(pct)}%</span>`;
+      return `<span class="job-inline" data-job-target="${esc(s.target)}"><span class="mini-track"><i style="width:${pct}%"></i></span>${esc(job.stage || '分析中')} ${Math.round(pct)}%</span>`;
     }
-    if (s.indexed && s.has_timeline_index) {
-      return '<span class="idx-badge idx-ok" title="已建 R-Tree 时间线索引，支持毫秒级高清缩放">⚡ 已索引</span>';
+    if (s.indexed) {
+      const tip = s.has_timeline_index
+        ? '已建立统一缓存与 R-Tree 时间线索引，支持毫秒级泳道缩放'
+        : '已完成统一摘要索引';
+      return `<span class="idx-badge idx-ok" title="${esc(tip)}">已索引</span>`;
     }
     if (s.legacy_cache) {
       return `<span class="idx-badge idx-legacy" title="旧版缓存，建议升级以启用高清泳道索引">旧缓存</span>` +
         (s.target ? ` <button class="ghost" data-analyze="${esc(s.target)}" data-force="1" style="padding:1px 6px;font-size:11px">升级</button>` : '');
     }
-    if (s.indexed) {
-      return '<span class="idx-badge idx-ok">✓ 已分析</span>';
-    }
     if (s.target) {
-      return `<button class="primary" data-analyze="${esc(s.target)}" style="padding:2px 8px;font-size:11px">分析</button>`;
+      return `<span class="idx-badge idx-none">未分析</span> <button class="ghost" data-analyze="${esc(s.target)}" style="padding:1px 7px;font-size:11px;color:var(--accent)">分析</button>`;
     }
     return '<span class="idx-badge idx-none">无 trace</span>';
   };
 
-  const rows = sorted.map(s => {
-    const m = s.measured || {}, decl = s.declared || {};
-    const rkTag = s.rank_count > 0 ? `<span class="src-origin">${s.rank_count}r</span>` : '';
-    const origTag = s.source_origin === 'discovered' ? '<span class="src-origin">auto</span>' : '';
-    const flag = s.flags && s.flags.length && !s.flags.every(f => f === '待 MGraph 分析' || f === '无 trace');
-    return `<tr data-id="${esc(s.id)}" data-go="${esc(expHref(s))}" title="点击进入统一诊断工作台 → ${esc(s.name)}">
-      <td class=pickcell><input type=checkbox class=pick data-id="${esc(s.id)}" title="勾选以加入跨实验对比" ${SEL.has(s.id) ? 'checked' : ''}></td>
-      <td class=name>
-        <div><span class=nm>${esc(s.name)}</span><span class=goarrow>›</span>${srcBadge(s.trace_kind)}${rkTag}${origTag}${flag ? ` <span class="pill pill-warn flag">${esc(s.flags.join(' · '))}</span>` : ''}</div>
-        <div class=sub>${esc(s.sub || s.target || '')}</div>
-      </td>
-      <td class=txt>${esc(cfgSummary(s))}</td>
-      <td class=num>${esc(num(decl.tok_s, '{:,.0f}'))}</td>
-      <td class=num>${esc(num(decl.mfu, '{:.1%}'))}</td>
-      <td class=num>${esc(num(m.step_ms, '{:.1f}'))}</td>
-      <td class=num>${m.gpu_busy_pct != null ? `${Number(m.gpu_busy_pct).toFixed(1)}%` : '—'}</td>
-      <td class=num>${m.exposed_comm_pct != null ? `${Number(m.exposed_comm_pct).toFixed(1)}%` : '—'}</td>
-      <td class=num>${statusCell(s)}</td>
-      <td class=rm>${s.source_origin === 'manifest' ? `<span data-rm="${esc(s.id)}" title="从 manifest 移除">✕</span>` : ''}</td>
-    </tr>`;
-  }).join('');
-
   const filterPill = (k, lab, cnt) =>
-    `<button class="${LIB_FILTER === k ? 'active' : ''}" data-filter="${k}">${esc(lab)} (${cnt})</button>`;
+    `<button class="${LIB_FILTER === k ? 'active' : ''}" data-filter="${k}">${esc(lab)} <span class="dim">${cnt}</span></button>`;
 
   const baseTmpl = (d.strategies || []).find(s => s.id === d.baseline) || (d.strategies || [])[0] || null;
   view().innerHTML = `<div class="card lib">
-     <div class=head><h2>统一实验库</h2><span class=grow></span>
+     <div class=head><h2>实验库</h2><span class=grow></span>
        <span class="meta dim" id=selmeta></span>
        <button class=ghost id=addbtn title="录入新实验到 manifest">＋ 添加实验</button>
        <button class=primary id=cmpbtn disabled title="勾选 ≥2 个实验（支持 nsys / torch / tracker 跨格式对比）">对比选中</button></div>
      <div class=lib-tools>
-       <div class=mg-seg-tabs>
+       <div class=mg-seg-tabs id=lib-filters>
          ${filterPill('all', '全部', allItems.length)}
-         ${filterPill('manifest', 'Manifest', allItems.filter(x => x.source_origin === 'manifest').length)}
-         ${filterPill('discovered', '自动发现', discCount)}
+         ${manifestCount ? filterPill('manifest', 'Manifest', manifestCount) : ''}
+         ${discCount ? filterPill('discovered', '自动发现', discCount) : ''}
          ${filterPill('indexed', '已索引', indexedCount)}
        </div>
-       <input type=search id=lib-search placeholder="搜索实验名 / trace 路径 / 模型…" value="${esc(LIB_SEARCH)}">
+       <input type=search id=lib-search placeholder="筛选实验名 / 路径 / 模型…" value="${esc(LIB_SEARCH)}">
+       <span class=grow></span>
+       <span class="meta dim" style="font-size:11px"><span class="srctag decl" style="margin-left:0">声明</span> tok/s·MFU &nbsp; <span class="srctag meas" style="margin-left:0">实测</span> Step·Busy·Comm</span>
      </div>
-     ${sorted.length
-       ? `<div class=scroll style="max-height:none"><table class=lib><thead>${head}</thead><tbody>${rows}</tbody></table></div>`
-       : `<div class=empty>${allItems.length ? '当前筛选条件下无匹配实验' : '还没有实验；将 <code>--dir</code> 指向含 trace 目录或点击「＋ 添加实验」录入'}</div>`}
+     <div id=lib-table-host></div>
      </div>${addForm(baseTmpl)}`;
 
-  const upd = () => {
-    $('#cmpbtn').disabled = SEL.size < 2;
-    $('#cmpbtn').textContent = SEL.size ? `对比选中 (${SEL.size})` : '对比选中';
-    $('#selmeta').textContent = SEL.size ? `${SEL.size} 选中` : '';
+  const updSel = () => {
+    const cmpBtn = $('#cmpbtn'), selMeta = $('#selmeta');
+    if (cmpBtn) {
+      cmpBtn.disabled = SEL.size < 2;
+      cmpBtn.textContent = SEL.size ? `对比选中 (${SEL.size})` : '对比选中';
+    }
+    if (selMeta) selMeta.textContent = SEL.size ? `已选 ${SEL.size}` : '';
   };
-  upd();
 
-  view().querySelectorAll('.pick').forEach(c => {
-    c.onclick = e => {
-      e.stopPropagation();
-      c.checked ? SEL.add(c.dataset.id) : SEL.delete(c.dataset.id);
-      upd();
+  const renderTable = () => {
+    const q = LIB_SEARCH.trim().toLowerCase();
+    const filtered = allItems.filter(s => {
+      if (LIB_FILTER === 'manifest' && s.source_origin !== 'manifest') return false;
+      if (LIB_FILTER === 'discovered' && s.source_origin !== 'discovered') return false;
+      if (LIB_FILTER === 'indexed' && !s.indexed) return false;
+      if (q) {
+        const hay = `${s.name} ${s.id} ${s.sub} ${s.target} ${s.trace_kind} ${(s.config && s.config.model) || ''}`.toLowerCase();
+        if (!hay.includes(q)) return false;
+      }
+      return true;
+    });
+
+    const col = LIB_COLS.find(c => c.key === SORT.key);
+    const sorted = [...filtered].sort((a, b) => {
+      if (!col) return (a.order || 0) - (b.order || 0);
+      const x = col.sort(a), y = col.sort(b);
+      const c = (typeof x === 'string') ? x.localeCompare(y) : (x - y);
+      return c * SORT.dir;
+    });
+
+    const arr = k => SORT.key === k ? `<span class=arr>${SORT.dir > 0 ? '▲' : '▼'}</span>` : '';
+    const head = `<tr><th class="pickcell nosort"></th>` +
+      LIB_COLS.map(c => `<th class="${c.cls === 'num' ? 'num' : ''}" data-sort="${esc(c.key)}" title="${esc(c.title || '点击按此列排序')}">${esc(c.lab)}${arr(c.key)}</th>`).join('') +
+      `<th class="nosort"></th></tr>`;
+
+    const rows = sorted.map(s => {
+      const m = s.measured || {}, decl = s.declared || {};
+      const rkTag = s.rank_count > 0 ? `<span class="src-origin">${s.rank_count}r</span>` : '';
+      const origTag = s.source_origin === 'discovered' ? '<span class="src-origin">auto</span>' : '';
+      const warnFlags = (s.flags || []).filter(f => !REDUNDANT_STATUS_FLAGS.has(f));
+      return `<tr data-id="${esc(s.id)}" data-go="${esc(expHref(s))}" title="进入诊断工作台 → ${esc(s.name)}">
+        <td class=pickcell><input type=checkbox class=pick data-id="${esc(s.id)}" title="勾选加入跨实验对比" ${SEL.has(s.id) ? 'checked' : ''}></td>
+        <td class=name>
+          <div><span class=nm>${esc(s.name)}</span><span class=goarrow>›</span>${srcBadge(s.trace_kind)}${rkTag}${origTag}${warnFlags.length ? ` <span class="pill pill-warn flag">${esc(warnFlags.join(' · '))}</span>` : ''}</div>
+          <div class=sub>${esc(s.sub || s.target || '')}</div>
+        </td>
+        <td class=txt>${esc(cfgSummary(s))}</td>
+        <td class=num>${esc(num(decl.tok_s, '{:,.0f}'))}</td>
+        <td class=num>${esc(num(decl.mfu, '{:.1%}'))}</td>
+        <td class=num>${esc(num(m.step_ms, '{:.1f}'))}</td>
+        <td class=num>${m.gpu_busy_pct != null ? `${Number(m.gpu_busy_pct).toFixed(1)}%` : '—'}</td>
+        <td class=num>${m.exposed_comm_pct != null ? `${Number(m.exposed_comm_pct).toFixed(1)}%` : '—'}</td>
+        <td class=num>${statusCell(s)}</td>
+        <td class=rm>${s.source_origin === 'manifest' ? `<span data-rm="${esc(s.id)}" title="从 manifest 移除">✕</span>` : ''}</td>
+      </tr>`;
+    }).join('');
+
+    const host = $('#lib-table-host');
+    if (!host) return;
+    host.innerHTML = sorted.length
+      ? `<div class=scroll style="max-height:none"><table class=lib><thead>${head}</thead><tbody>${rows}</tbody></table></div>`
+      : `<div class=empty>${allItems.length ? '当前筛选条件下无匹配实验' : '还没有实验；将 <code>--dir</code> 指向含 trace 目录或点击「＋ 添加实验」录入'}</div>`;
+
+    host.querySelectorAll('.pick').forEach(c => {
+      c.onclick = e => {
+        e.stopPropagation();
+        c.checked ? SEL.add(c.dataset.id) : SEL.delete(c.dataset.id);
+        updSel();
+      };
+    });
+    host.querySelectorAll('th[data-sort]').forEach(th => {
+      th.onclick = () => {
+        const k = th.dataset.sort;
+        if (SORT.key === k) SORT.dir *= -1;
+        else { SORT.key = k; SORT.dir = (k === 'name' || k === 'model') ? 1 : -1; }
+        renderTable();
+      };
+    });
+    host.querySelectorAll('tr[data-go]').forEach(tr => {
+      tr.onclick = e => {
+        if (e.target.closest('.pick') || e.target.closest('[data-rm]') || e.target.closest('[data-analyze]')) return;
+        go(tr.dataset.go);
+      };
+    });
+    host.querySelectorAll('[data-analyze]').forEach(btn => {
+      btn.onclick = e => {
+        e.stopPropagation();
+        const target = btn.dataset.analyze;
+        const force = btn.dataset.force === '1';
+        btn.disabled = true;
+        btn.textContent = '提交中…';
+        startAnalyzeJob(target, { force }, {
+          onUpdate(st) {
+            if (seq !== ROUTE_SEQ) return;
+            const cell = btn.parentNode;
+            if (cell) {
+              const pct = Math.max(4, Math.min(100, Number(st.progress_pct || 10)));
+              cell.innerHTML = `<span class="job-inline"><span class="mini-track"><i style="width:${pct}%"></i></span>${esc(st.stage || '分析中')} ${Math.round(pct)}%</span>`;
+            }
+          },
+          onDone() {
+            toast('分析与索引构建完成');
+            if (seq === ROUTE_SEQ) route();
+          },
+          onError(err) {
+            toast('分析失败: ' + err.message);
+            if (seq === ROUTE_SEQ) renderTable();
+          },
+        });
+      };
+    });
+    host.querySelectorAll('[data-rm]').forEach(n => {
+      n.onclick = async e => {
+        e.stopPropagation();
+        if (!confirm('移除实验 ' + n.dataset.rm + ' ?')) return;
+        try {
+          await api('/api/exp/' + encodeURIComponent(n.dataset.rm), { method: 'DELETE' });
+          toast('已移除');
+          route();
+        } catch (err) {
+          toast('移除失败: ' + err.message);
+        }
+      };
+    });
+  };
+
+  updSel();
+  renderTable();
+
+  view().querySelectorAll('#lib-filters [data-filter]').forEach(b => {
+    b.onclick = () => {
+      LIB_FILTER = b.dataset.filter;
+      view().querySelectorAll('#lib-filters [data-filter]').forEach(x => x.classList.toggle('active', x === b));
+      renderTable();
     };
-  });
-  view().querySelectorAll('th[data-sort]').forEach(th => {
-    th.onclick = () => {
-      const k = th.dataset.sort;
-      if (SORT.key === k) SORT.dir *= -1;
-      else { SORT.key = k; SORT.dir = (k === 'name' || k === 'model') ? 1 : -1; }
-      renderLibrary(seq, signal);
-    };
-  });
-  view().querySelectorAll('[data-filter]').forEach(b => {
-    b.onclick = () => { LIB_FILTER = b.dataset.filter; renderLibrary(seq, signal); };
   });
   const searchEl = $('#lib-search');
   if (searchEl) {
-    searchEl.oninput = () => { LIB_SEARCH = searchEl.value; renderLibrary(seq, signal); };
+    searchEl.oninput = () => { LIB_SEARCH = searchEl.value; renderTable(); };
   }
-  view().querySelectorAll('tr[data-go]').forEach(tr => {
-    tr.onclick = e => {
-      if (e.target.closest('.pick') || e.target.closest('[data-rm]') || e.target.closest('[data-analyze]')) return;
-      go(tr.dataset.go);
-    };
-  });
-  view().querySelectorAll('[data-analyze]').forEach(btn => {
-    btn.onclick = e => {
-      e.stopPropagation();
-      const target = btn.dataset.analyze;
-      const force = btn.dataset.force === '1';
-      btn.disabled = true;
-      btn.textContent = '提交中…';
-      startAnalyzeJob(target, { force }, {
-        onUpdate(st) {
-          if (seq !== ROUTE_SEQ) return;
-          const cell = btn.parentNode;
-          if (cell) {
-            const pct = Math.max(4, Math.min(100, Number(st.progress_pct || 10)));
-            cell.innerHTML = `<span class="job-inline"><span class="mini-track"><i style="width:${pct}%"></i></span>${esc(st.stage || '分析中')} ${Math.round(pct)}%</span>`;
-          }
-        },
-        onDone() {
-          toast('分析与索引构建完成');
-          if (seq === ROUTE_SEQ) route();
-        },
-        onError(err) {
-          toast('分析失败: ' + err.message);
-          if (seq === ROUTE_SEQ) renderLibrary(seq, signal);
-        },
-      });
-    };
-  });
-  view().querySelectorAll('[data-rm]').forEach(n => {
-    n.onclick = async e => {
-      e.stopPropagation();
-      if (!confirm('移除实验 ' + n.dataset.rm + ' ?')) return;
-      try {
-        await api('/api/exp/' + encodeURIComponent(n.dataset.rm), { method: 'DELETE' });
-        toast('已移除');
-        route();
-      } catch (err) {
-        toast('移除失败: ' + err.message);
-      }
-    };
-  });
   $('#cmpbtn').onclick = () => {
     if (SEL.size >= 2) {
       const ids = [...SEL];
@@ -620,8 +655,23 @@ function wireAddForm() {
 /* ── place 2: UNIFIED SINGLE-EXPERIMENT WORKBENCH (#/exp/...) ─ */
 function buildUnifiedKpiTiles(meta, summary) {
   const decl = (meta && (meta.declared || meta.perf)) || {};
-  const obs = (summary && summary.observe) || {};
-  const diag = (summary && summary.diagnose) || null;
+  const meter = (pct, bad) => `<div class=meter><i style="width:${Math.max(0, Math.min(100, Number(pct || 0))).toFixed(1)}%;${bad ? 'background:var(--warn)' : ''}"></i></div>`;
+  const tile = (k, v, sub, m, flag) =>
+    `<div class="stat ${flag ? 'flag' : ''}"><div class=k>${esc(k)}</div><div class=v style="font-family:var(--mono);font-variant-numeric:tabular-nums;font-size:19px">${esc(v)}</div>${m || ''}${sub ? `<div class=sub>${esc(sub)}</div>` : ''}</div>`;
+
+  // Unindexed fallback: concise declared metrics + format tile
+  if (!summary || !summary.observe) {
+    const tiles = [];
+    if (decl.tok_s != null) tiles.push(tile('tok/s/GPU (声明)', num(decl.tok_s, '{:,.0f}'), null, null, false));
+    if (decl.mfu != null) tiles.push(tile('MFU (声明)', num(decl.mfu, '{:.1%}'), null, meter(Number(decl.mfu) * 100), false));
+    if (decl.tflops != null) tiles.push(tile('TFLOP/s (声明)', num(decl.tflops, '{:.1f}'), null, null, false));
+    const kindLab = kindShortLabel(meta && meta.trace_kind) || 'trace';
+    const rkTxt = meta && meta.rank_count ? `${meta.rank_count} Rank${meta.rank_count === 1 ? '' : 's'} · ${kindLab}` : kindLab;
+    tiles.push(tile('规模 / 源格式', rkTxt, '未完成索引分析', null, false));
+    return `<div class=stats>${tiles.join('')}</div>`;
+  }
+
+  const obs = summary.observe || {};
   const s = obs.summary || {};
   const cp = obs.critical_path || {};
   const co = obs.comm_overlap || {};
@@ -629,39 +679,96 @@ function buildUnifiedKpiTiles(meta, summary) {
   const ds = obs.device_sync_serialization || {};
   const dma = obs.dma_window_analysis || {};
   const sb = obs.sync_bubbles || {};
-  const ac = (summary && summary.analysis_compat) || {};
+  const wo = (obs.module_overlap && obs.module_overlap.wall_overlap) || {};
+  const ac = summary.analysis_compat || {};
 
-  const meter = (pct, bad) => `<div class=meter><i style="width:${Math.max(0, Math.min(100, Number(pct || 0))).toFixed(1)}%;${bad ? 'background:var(--warn)' : ''}"></i></div>`;
-  const tile = (k, v, sub, m, flag, tag) => `<div class="stat ${flag ? 'flag' : ''}"><div class=k>${esc(k)}${tag ? `<span class="srctag ${tag === '声明' ? 'decl' : 'meas'}">${tag}</span>` : ''}</div><div class=v>${esc(v)}</div>${m || ''}${sub ? `<div class=sub>${esc(sub)}</div>` : ''}</div>`;
+  // 1. 步长 (Step Span) + declared MFU / tok/s subtitle if present
+  const spanMs = Number(s.step_span_ms || wo.span_ms || ac.total_ms || 0);
+  const cpMs = Number(cp.path_length_ms || 0);
+  const cpPct = spanMs > 0 ? (100 * cpMs / spanMs) : 0;
+  const declParts = [];
+  if (decl.mfu != null) declParts.push(`MFU ${num(decl.mfu, '{:.1%}')}`);
+  if (decl.tok_s != null) declParts.push(`${num(decl.tok_s, '{:,.0f}')} tok/s`);
+  else if (decl.tflops != null) declParts.push(`${num(decl.tflops, '{:.1f}')} TF/s`);
+  const stepSub = declParts.length
+    ? `声明 ${declParts.join(' · ')}`
+    : (cpMs > 0 ? `关键路径 |P| ${num(cpMs, '{:.1f}ms')} (${cpPct.toFixed(0)}%)` : `${Number(s.kernel_events || 0).toLocaleString()} kernels`);
 
-  const tiles = [];
-  if (decl.tok_s != null) tiles.push(tile('tok/s/GPU', num(decl.tok_s, '{:,.0f}'), null, null, false, '声明'));
-  if (decl.tflops != null) tiles.push(tile('TFLOP/s', num(decl.tflops, '{:.1f}'), null, null, false, '声明'));
-  if (decl.mfu != null) tiles.push(tile('MFU', num(decl.mfu, '{:.1%}'), null, meter(Number(decl.mfu) * 100), false, '声明'));
-
-  if (summary && summary.observe) {
-    const ranks = s.ranks || [];
-    const spanMs = Number(s.step_span_ms || ac.total_ms || 0);
-    const cpMs = Number(cp.path_length_ms || 0);
-    const cpPct = spanMs > 0 ? (100 * cpMs / spanMs) : 0;
-    const busyPct = hs.applicable ? Number(hs.gpu_busy_pct || 0) : (ac.gpu_busy_pct != null ? Number(ac.gpu_busy_pct) : null);
-    const commRec = (co.comm_by_kind && Object.values(co.comm_by_kind)[0]) || null;
-    const commExp = Number(co.total_exposed_comm_ms != null ? co.total_exposed_comm_ms : (ac.comm_exposed_ms || 0));
-    const commWait = commRec ? Number(commRec.barrier_wait_per_rank_ms || 0) : 0;
-    const commCov = commRec ? Number(commRec.coverage_pct || 0) : Number(ac.comm_overlap_pct || 0);
-    const dmaExp = Number(co.total_exposed_memcpy_ms != null ? co.total_exposed_memcpy_ms : (ac.dma_exposed_ms || 0));
-    const holMs = Number(dma.hol_blocked_ms || 0);
-    const syncDrain = Number(sb.sync_drain_bubble_ms || 0);
-    const serialAsync = Number(ds.serialized_async_ms || 0);
-
-    tiles.push(tile('Step Span', num(spanMs, '{:.1f}ms'), `${ranks.length} rank${ranks.length === 1 ? '' : 's'} · ${Number(s.kernel_events || 0).toLocaleString()} kernels`, null, false, '实测'));
-    tiles.push(tile('Critical Path |P|', num(cpMs, '{:.1f}ms'), `${cpPct.toFixed(1)}% of span · gap+skew ${num(cp.gap_and_skew_ms, '{:.1f}ms')}`, meter(cpPct), false, '实测'));
-    tiles.push(tile('GPU Busy', busyPct != null ? `${busyPct.toFixed(1)}%` : '—', hs.applicable ? `idle ${num(hs.gpu_idle_ms, '{:.1f}ms')} · host stall ${num(hs.host_submission_stall_ms, '{:.1f}ms')}` : '', busyPct != null ? meter(busyPct, busyPct < 88) : null, busyPct != null && busyPct < 88, '实测'));
-    tiles.push(tile('Exposed Comm', num(commExp, '{:.1f}ms'), `wait ${num(commWait, '{:.1f}ms')} · cov ${commCov.toFixed(1)}%`, null, spanMs > 0 && commExp / spanMs > 0.08, '实测'));
-    tiles.push(tile('Exposed DMA', num(dmaExp, '{:.1f}ms'), holMs > 0 ? `HoL blocked ${num(holMs, '{:.1f}ms')}` : `bidir overlap ${Number(dma.bidir_dma_overlap_pct_of_min || 0).toFixed(1)}%`, null, holMs > 5 || (spanMs > 0 && dmaExp / spanMs > 0.05), '实测'));
-    tiles.push(tile('Sync & Serial', num(syncDrain + serialAsync, '{:.1f}ms'), `drain ${num(syncDrain, '{:.1f}ms')} · devSync ${num(serialAsync, '{:.1f}ms')}` + (diag ? ` · ${Number(diag.root_cause_count || 0)} roots` : ''), null, syncDrain > 200 || serialAsync > 20, '实测'));
+  // 2. GPU 有效计算 (gpu_busy_pct + pure/overlap split)
+  const busyPct = wo.gpu_busy_pct != null ? Number(wo.gpu_busy_pct)
+    : (hs.applicable && hs.gpu_busy_pct != null ? Number(hs.gpu_busy_pct)
+      : (ac.gpu_busy_pct != null ? Number(ac.gpu_busy_pct) : null));
+  let gpuSub = '';
+  if (wo.compute_only_pct != null) {
+    const purePct = Number(wo.compute_only_pct || 0);
+    const ovPct = Number(wo.compute_comm_overlap_pct || 0) + Number(wo.compute_dma_overlap_pct || 0);
+    gpuSub = `纯计算 ${purePct.toFixed(1)}% · 重叠 ${ovPct.toFixed(1)}%`;
+  } else if (ac.compute_only_ms != null && spanMs > 0) {
+    const purePct = 100 * Number(ac.compute_only_ms) / spanMs;
+    const ovMs = Math.max(0, Number(ac.comm_total_ms || 0) - Number(ac.comm_exposed_ms || 0));
+    const ovPct = 100 * ovMs / spanMs;
+    gpuSub = `纯计算 ${purePct.toFixed(1)}% · 重叠 ${ovPct.toFixed(1)}%`;
+  } else if (hs.applicable) {
+    gpuSub = `Idle ${num(hs.gpu_idle_ms, '{:.1f}ms')} · Host ${num(hs.host_submission_stall_ms, '{:.1f}ms')}`;
   }
-  return tiles.length ? `<div class=stats>${tiles.join('')}</div>` : '';
+
+  // 3. 暴露通信 (comm_exposed_ms + % of span + Wait w_p share)
+  const commExp = Number(
+    co.total_exposed_comm_ms != null ? co.total_exposed_comm_ms
+      : (wo.comm_only_exposed_ms != null ? wo.comm_only_exposed_ms : (ac.comm_exposed_ms || 0))
+  );
+  const expSpanPct = spanMs > 0 ? (100 * commExp / spanMs) : Number(wo.comm_only_exposed_pct || ac.comm_exposed_pct || 0);
+  const cbkList = (co.comm_by_kind && typeof co.comm_by_kind === 'object') ? Object.values(co.comm_by_kind) : [];
+  const commWaitMs = cbkList.reduce((acc, r) => acc + Number((r && r.barrier_wait_per_rank_ms) || 0), 0);
+  const commBodyMs = cbkList.reduce((acc, r) => acc + Number((r && r.comm_body_per_rank_ms) || 0), 0);
+  const waitDenom = commWaitMs + commBodyMs;
+  const commCov = wo.comm_overlap_ratio_pct != null ? Number(wo.comm_overlap_ratio_pct) : Number(ac.comm_overlap_pct || 0);
+  const commSub = `${expSpanPct.toFixed(1)}% 步长` + (
+    waitDenom > 0.05
+      ? ` · Wait w_p ${(100 * commWaitMs / waitDenom).toFixed(0)}%`
+      : (commCov > 0 ? ` · 掩盖 ${commCov.toFixed(0)}%` : '')
+  );
+
+  // 4. DMA / Sync 阻塞 (dma_exposed_ms + sync count)
+  const dmaExp = Number(
+    co.total_exposed_memcpy_ms != null ? co.total_exposed_memcpy_ms
+      : (wo.dma_only_exposed_ms != null ? wo.dma_only_exposed_ms : (ac.dma_exposed_ms || 0))
+  );
+  const devSyncCnt = Number(ds.total_sync_count || 0);
+  const streamSyncCnt = Number(sb.total_stream_sync_count || 0);
+  const totalSyncCnt = devSyncCnt + streamSyncCnt;
+  const holMs = Number(dma.hol_blocked_ms || 0);
+  const serialAsync = Number(ds.serialized_async_ms || 0);
+  const syncDrain = Number(sb.sync_drain_bubble_ms || 0);
+  let dmaSub = devSyncCnt > 0 && streamSyncCnt > 0
+    ? `Sync ${totalSyncCnt} 次 (dev ${devSyncCnt})`
+    : (devSyncCnt > 0 ? `devSync ${devSyncCnt} 次` : (streamSyncCnt > 0 ? `streamSync ${streamSyncCnt} 次` : 'Sync 0 次'));
+  if (serialAsync > 0.5) dmaSub += ` · 串行 ${num(serialAsync, '{:.1f}ms')}`;
+  else if (holMs > 0.5) dmaSub += ` · HoL ${num(holMs, '{:.1f}ms')}`;
+  else if (syncDrain > 0.5) dmaSub += ` · drain ${num(syncDrain, '{:.1f}ms')}`;
+  else if (dma.bidir_dma_overlap_pct_of_min != null && dmaExp > 0) {
+    dmaSub += ` · 双向 ${Number(dma.bidir_dma_overlap_pct_of_min).toFixed(0)}%`;
+  }
+
+  // 5. 规模 / 源格式 (N Ranks · nsys/torch + clock alignment status)
+  const ranks = Array.isArray(s.ranks) ? s.ranks : [];
+  const nRanks = Math.max(1, ranks.length || (meta && meta.rank_count) || 1);
+  const kindLab = kindShortLabel(s.trace_kind || (meta && meta.trace_kind) || s.source_kind) || 'trace';
+  const flagsObj = s.flags || {};
+  const clockUnaligned = Boolean(flagsObj.clock_unaligned_no_rendezvous || co.clock_unaligned_no_rendezvous);
+  const kCountStr = `${Number(s.kernel_events || 0).toLocaleString()} kernels`;
+  const scaleSub = nRanks <= 1
+    ? `单卡时钟 · ${kCountStr}`
+    : (clockUnaligned ? '⚠ 多卡时钟未对齐 (无 rendezvous)' : `✓ 多卡时钟已对齐 · ${kCountStr}`);
+
+  const tiles = [
+    tile('步长 (Step Span)', num(spanMs, '{:.1f}ms'), stepSub, null, false),
+    tile('GPU 有效计算', busyPct != null ? `${busyPct.toFixed(1)}%` : '—', gpuSub, busyPct != null ? meter(busyPct, busyPct < 85) : null, busyPct != null && busyPct < 85),
+    tile('暴露通信', num(commExp, '{:.1f}ms'), commSub, null, spanMs > 0 && commExp / spanMs > 0.08),
+    tile('DMA / Sync 阻塞', num(dmaExp, '{:.1f}ms'), dmaSub, null, holMs > 5 || serialAsync > 20 || syncDrain > 200 || (spanMs > 0 && dmaExp / spanMs > 0.05)),
+    tile('规模 / 源格式', `${nRanks} Rank${nRanks === 1 ? '' : 's'} · ${kindLab}`, scaleSub, null, nRanks > 1 && clockUnaligned),
+  ];
+  return `<div class=stats>${tiles.join('')}</div>`;
 }
 
 async function renderProfile(ref, seq, signal) {
@@ -695,22 +802,28 @@ async function renderProfile(ref, seq, signal) {
     } catch (_) {}
   }
 
+  document.title = `${meta.name || '实验'} · profiler_rsi`;
+
   const target = meta.target || ref.target || '';
   const indexed = Boolean(summary && summary.observe);
   const isRawTrace = Boolean(target && !/\.mgraph\.json$/i.test(target) && !/summary\.json$/i.test(target));
   const exportTraceUrl = isRawTrace ? `/api/mgraph/export-trace?path=${encodeURIComponent(target)}` : '';
   const dlReportUrl = target ? `/api/mgraph/report?path=${encodeURIComponent(target)}` : '';
 
-  telemetry(`<span>experiment <b>${esc(meta.name)}</b></span>` + (meta.rank_count ? `<span>ranks <b>${meta.rank_count}</b></span>` : ''));
+  telemetry(
+    `<span>experiment <b>${esc(meta.name)}</b></span>` +
+    (meta.rank_count ? `<span>ranks <b>${meta.rank_count}</b></span>` : '')
+  );
 
-  // Unified config + run_meta drawer
+  // Run Metadata / Config collapsed cleanly at the very bottom
   const mergedCfg = Object.assign({}, meta.config || {});
   const rm = (summary && summary.run_meta) || meta.run_meta || {};
   if (rm.git_sha && !mergedCfg.git_sha) mergedCfg.git_sha = rm.git_sha;
   if (rm.step_window && !mergedCfg.step_window) mergedCfg.step_window = JSON.stringify(rm.step_window);
+  if (target && !mergedCfg.trace) mergedCfg.trace = target;
   const cfgEntries = Object.entries(mergedCfg).filter(([, v]) => v != null && v !== '');
   const cfgDrawer = cfgEntries.length ? `
-    <details class="card fold"><summary class=head><h2>配置参数 & Run Metadata</h2><span class=grow></span>
+    <details class="card fold"><summary class=head><h2>Run Metadata &amp; 配置参数</h2><span class=grow></span>
       <span class="meta dim f-sum">${cfgEntries.length} 项</span></summary>
       <div class=fold-body><div class=cfgrid>${cfgEntries.map(([k, v]) => `<div class=cfgrp><span class=kv1>${esc(k)}</span><b>${esc(typeof v === 'object' ? JSON.stringify(v) : v)}</b></div>`).join('')}</div></div>
     </details>` : '';
@@ -723,10 +836,10 @@ async function renderProfile(ref, seq, signal) {
       ${meta.rank_count ? `<span class="src-origin">${meta.rank_count}r</span>` : ''}
       <span class=sub>${esc(meta.sub || target)}</span>
       <span class=grow></span>
-      ${tlAvail ? `<a class=ghost target=_blank rel=noopener href="${esc(tlHref)}" title="在新窗口打开外部 Tracelight 显微镜">Tracelight 显微镜 ↗</a>` : ''}
-      ${indexed && target ? `<button id=wb-recompute title="重新解析 trace 并刷新统一缓存与时间线索引">重算</button>` : ''}
-      ${indexed && target ? `<button id=wb-whatif title="运行 What-If 仿真 presets">跑 What-If</button>` : ''}
-      ${indexed && dlReportUrl ? `<a class=primary href="${esc(dlReportUrl)}" style="text-decoration:none">导出离线 HTML ↓</a>` : ''}
+      ${indexed && dlReportUrl ? `<a class=ghost href="${esc(dlReportUrl)}" title="导出离线单文件 HTML 报告">导出 HTML ↓</a>` : ''}
+      ${indexed && exportTraceUrl ? `<a class=ghost id=wb-export-trace href="${esc(exportTraceUrl)}" title="导出窗口 Perfetto Overlay 轨迹 (.json.gz)">导出窗口轨 ↓</a>` : ''}
+      ${indexed && target ? `<button class=ghost id=wb-recompute title="重新解析 trace 并刷新统一缓存与 R-Tree 时间线索引">重新索引</button>` : ''}
+      ${tlAvail ? `<a class=ghost target=_blank rel=noopener href="${esc(tlHref)}" title="在新窗口打开外部 Tracelight">Tracelight ↗</a>` : ''}
     </div>
     ${buildUnifiedKpiTiles(meta, summary)}
     <div id=wb-job-host></div>
@@ -762,7 +875,6 @@ async function renderProfile(ref, seq, signal) {
   };
 
   if ($('#wb-recompute')) $('#wb-recompute').onclick = () => triggerAnalyze({ force: true });
-  if ($('#wb-whatif')) $('#wb-whatif').onclick = () => triggerAnalyze({ force: true, what_if: true });
 
   if (!indexed) {
     if (!target) {
@@ -772,15 +884,13 @@ async function renderProfile(ref, seq, signal) {
     mgHost.innerHTML = `<div class=card><div class=empty style="max-width:48em">
       <div>该实验尚未完成统一分析与 R-Tree 时间线索引构建（<code>${esc(target)}</code>）。</div>
       <div class=btns style="margin-top:12px;justify-content:center">
-        <button class=primary id=wb-run-now>立即运行统一分析 & 构建时间线索引</button>
-        <button id=wb-run-wf>分析 + What-If 仿真</button>
+        <button class=primary id=wb-run-now>立即运行统一分析 &amp; 构建时间线索引</button>
       </div></div></div>`;
     $('#wb-run-now').onclick = () => triggerAnalyze({ force: false });
-    $('#wb-run-wf').onclick = () => triggerAnalyze({ force: true, what_if: true });
     return;
   }
 
-  // Render unified Nsight Swimlane + Overlap + Phase/Module + Collapsible Deep Passes (ZERO duplicate KPIs!)
+  // Render unified Nsight Swimlane + high-signal tabbed analytical workspace (zero duplicate KPIs)
   if (window.MGraphCharts) {
     window.MGraphCharts.renderReport(mgHost, summary, {
       target: target || ref.id,
@@ -816,106 +926,67 @@ async function renderCompare(q, seq, signal) {
   const curIds = sel.length ? sel : S.map(s => s.id);
   const cats = d.categories || [];
   const catHueMap = d.category_hue || {};
-  const getCatHue = (c) => catHueMap[c] || catHue(c);
+  const getCatHue = (c) => {
+    const dark = isDarkTheme();
+    if (!dark && catHueMap[c]) return catHueMap[c];
+    return catHue(c);
+  };
 
-  telemetry(`<span>compare <b>${S.length}</b></span><span>categories <b>${cats.length}</b></span>`);
+  telemetry(`<span>compare <b>${S.length}</b></span><span>baseline <b>${esc(b.label || b.name || base)}</b></span>`);
 
   const mval = (s, key) => {
     const a = s.analysis || {}, pf = s.perf || s.declared || {}, ms = s.measured || {};
+    if (key === 'step_ms') return ms.total_ms != null ? ms.total_ms : (a.span_s != null ? a.span_s * 1000 : undefined);
     if (pf && key in pf) return pf[key];
     if (ms && key in ms) return ms[key];
     return ({
       idle_pct: a.idle_pct, launches: a.launches, gpu_s: a.gpu_s,
       span_s: a.span_s, avg_us: a.avg_us, concurrency: a.concurrency,
-      step_ms: ms.total_ms || (a.span_s != null ? a.span_s * 1000 : undefined),
       gpu_busy_pct: ms.gpu_busy_pct != null ? ms.gpu_busy_pct : (a.idle_pct != null ? 100 - a.idle_pct : undefined),
       exposed_comm_ms: ms.comm_exposed_ms,
     })[key];
   };
 
-  // 1. Core metric matrix
-  let mx = `<table class=matrix><thead><tr><th class=row>指标</th>` + S.map(s =>
+  // Block 1: Core Metrics Diff Matrix (filter empty rows; add Step ms w/ dir=-1 + compact inline budget strip)
+  const rawMetrics = Array.isArray(d.metrics) ? d.metrics : [];
+  const metricFmt = Object.assign({ step_ms: '{:.1f}ms' }, d.metric_fmt || {});
+  const hasStepMs = S.some(s => mval(s, 'step_ms') != null);
+  const metricsList = [];
+  let insertedStep = false;
+  for (const m of rawMetrics) {
+    if (m.key === 'span_s' && hasStepMs) {
+      if (!insertedStep) {
+        metricsList.push({ key: 'step_ms', label: '步长 (Step Span)', dir: -1, src: 'measured', help: '实测单步墙钟跨度 (ms，越低越好)' });
+        insertedStep = true;
+      }
+      continue;
+    }
+    if (S.some(s => mval(s, m.key) != null)) metricsList.push(m);
+  }
+  if (hasStepMs && !insertedStep) {
+    metricsList.unshift({ key: 'step_ms', label: '步长 (Step Span)', dir: -1, src: 'measured', help: '实测单步墙钟跨度 (ms，越低越好)' });
+  }
+
+  let mx = `<table class=matrix><thead><tr><th class=row>核心指标</th>` + S.map(s =>
     `<th class="${s.id === base ? 'base' : ''}" data-base="${esc(s.id)}" title="${s.id === base ? '当前基准' : '点击设为基准'}"><span class=lab>${esc(s.label || s.name || s.id)}${srcBadge(s.trace_kind)}</span><span class=sb>${esc(s.sub || '')}</span>${s.id === base ? '<span class=basetag>◀ 基准</span>' : '<span class=setbase>设为基准</span>'}</th>`
   ).join('') + `</tr></thead><tbody>`;
-  for (const m of (d.metrics || [])) {
+  for (const m of metricsList) {
     const dirc = m.dir > 0 ? ' ↑' : m.dir < 0 ? ' ↓' : '';
-    mx += `<tr><td class=row title="${esc(m.help || '')}">${esc(m.label)}<span class=rowdir>${dirc}</span>${m.src === 'declared' ? ' <span class="srctag decl" title="manifest 手填值">声明</span>' : ''}</td>`;
+    mx += `<tr><td class=row title="${esc(m.help || '')}">${esc(m.label)}<span class=rowdir>${dirc}</span>${m.src === 'declared' ? ' <span class="srctag decl" title="manifest / run_meta 声明值">声明</span>' : ''}</td>`;
     for (const s of S) {
       const v = mval(s, m.key), bv = mval(b, m.key);
       const dl = s.id === base ? { t: '', c: 'zero' } : delta(v, bv, m.dir);
-      mx += `<td class="num ${s.id === base ? 'isbase' : ''}"><span class=v>${esc(num(v, (d.metric_fmt || {})[m.key]))}</span>${dl.t ? `<span class="d ${dl.c}">${dl.t}</span>` : ''}</td>`;
+      mx += `<td class="num ${s.id === base ? 'isbase' : ''}"><span class=v>${esc(num(v, metricFmt[m.key]))}</span>${dl.t ? `<span class="d ${dl.c}">${dl.t}</span>` : ''}</td>`;
     }
     mx += `</tr>`;
   }
-  mx += `<tr><td class=row>工作台</td>` + S.map(s => `<td class=num><a href="#/exp/${encodeURIComponent(s.id)}">打开 →</a></td>`).join('') + `</tr></tbody></table>`;
-
-  // 2. 100% Wall-clock budget bars
-  const budMax = {};
-  for (const s of S) {
-    const bb = (s.analysis && s.analysis.budget) || {};
-    for (const [k] of BUDGET_SEG) budMax[k] = Math.max(budMax[k] || 0, Number(bb[k] || 0));
+  if (S.some(s => s.analysis && s.analysis.budget)) {
+    mx += `<tr><td class=row title="墙钟结构：纯计算 / 算通重叠 / 暴露通信 / 暴露DMA / Idle（悬浮看明细）">墙钟结构</td>` +
+      S.map(s => `<td class="num ${s.id === base ? 'isbase' : ''}">${inlineBudgetStrip(s.analysis, s.label || s.name || s.id)}</td>`).join('') + `</tr>`;
   }
-  const budrows = S.map(s => {
-    const a = s.analysis || {};
-    return `<div class=catrow><div class=nm data-go="#/exp/${encodeURIComponent(s.id)}">${esc(s.label || s.name || s.id)}<span class=mb> ${(a.idle_pct || 0).toFixed(0)}% idle · ${(a.concurrency || 0).toFixed(2)}×</span></div>
-      <div class=catbar>${a.budget ? budgetSegs(a) : '<span class="meta dim" style="padding:0 8px">未索引</span>'}</div></div>`;
-  }).join('');
+  mx += `<tr><td class=row>单实验工作台</td>` + S.map(s => `<td class=num><a href="#/exp/${encodeURIComponent(s.id)}">打开 →</a></td>`).join('') + `</tr></tbody></table>`;
 
-  // 3. Unified 8+1 category composition
-  const bbc = (b.analysis && b.analysis.by_category) || {};
-  let acc = 0;
-  const guides = cats.map(c => { acc += Number(bbc[c] || 0); return acc; }).slice(0, -1);
-  const catrows = S.map(s => {
-    const bc = (s.analysis && s.analysis.by_category) || {};
-    const segs = cats.map(c => {
-      const p = Number(bc[c] || 0);
-      return p > 0 ? `<div class=seg data-cat="${esc(c)}" style="width:${p}%;background:${esc(getCatHue(c))}" data-pct="${p.toFixed(1)}" data-unit="of GPU-active" data-s="${esc(s.label || s.name || s.id)}"></div>` : '';
-    }).join('');
-    return `<div class=catrow><div class=nm data-go="#/exp/${encodeURIComponent(s.id)}">${esc(s.label || s.name || s.id)}<span class=mb> mbs${esc((s.config || {}).mbs ?? '?')}</span></div>
-      <div class=catbar>${segs}<div class=guides>${guides.map(g => `<i style="left:${g}%"></i>`).join('')}</div></div></div>`;
-  }).join('');
-  const legend = `<div class=legend>` + cats.map(c => `<span class="item" data-cat="${esc(c)}"><i class=sw style="background:${esc(getCatHue(c))}"></i>${esc(c)}</span>`).join('') + `</div>`;
-
-  // 4. Operator diff matrix
-  const opmap = {};
-  for (const s of S) {
-    for (const k of ((s.analysis && s.analysis.top_kernels) || [])) {
-      (opmap[k.name] = opmap[k.name] || { name: k.name, cat: k.cat, v: {} }).v[s.id] = k.time_pct;
-    }
-  }
-  const ops = Object.values(opmap).sort((a, b2) => ((b2.v[base] || 0) - (a.v[base] || 0))).slice(0, 20);
-  const opt = ops.length ? (`<table class=matrix><thead><tr><th class=row>kernel</th>` + S.map(s => `<th class="num ${s.id === base ? 'base' : ''}"><span class=lab>${esc(s.label || s.name || s.id)}</span></th>`).join('') + `</tr></thead><tbody>` +
-    ops.map(o => `<tr><td class=row title="${esc(o.name)}"><span class=kdot style="background:${esc(getCatHue(o.cat))}"></span>${esc(String(o.name || '').slice(0, 40))}</td>` +
-      S.map(s => {
-        const v = o.v[s.id], bv = o.v[base];
-        const dl = (s.id === base || v == null) ? { t: '', c: 'zero' } : delta(v, bv, -1);
-        return `<td class="num ${s.id === base ? 'isbase' : ''}">${v == null ? '<span class="meta dim">—</span>' : `<span class=v>${Number(v).toFixed(1)}%</span>${dl.t ? `<span class="d ${dl.c}">${dl.t}</span>` : ''}`}</td>`;
-      }).join('') + `</tr>`).join('') + `</tbody></table>`) : '<div class=empty>暂无已索引算子明细</div>';
-
-  // 5. Config & topology diff matrix
-  let cf = `<table class=matrix><thead><tr><th class=row>参数</th>` + S.map(s => `<th class="num ${s.id === base ? 'base' : ''}"><span class=lab>${esc(s.label || s.name || s.id)}</span></th>`).join('') + `</tr></thead><tbody>`;
-  for (const r of (d.config_rows || [])) {
-    cf += `<tr><td class=row>${esc(r.label)}</td>`;
-    let prev = null;
-    for (const s of S) {
-      const val = (s.config || {})[r.key], bval = (b.config || {})[r.key];
-      const chg = prev !== null && String(val) !== String(prev);
-      const vsb = s.id !== base && String(val) !== String(bval);
-      cf += `<td class="num ${chg ? 'chg' : ''} ${vsb && !chg ? 'vsbase' : ''} ${val == bval && s.id !== base ? 'same' : ''}"><span class=v>${val == null ? '—' : esc(val)}</span></td>`;
-      prev = val;
-    }
-    cf += `</tr>`;
-  }
-  cf += `</tbody></table>`;
-
-  // Offline Compare HTML export link (respecting selected baseline `b`)
-  const cmpBase = (b && (b.has_mgraph || b.indexed) && (b.trace || b.target)) ? b : S.find(x => (x.has_mgraph || x.indexed) && (x.trace || x.target));
-  const cmpCand = cmpBase ? S.find(x => x.id !== cmpBase.id && (x.has_mgraph || x.indexed) && (x.trace || x.target) && (x.trace || x.target) !== (cmpBase.trace || cmpBase.target)) : null;
-  const cmpDlHref = (cmpBase && cmpCand)
-    ? `/api/mgraph/report?base=${encodeURIComponent(cmpBase.trace || cmpBase.target)}&cand=${encodeURIComponent(cmpCand.trace || cmpCand.target)}`
-    : '';
-
-  // Contract C causal_waterfalls (map keyed by cand id) & causal_waterfall (single primary dict)
+  // Block 2: Causal Step Waterfall data resolution
   const nonBase = S.filter(s => s.id !== base);
   const wfMap = (d.causal_waterfalls && typeof d.causal_waterfalls === 'object' && Object.keys(d.causal_waterfalls).length)
     ? d.causal_waterfalls
@@ -924,82 +995,202 @@ async function renderCompare(q, seq, signal) {
   const rawWf = wfCandidates.length ? wfMap : (d.causal_waterfall || null);
   const hasWf = Boolean(rawWf);
 
+  // Block 3: Unified Tabbed Diff Table (L1 Category Diff | Top Kernel Diff | Config Diff)
+  const buildL1DiffTable = () => {
+    const dark = isDarkTheme();
+    let rows = [];
+    if (Array.isArray(d.category_diffs) && d.category_diffs.length) {
+      rows = d.category_diffs.map(r => ({
+        label: r.label_zh || r.label_en || r.key,
+        en: r.label_en || r.key,
+        color: dark ? (r.color_dark || getCatHue(r.key)) : (r.color_light || getCatHue(r.key)),
+        values: r.values || {},
+      }));
+    } else if (cats.length) {
+      rows = cats.map(c => {
+        const values = {};
+        for (const s of S) {
+          const pct = Number(((s.analysis && s.analysis.by_category) || {})[c] || 0);
+          values[s.id] = { pct, ms: 0 };
+        }
+        return { label: c, en: '', color: getCatHue(c), values };
+      });
+    }
+    rows.sort((a, b2) => {
+      const va = (a.values[base] && a.values[base].pct) || 0;
+      const vb = (b2.values[base] && b2.values[base].pct) || 0;
+      if (vb !== va) return vb - va;
+      const ma = Math.max(...S.map(s => (a.values[s.id] && a.values[s.id].pct) || 0), 0);
+      const mb = Math.max(...S.map(s => (b2.values[s.id] && b2.values[s.id].pct) || 0), 0);
+      return mb - ma;
+    });
+    if (!rows.length) return '<div class=empty>暂无已索引算子类别数据</div>';
+    return `<table class=matrix><thead><tr><th class=row>算子类别 (L1)</th>` +
+      S.map(s => `<th class="num ${s.id === base ? 'base' : ''}"><span class=lab>${esc(s.label || s.name || s.id)}</span></th>`).join('') +
+      `</tr></thead><tbody>` +
+      rows.map(r => {
+        const bv = r.values[base] || {};
+        return `<tr><td class=row><span class=kdot style="background:${esc(r.color)}"></span>${esc(r.label)}${r.en && r.en !== r.label ? ` <span class="dim" style="font-size:10.5px">${esc(r.en)}</span>` : ''}</td>` +
+          S.map(s => {
+            const cell = r.values[s.id];
+            if (!cell || (cell.pct <= 0 && cell.ms <= 0)) {
+              return `<td class="num ${s.id === base ? 'isbase' : ''}"><span class="meta dim">—</span></td>`;
+            }
+            const useMs = bv.ms > 0 && cell.ms > 0;
+            const dl = s.id === base ? { t: '', c: 'zero' } : delta(useMs ? cell.ms : cell.pct, useMs ? bv.ms : bv.pct, -1);
+            const msTxt = cell.ms > 0 ? `<span class="meta dim" style="margin-left:6px;font-size:10.5px">${Number(cell.ms).toFixed(1)}ms</span>` : '';
+            return `<td class="num ${s.id === base ? 'isbase' : ''}"><span class=v>${Number(cell.pct).toFixed(1)}%</span>${msTxt}${dl.t ? `<span class="d ${dl.c}">${dl.t}</span>` : ''}</td>`;
+          }).join('') + `</tr>`;
+      }).join('') + `</tbody></table>`;
+  };
+
+  const buildOpsDiffTable = () => {
+    const opmap = {};
+    for (const s of S) {
+      for (const k of ((s.analysis && s.analysis.top_kernels) || [])) {
+        (opmap[k.name] = opmap[k.name] || { name: k.name, cat: k.cat_l1 || k.cat, v: {} }).v[s.id] = k.time_pct;
+      }
+    }
+    const ops = Object.values(opmap).sort((a, b2) => {
+      const dv = (b2.v[base] || 0) - (a.v[base] || 0);
+      if (dv !== 0) return dv;
+      const ma = Math.max(...S.map(s => a.v[s.id] || 0), 0);
+      const mb = Math.max(...S.map(s => b2.v[s.id] || 0), 0);
+      return mb - ma;
+    }).slice(0, 20);
+    if (!ops.length) return '<div class=empty>暂无已索引算子明细</div>';
+    return `<table class=matrix><thead><tr><th class=row>Top Kernel (time% of GPU)</th>` +
+      S.map(s => `<th class="num ${s.id === base ? 'base' : ''}"><span class=lab>${esc(s.label || s.name || s.id)}</span></th>`).join('') +
+      `</tr></thead><tbody>` +
+      ops.map(o => `<tr><td class=row title="${esc(o.name)}"><span class=kdot style="background:${esc(getCatHue(o.cat))}"></span>${esc(String(o.name || '').slice(0, 44))}</td>` +
+        S.map(s => {
+          const v = o.v[s.id], bv = o.v[base];
+          const dl = (s.id === base || v == null) ? { t: '', c: 'zero' } : delta(v, bv, -1);
+          return `<td class="num ${s.id === base ? 'isbase' : ''}">${v == null ? '<span class="meta dim">—</span>' : `<span class=v>${Number(v).toFixed(1)}%</span>${dl.t ? `<span class="d ${dl.c}">${dl.t}</span>` : ''}`}</td>`;
+        }).join('') + `</tr>`).join('') + `</tbody></table>`;
+  };
+
+  const activeCfgRows = (d.config_rows || []).filter(r => S.some(s => (s.config || {})[r.key] != null && (s.config || {})[r.key] !== ''));
+  const cfgDiffCount = activeCfgRows.filter(r => {
+    const vals = new Set(S.map(s => String((s.config || {})[r.key] ?? '')));
+    return vals.size > 1;
+  }).length;
+
+  const buildCfgDiffTable = () => {
+    if (!activeCfgRows.length) return '<div class=empty>暂无配置与拓扑参数</div>';
+    let cf = `<table class=matrix><thead><tr><th class=row>配置 / 拓扑参数</th>` +
+      S.map(s => `<th class="num ${s.id === base ? 'base' : ''}"><span class=lab>${esc(s.label || s.name || s.id)}</span></th>`).join('') +
+      `</tr></thead><tbody>`;
+    for (const r of activeCfgRows) {
+      cf += `<tr><td class=row>${esc(r.label)}</td>`;
+      let prev = null;
+      for (const s of S) {
+        const val = (s.config || {})[r.key], bval = (b.config || {})[r.key];
+        const chg = prev !== null && String(val) !== String(prev);
+        const vsb = s.id !== base && String(val) !== String(bval);
+        cf += `<td class="num ${chg ? 'chg' : ''} ${vsb && !chg ? 'vsbase' : ''} ${String(val) === String(bval) && s.id !== base ? 'same' : ''}"><span class=v>${val == null ? '—' : esc(val)}</span></td>`;
+        prev = val;
+      }
+      cf += `</tr>`;
+    }
+    return cf + `</tbody></table>`;
+  };
+
+  // Offline Compare HTML export link (respecting selected baseline `b`)
+  const cmpBase = (b && (b.has_mgraph || b.indexed) && (b.trace || b.target)) ? b : S.find(x => (x.has_mgraph || x.indexed) && (x.trace || x.target));
+  const cmpCand = cmpBase ? S.find(x => x.id !== cmpBase.id && (x.has_mgraph || x.indexed) && (x.trace || x.target) && (x.trace || x.target) !== (cmpBase.trace || cmpBase.target)) : null;
+  const cmpDlHref = (cmpBase && cmpCand)
+    ? `/api/mgraph/report?base=${encodeURIComponent(cmpBase.trace || cmpBase.target)}&cand=${encodeURIComponent(cmpCand.trace || cmpCand.target)}`
+    : '';
+
+  if (CMP_TAB !== 'l1' && CMP_TAB !== 'ops' && CMP_TAB !== 'cfg') CMP_TAB = 'l1';
+
   view().innerHTML = `
     <div class=nav>
       <a class=ghost href="#/">← 实验库</a>
       <span class=t>跨实验对比 (${S.length})</span>
-      <span class=sub>基准 = ${esc(b.label || b.name || base)} · 点列头切换基准</span>
+      <span class=sub>基准 = ${esc(b.label || b.name || base)} · 点击列头切换基准</span>
       <span class=grow></span>
-      ${cmpDlHref ? `<a class=primary href="${esc(cmpDlHref)}" style="text-decoration:none" title="导出 ${esc(cmpBase.label || cmpBase.id)} vs ${esc(cmpCand.label || cmpCand.id)} 离线对比 HTML">导出对比 HTML ↓</a>` : ''}
+      ${cmpDlHref ? `<a class=ghost href="${esc(cmpDlHref)}" title="导出 ${esc(cmpBase.label || cmpBase.id)} vs ${esc(cmpCand.label || cmpCand.id)} 离线对比 HTML">导出对比 HTML ↓</a>` : ''}
     </div>
-    <div class=card><div class=head><h2>核心指标 · 值 + Δ vs 基准</h2></div><div class=scroll style="max-height:none">${mx}</div></div>
-    ${hasWf ? `<div class=card id=cmp-wf-card><div class=head><h2>MGraph 步长因果瀑布图 · ΔCompute / ΔWait / ΔBody / ΔDMA / ΔIdle</h2><span class=grow></span><div class=btns id=cmp-wf-tabs></div></div><div id=cmp-wf-host></div></div>` : ''}
-    <div class=card><div class=head><h2>墙钟预算对比 · 100% 墙钟守恒</h2><span class=grow></span><span class="meta dim">每条归一到各自 step span</span></div>
-      ${budgetLegend(budMax)}<div class=catwrap>${budrows}</div></div>
-    ${cats.length ? `<div class=card><div class=head><h2>统一 8+1 类 KERNEL 时间构成 · 100% GPU-active</h2><span class=grow></span><span class="meta dim">点图例只看一类</span></div>
-      ${legend}<div class=catwrap>${catrows}</div></div>` : ''}
-    <div class=card><div class=head><h2>算子 DIFF · union top kernels × 实验 · time% (Δ vs 基准)</h2><span class=grow></span><span class="meta dim">「—」= 不在该实验 top 列表</span></div><div class=scroll style="max-height:none">${opt}</div></div>
-    <div class=card><div class=head><h2>配置 & 拓扑参数 DIFF · 相邻列变化高亮 · 对基准不同加左边框</h2></div><div class=scroll style="max-height:none">${cf}</div></div>`;
+    <div class=card>
+      <div class=head><h2>核心指标对比</h2><span class=grow></span><span class="meta dim">点击列头切换基准 · 绿色代表优于基准</span></div>
+      <div class=scroll style="max-height:none">${mx}</div>
+    </div>
+    ${hasWf ? `<div class=card id=cmp-wf-card>
+      <div class=head><h2>步长因果瀑布图 · ΔCompute / ΔComm Wait / ΔComm Body / ΔDMA / ΔIdle</h2><span class=grow></span><div class=mg-seg-tabs id=cmp-wf-tabs style="display:none"></div></div>
+      <div id=cmp-wf-host></div>
+    </div>` : ''}
+    <div class=card id=cmp-diff-card>
+      <div class=tabs role=tablist>
+        <button role=tab class="${CMP_TAB === 'l1' ? 'on' : ''}" data-cmptab="l1">算子类别 L1 Diff</button>
+        <button role=tab class="${CMP_TAB === 'ops' ? 'on' : ''}" data-cmptab="ops">Top 算子耗时 Diff</button>
+        <button role=tab class="${CMP_TAB === 'cfg' ? 'on' : ''}" data-cmptab="cfg">配置参数 Diff${cfgDiffCount ? ` (${cfgDiffCount})` : ''}</button>
+      </div>
+      <div class=scroll style="max-height:none" id=cmp-diff-host></div>
+    </div>`;
 
-  // Render Causal Delta Waterfall if supplied by backend (prefer multi-candidate causal_waterfalls map)
+  // Render Block 2: Causal Step Waterfall
   if (hasWf && window.MGraphCharts && typeof window.MGraphCharts.renderCausalWaterfall === 'function') {
     const wfHost = $('#cmp-wf-host');
     const wfTabs = $('#cmp-wf-tabs');
     const renderOneWf = (wfObj, candObj) => {
       wfHost.innerHTML = '';
-      const node = window.MGraphCharts.renderCausalWaterfall(wfObj, b.label || b.name || base, (candObj && (candObj.label || candObj.name || candObj.id)) || 'Candidate');
+      const node = window.MGraphCharts.renderCausalWaterfall(
+        wfObj,
+        b.label || b.name || base,
+        (candObj && (candObj.label || candObj.name || candObj.id)) || 'Candidate'
+      );
       if (node) wfHost.appendChild(node);
       else wfHost.innerHTML = '<div class=empty>无有效因果瀑布数据</div>';
     };
-    if (wfCandidates.length) {
-      if (wfCandidates.length > 1) {
-        wfCandidates.forEach((cand, idx) => {
+    const wireWfTabs = (cands, mapObj) => {
+      if (cands.length > 1) {
+        wfTabs.style.display = 'inline-flex';
+        cands.forEach((cand, idx) => {
           const btn = document.createElement('button');
-          btn.className = idx === 0 ? 'primary' : '';
+          btn.className = idx === 0 ? 'active' : '';
           btn.textContent = 'vs ' + (cand.label || cand.name || cand.id);
           btn.onclick = () => {
-            for (const ch of wfTabs.children) ch.classList.remove('primary');
-            btn.classList.add('primary');
-            renderOneWf(wfMap[cand.id], cand);
+            for (const ch of wfTabs.children) ch.classList.remove('active');
+            btn.classList.add('active');
+            renderOneWf(mapObj[cand.id], cand);
           };
           wfTabs.appendChild(btn);
         });
       }
-      renderOneWf(wfMap[wfCandidates[0].id], wfCandidates[0]);
+      renderOneWf(mapObj[cands[0].id], cands[0]);
+    };
+    if (wfCandidates.length) {
+      wireWfTabs(wfCandidates, wfMap);
     } else if (('delta_step_ms' in rawWf) || ('delta_compute_ms' in rawWf)) {
       renderOneWf(rawWf, nonBase[0]);
     } else {
       const wfKeys = nonBase.filter(s => rawWf[s.id]);
-      if (wfKeys.length) {
-        wfKeys.forEach((cand, idx) => {
-          const btn = document.createElement('button');
-          btn.className = idx === 0 ? 'primary' : '';
-          btn.textContent = 'vs ' + (cand.label || cand.name || cand.id);
-          btn.onclick = () => {
-            for (const ch of wfTabs.children) ch.classList.remove('primary');
-            btn.classList.add('primary');
-            renderOneWf(rawWf[cand.id], cand);
-          };
-          wfTabs.appendChild(btn);
-        });
-        renderOneWf(rawWf[wfKeys[0].id], wfKeys[0]);
-      } else {
-        $('#cmp-wf-card').remove();
-      }
+      if (wfKeys.length) wireWfTabs(wfKeys, rawWf);
+      else { const card = $('#cmp-wf-card'); if (card) card.remove(); }
     }
   }
 
-  view().querySelectorAll('[data-go]').forEach(n => { n.onclick = () => go(n.dataset.go); });
+  // Render Block 3: Unified Tabbed Diff Table
+  const renderDiffTab = (tab) => {
+    CMP_TAB = tab;
+    const host = $('#cmp-diff-host');
+    if (!host) return;
+    if (tab === 'ops') host.innerHTML = buildOpsDiffTable();
+    else if (tab === 'cfg') host.innerHTML = buildCfgDiffTable();
+    else host.innerHTML = buildL1DiffTable();
+  };
+  renderDiffTab(CMP_TAB);
+
+  view().querySelectorAll('[data-cmptab]').forEach(btn => {
+    btn.onclick = () => {
+      view().querySelectorAll('[data-cmptab]').forEach(x => x.classList.toggle('on', x === btn));
+      renderDiffTab(btn.dataset.cmptab);
+    };
+  });
   view().querySelectorAll('th[data-base]').forEach(th => {
     th.onclick = () => go(`#/compare?sel=${curIds.map(encodeURIComponent).join(',')}&base=${encodeURIComponent(th.dataset.base)}`);
-  });
-  view().querySelectorAll('.legend .item[data-cat]').forEach(it => {
-    it.onclick = () => {
-      const on = it.classList.toggle('off');
-      it.style.opacity = on ? '.4' : '';
-      const cat = it.dataset.cat;
-      view().querySelectorAll(`.seg[data-cat="${CSS.escape(cat)}"]`).forEach(se => se.classList.toggle('dim', on));
-    };
   });
 }
 
@@ -1012,7 +1203,7 @@ document.addEventListener('mousemove', e => {
     hideGlobalTip();
   }
   if (t && t.classList && t.classList.contains('seg') && t.dataset.pct) {
-    const unit = t.dataset.unit || 'of GPU-active';
+    const unit = t.dataset.unit || 'of step';
     tip.innerHTML = `<b>${esc(t.dataset.s || '')}</b><br>${esc(t.dataset.cat)}<br>${esc(t.dataset.pct)}% ${esc(unit)}`;
     tip.hidden = false;
     tip.style.display = 'block';
@@ -1032,7 +1223,7 @@ document.addEventListener('mousemove', e => {
 addEventListener('hashchange', route);
 addEventListener('DOMContentLoaded', () => {
   $('#refresh').onclick = route;
-  $('#help').onclick = () => toast('实验库勾选≥2→跨实验对比 · 点击行进入统一工作台 · 泳道支持顶部缩略图拖拽/框选/滚轮/←→/±/0 · r 刷新 · ? 帮助');
+  $('#help').onclick = () => toast('实验库勾选≥2→跨实验对比 · 点击行进入诊断工作台 · 泳道支持顶部缩略图拖拽/框选/滚轮/←→/±/0 · r 刷新 · ? 帮助');
   $('#theme').onclick = () => applyTheme(isDarkTheme() ? 'light' : 'dark');
   document.addEventListener('keydown', ev => {
     if (ev.ctrlKey || ev.metaKey || ev.altKey) return;
