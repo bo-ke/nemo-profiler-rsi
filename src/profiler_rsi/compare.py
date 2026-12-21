@@ -24,15 +24,15 @@ from profiler_rsi.mgraph import cache as mgraph_cache
 from profiler_rsi.mgraph import passes as mgraph_passes
 
 _FALLBACK_L1_CATEGORIES = [
-    {"key": "attn", "label_en": "Attention", "label_zh": "注意力", "color_light": "#1d5fa7", "color_dark": "#60a5fa"},
-    {"key": "comm", "label_en": "Comm", "label_zh": "集合通信", "color_light": "#c23333", "color_dark": "#f06565"},
-    {"key": "gemm", "label_en": "GEMM", "label_zh": "GEMM", "color_light": "#0d7a5f", "color_dark": "#22c58b"},
-    {"key": "gdn", "label_en": "GDN/FLA", "label_zh": "GDN/线性注意力", "color_light": "#0f766e", "color_dark": "#2dd4bf"},
-    {"key": "moe", "label_en": "MoE", "label_zh": "MoE 路由/置换", "color_light": "#7c3aed", "color_dark": "#a78bfa"},
-    {"key": "norm", "label_en": "Norm", "label_zh": "归一化", "color_light": "#b45309", "color_dark": "#f59e0b"},
-    {"key": "elementwise", "label_en": "Elementwise", "label_zh": "逐元素/访存", "color_light": "#4b5563", "color_dark": "#9ca3af"},
-    {"key": "dma", "label_en": "DMA", "label_zh": "DMA 拷贝", "color_light": "#0369a1", "color_dark": "#38bdf8"},
-    {"key": "other", "label_en": "Other", "label_zh": "其它", "color_light": "#9ca3af", "color_dark": "#64748b"},
+    {"key": "attn", "label_en": "Attention", "label_zh": "注意力", "color_light": "#1d5fa7", "color_dark": "#4c89d1"},
+    {"key": "comm", "label_en": "Comm", "label_zh": "集合通信", "color_light": "#c23333", "color_dark": "#d95353"},
+    {"key": "gemm", "label_en": "GEMM", "label_zh": "GEMM", "color_light": "#5b9400", "color_dark": "#76b900"},
+    {"key": "gdn", "label_en": "GDN/FLA", "label_zh": "GDN/线性注意力", "color_light": "#0d7a5f", "color_dark": "#1fa884"},
+    {"key": "moe", "label_en": "MoE", "label_zh": "MoE 路由/置换", "color_light": "#4e5a9e", "color_dark": "#6b77c7"},
+    {"key": "norm", "label_en": "Norm", "label_zh": "归一化", "color_light": "#4b7a57", "color_dark": "#6e9b78"},
+    {"key": "elementwise", "label_en": "Elementwise", "label_zh": "逐元素/访存", "color_light": "#5a6370", "color_dark": "#717b8a"},
+    {"key": "dma", "label_en": "DMA", "label_zh": "DMA 拷贝", "color_light": "#2a6f8e", "color_dark": "#4b93b3"},
+    {"key": "other", "label_en": "Other", "label_zh": "其它", "color_light": "#9898a0", "color_dark": "#4b525e"},
 ]
 
 _LEGACY_ZH_TO_L1 = {

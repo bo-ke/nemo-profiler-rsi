@@ -17,12 +17,13 @@
   --accent-hi: #0a614b;
   --accent-wash: rgba(13, 122, 95, 0.09);
   --accent-bd: rgba(13, 122, 95, 0.25);
-  /* NVIDIA Nsight Systems accent tokens (swimlane timeline) */
+  /* NVIDIA × Cauldron accent tokens */
   --nv-green: #76b900;
   --nv-green-dark: #5b9400;
   --nv-green-hi: #8cd600;
-  --nv-green-wash: rgba(118, 185, 0, 0.14);
-  --nv-green-bd: rgba(118, 185, 0, 0.42);
+  --nv-budget-comp: #5b9400;
+  --nv-green-wash: rgba(118, 185, 0, 0.12);
+  --nv-green-bd: rgba(91, 148, 0, 0.36);
   --warn: #b45309;
   --pin: #b45309;
   --blue: #1d5fa7;
@@ -30,10 +31,10 @@
   --crimson: #c23333;
   --shadow: 0 1px 2px rgba(24, 24, 27, 0.04);
 
-  /* Categorical: CVD-safe palette harmonized with Cauldron emerald/steel/amber/crimson */
-  --s1: #1d5fa7; --s2: #d97706; --s3: #0d7a5f; --s4: #b45309;
-  --s5: #be4b82; --s6: #0f766e; --s7: #5b4bb7; --s8: #c23333;
-  --s-other: #8a8a93;
+  /* Categorical: unified NVIDIA × Cauldron restrained architectural palette */
+  --s1: #1d5fa7; --s2: #2a6f8e; --s3: #5b9400; --s4: #4b7a57;
+  --s5: #a65e2e; --s6: #0d7a5f; --s7: #4e5a9e; --s8: #c23333;
+  --s-other: #9898a0;
 
   /* Sequential: emerald magnitude ramp */
   --loss-0: #f3f3ee; --loss-1: #a7dfc3; --loss-2: #5cc49a;
@@ -53,14 +54,14 @@
     --grid: #232731; --rule: #2e3442; --hair: rgba(255, 255, 255, .08);
     --accent: #22c58b; --accent-hi: #1aa372;
     --accent-wash: rgba(34, 197, 139, 0.12); --accent-bd: rgba(34, 197, 139, 0.32);
-    --nv-green: #76b900; --nv-green-dark: #5b9400; --nv-green-hi: #8cd600;
-    --nv-green-wash: rgba(118, 185, 0, 0.16); --nv-green-bd: rgba(118, 185, 0, 0.45);
-    --warn: #f59e0b; --pin: #f59e0b;
-    --blue: #60a5fa; --amber: #f59e0b; --crimson: #f06565;
+    --nv-green: #76b900; --nv-green-dark: #5b9400; --nv-green-hi: #8cd600; --nv-budget-comp: #76b900;
+    --nv-green-wash: rgba(118, 185, 0, 0.14); --nv-green-bd: rgba(118, 185, 0, 0.42);
+    --warn: #d9902b; --pin: #d9902b;
+    --blue: #4c89d1; --amber: #d9902b; --crimson: #d95353;
     --shadow: 0 1px 2px rgba(0, 0, 0, 0.32);
-    --s1: #60a5fa; --s2: #fb923c; --s3: #22c58b; --s4: #f59e0b;
-    --s5: #f472b6; --s6: #2dd4bf; --s7: #a78bfa; --s8: #f06565;
-    --s-other: #676f7e;
+    --s1: #4c89d1; --s2: #4b93b3; --s3: #76b900; --s4: #6e9b78;
+    --s5: #c47a47; --s6: #1fa884; --s7: #6b77c7; --s8: #d95353;
+    --s-other: #5e6673;
     --loss-0: #191c22; --loss-1: #0e4a38; --loss-2: #147a5a;
     --loss-3: #22c58b; --loss-4: #4fd9a8; --loss-5: #8ae8c5;
     --pad-span: #2a303d; --pad-tail: #4b5563;
@@ -74,14 +75,14 @@
   --grid: #232731; --rule: #2e3442; --hair: rgba(255, 255, 255, .08);
   --accent: #22c58b; --accent-hi: #1aa372;
   --accent-wash: rgba(34, 197, 139, 0.12); --accent-bd: rgba(34, 197, 139, 0.32);
-  --nv-green: #76b900; --nv-green-dark: #5b9400; --nv-green-hi: #8cd600;
-  --nv-green-wash: rgba(118, 185, 0, 0.16); --nv-green-bd: rgba(118, 185, 0, 0.45);
-  --warn: #f59e0b; --pin: #f59e0b;
-  --blue: #60a5fa; --amber: #f59e0b; --crimson: #f06565;
+  --nv-green: #76b900; --nv-green-dark: #5b9400; --nv-green-hi: #8cd600; --nv-budget-comp: #76b900;
+  --nv-green-wash: rgba(118, 185, 0, 0.14); --nv-green-bd: rgba(118, 185, 0, 0.42);
+  --warn: #d9902b; --pin: #d9902b;
+  --blue: #4c89d1; --amber: #d9902b; --crimson: #d95353;
   --shadow: 0 1px 2px rgba(0, 0, 0, 0.32);
-  --s1: #60a5fa; --s2: #fb923c; --s3: #22c58b; --s4: #f59e0b;
-  --s5: #f472b6; --s6: #2dd4bf; --s7: #a78bfa; --s8: #f06565;
-  --s-other: #676f7e;
+  --s1: #4c89d1; --s2: #4b93b3; --s3: #76b900; --s4: #6e9b78;
+  --s5: #c47a47; --s6: #1fa884; --s7: #6b77c7; --s8: #d95353;
+  --s-other: #5e6673;
   --loss-0: #191c22; --loss-1: #0e4a38; --loss-2: #147a5a;
   --loss-3: #22c58b; --loss-4: #4fd9a8; --loss-5: #8ae8c5;
   --pad-span: #2a303d; --pad-tail: #4b5563;

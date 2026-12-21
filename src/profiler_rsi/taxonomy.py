@@ -10,21 +10,21 @@ from __future__ import annotations
 import re
 from typing import Any
 
-# Canonical 8+1 L1 categories matching NVIDIA Nsight semantic palette (Contract A).
+# Canonical 8+1 L1 categories matching unified NVIDIA × Cauldron architectural palette (Contract A).
 L1_CATEGORIES: list[dict[str, str]] = [
     {
         "key": "attn",
         "label_en": "Attention",
         "label_zh": "注意力",
         "color_light": "#1d5fa7",
-        "color_dark": "#3b82f6",
+        "color_dark": "#4c89d1",
     },
     {
         "key": "comm",
         "label_en": "Communication",
         "label_zh": "集合通信",
-        "color_light": "#dc2626",
-        "color_dark": "#ef4444",
+        "color_light": "#c23333",
+        "color_dark": "#d95353",
     },
     {
         "key": "gemm",
@@ -37,43 +37,43 @@ L1_CATEGORIES: list[dict[str, str]] = [
         "key": "gdn",
         "label_en": "GDN / FLA",
         "label_zh": "GDN / 线性注意力",
-        "color_light": "#0e7490",
-        "color_dark": "#06b6d4",
+        "color_light": "#0d7a5f",
+        "color_dark": "#1fa884",
     },
     {
         "key": "moe",
         "label_en": "MoE",
         "label_zh": "MoE 路由/专家",
-        "color_light": "#7c3aed",
-        "color_dark": "#a855f7",
+        "color_light": "#4e5a9e",
+        "color_dark": "#6b77c7",
     },
     {
         "key": "norm",
         "label_en": "Norm",
         "label_zh": "归一化",
-        "color_light": "#b45309",
-        "color_dark": "#eab308",
+        "color_light": "#4b7a57",
+        "color_dark": "#6e9b78",
     },
     {
         "key": "elementwise",
         "label_en": "Elementwise",
         "label_zh": "逐元素/访存",
-        "color_light": "#475569",
-        "color_dark": "#64748b",
+        "color_light": "#5a6370",
+        "color_dark": "#717b8a",
     },
     {
         "key": "dma",
         "label_en": "DMA / Memcpy",
         "label_zh": "DMA 拷贝",
-        "color_light": "#0284c7",
-        "color_dark": "#38bdf8",
+        "color_light": "#2a6f8e",
+        "color_dark": "#4b93b3",
     },
     {
         "key": "other",
         "label_en": "Other",
         "label_zh": "其它",
-        "color_light": "#94a3b8",
-        "color_dark": "#475569",
+        "color_light": "#9898a0",
+        "color_dark": "#4b525e",
     },
 ]
 

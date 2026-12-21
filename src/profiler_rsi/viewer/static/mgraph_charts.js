@@ -6,17 +6,17 @@
 
   const SVG_NS = "http://www.w3.org/2000/svg";
 
-  // Contract A canonical 8+1 L1 taxonomy palette — NVIDIA Nsight Systems semantic palette
+  // Contract A canonical 8+1 L1 taxonomy palette — unified NVIDIA × Cauldron architectural palette
   const L1_PALETTE = {
     gemm:        { light: "#5b9400", dark: "#76b900", en: "GEMM",        zh: "GEMM" },
-    attn:        { light: "#1d5fa7", dark: "#3b82f6", en: "Attention",   zh: "注意力" },
-    gdn:         { light: "#0e7490", dark: "#06b6d4", en: "GDN/FLA",     zh: "GDN/线性注意力" },
-    moe:         { light: "#7c3aed", dark: "#a855f7", en: "MoE",         zh: "MoE" },
-    comm:        { light: "#dc2626", dark: "#ef4444", en: "Comm",        zh: "通信" },
-    norm:        { light: "#b45309", dark: "#eab308", en: "Norm",        zh: "归一化" },
-    dma:         { light: "#0284c7", dark: "#38bdf8", en: "DMA",         zh: "DMA 拷贝" },
-    elementwise: { light: "#475569", dark: "#64748b", en: "Elem/Mem",    zh: "逐元素" },
-    other:       { light: "#94a3b8", dark: "#475569", en: "Other",       zh: "其它" },
+    attn:        { light: "#1d5fa7", dark: "#4c89d1", en: "Attention",   zh: "注意力" },
+    gdn:         { light: "#0d7a5f", dark: "#1fa884", en: "GDN/FLA",     zh: "GDN/线性注意力" },
+    moe:         { light: "#4e5a9e", dark: "#6b77c7", en: "MoE",         zh: "MoE" },
+    comm:        { light: "#c23333", dark: "#d95353", en: "Comm",        zh: "通信" },
+    norm:        { light: "#4b7a57", dark: "#6e9b78", en: "Norm",        zh: "归一化" },
+    dma:         { light: "#2a6f8e", dark: "#4b93b3", en: "DMA",         zh: "DMA 拷贝" },
+    elementwise: { light: "#5a6370", dark: "#717b8a", en: "Elem/Mem",    zh: "逐元素" },
+    other:       { light: "#9898a0", dark: "#4b525e", en: "Other",       zh: "其它" },
   };
 
   const CAT_COLORS = {
@@ -945,94 +945,94 @@
     if (nsDark) {
       return {
         dark: true,
-        bg: "#0d1117",
-        gutterBg: "#131820",
-        gutterAlt: "#10151d",
-        rulerBg: "#11161e",
-        laneBgA: "#0e131a",
-        laneBgB: "#121821",
-        mmBg: "#0b0f14",
-        mmPlotBg: "#10161f",
-        grid: "#1d2634",
-        gridSub: "#151c27",
-        border: "#243041",
-        gutterDiv: "#2c3a4f",
-        treeLine: "#33445c",
-        ink: "#e6edf3",
-        ink2: "#9fb0c3",
-        ink3: "#64748b",
+        bg: "#0c0d0f",
+        gutterBg: "#131519",
+        gutterAlt: "#101216",
+        rulerBg: "#111317",
+        laneBgA: "#0e1014",
+        laneBgB: "#12151a",
+        mmBg: "#0a0b0d",
+        mmPlotBg: "#111318",
+        grid: "#1f232c",
+        gridSub: "#171a21",
+        border: "#232731",
+        gutterDiv: "#2c313d",
+        treeLine: "#363c4a",
+        ink: "#eceef2",
+        ink2: "#9aa2b1",
+        ink3: "#676f7e",
         nvGreen: "#76b900",
         nvGreenHi: "#8cd600",
-        nvGreenWash: "rgba(118,185,0,0.16)",
-        nvGreenStrong: "rgba(118,185,0,0.28)",
-        commWait: "#f59e0b",
-        commWaitBg: "rgba(245,158,11,0.20)",
-        commBody: "#ef4444",
-        dmaH2d: "#38bdf8",
-        dmaD2h: "#fb923c",
-        syncCol: "#f43f5e",
-        barrierCol: "#f59e0b",
-        ovPureComp: "#3b82f6",
-        ovCompComm: "#76b900",
-        ovExpComm: "#ef4444",
-        ovCompDma: "#06b6d4",
-        ovExpDma: "#fb923c",
-        scrim: "rgba(4,7,11,0.62)",
-        edgeDark: "rgba(0,0,0,0.46)",
-        edgeTop: "rgba(255,255,255,0.18)",
-        pillBg: "#1a2230",
-        pillBd: "#2b384c",
-        waitTextBg: "rgba(13,17,23,0.78)",
+        nvGreenWash: "rgba(118,185,0,0.14)",
+        nvGreenStrong: "rgba(118,185,0,0.26)",
+        commWait: "#d9902b",
+        commWaitBg: "rgba(217,144,43,0.18)",
+        commBody: "#d95353",
+        dmaH2d: "#4b93b3",
+        dmaD2h: "#c47a47",
+        syncCol: "#d95353",
+        barrierCol: "#d9902b",
+        ovPureComp: "#76b900",
+        ovCompComm: "#1fa884",
+        ovExpComm: "#d95353",
+        ovCompDma: "#4c89d1",
+        ovExpDma: "#d9902b",
+        scrim: "rgba(6,7,9,0.62)",
+        edgeDark: "rgba(0,0,0,0.44)",
+        edgeTop: "rgba(255,255,255,0.15)",
+        pillBg: "#191c22",
+        pillBd: "#2b303c",
+        waitTextBg: "rgba(12,13,15,0.82)",
       };
     }
     return {
       dark: false,
       bg: "#ffffff",
-      gutterBg: "#f3f5f8",
-      gutterAlt: "#edf0f4",
-      rulerBg: "#f7f9fb",
+      gutterBg: "#f3f3ee",
+      gutterAlt: "#ecebe4",
+      rulerBg: "#f7f7f4",
       laneBgA: "#ffffff",
-      laneBgB: "#f9fbfd",
-      mmBg: "#eef2f6",
+      laneBgB: "#fafaf7",
+      mmBg: "#f3f3ee",
       mmPlotBg: "#ffffff",
-      grid: "#e2e8f0",
-      gridSub: "#f1f5f9",
-      border: "#cbd5e1",
-      gutterDiv: "#cbd5e1",
-      treeLine: "#94a3b8",
-      ink: "#0f172a",
-      ink2: "#334155",
-      ink3: "#64748b",
+      grid: "#e4e3dc",
+      gridSub: "#efeee8",
+      border: "#d5d4cc",
+      gutterDiv: "#d5d4cc",
+      treeLine: "#a1a19a",
+      ink: "#18181b",
+      ink2: "#52525b",
+      ink3: "#7c7c85",
       nvGreen: "#5b9400",
       nvGreenHi: "#76b900",
-      nvGreenWash: "rgba(91,148,0,0.13)",
-      nvGreenStrong: "rgba(91,148,0,0.24)",
-      commWait: "#d97706",
-      commWaitBg: "rgba(217,119,6,0.14)",
-      commBody: "#dc2626",
-      dmaH2d: "#0284c7",
-      dmaD2h: "#ea580c",
-      syncCol: "#e11d48",
-      barrierCol: "#d97706",
-      ovPureComp: "#1d5fa7",
-      ovCompComm: "#5b9400",
-      ovExpComm: "#dc2626",
-      ovCompDma: "#0e7490",
-      ovExpDma: "#ea580c",
-      scrim: "rgba(15,23,42,0.16)",
-      edgeDark: "rgba(0,0,0,0.22)",
-      edgeTop: "rgba(255,255,255,0.28)",
-      pillBg: "#e6ebf1",
-      pillBd: "#cbd5e1",
-      waitTextBg: "rgba(255,255,255,0.84)",
+      nvGreenWash: "rgba(91,148,0,0.12)",
+      nvGreenStrong: "rgba(91,148,0,0.22)",
+      commWait: "#b45309",
+      commWaitBg: "rgba(180,83,9,0.12)",
+      commBody: "#c23333",
+      dmaH2d: "#2a6f8e",
+      dmaD2h: "#a65e2e",
+      syncCol: "#c23333",
+      barrierCol: "#b45309",
+      ovPureComp: "#5b9400",
+      ovCompComm: "#0d7a5f",
+      ovExpComm: "#c23333",
+      ovCompDma: "#1d5fa7",
+      ovExpDma: "#b45309",
+      scrim: "rgba(24,24,27,0.14)",
+      edgeDark: "rgba(24,24,27,0.20)",
+      edgeTop: "rgba(255,255,255,0.26)",
+      pillBg: "#eae9e2",
+      pillBd: "#d5d4cc",
+      waitTextBg: "rgba(255,255,255,0.86)",
     };
   }
 
   function l1LabelInk(key, nsDark) {
     if (!nsDark) return "#ffffff";
     const k = l1KeyFromLegacy(key);
-    if (k === "gemm" || k === "norm" || k === "gdn" || k === "dma") return "#080c10";
-    return "#ffffff";
+    if (k === "gemm") return "#0c0d0f";
+    return "#f4f6f9";
   }
 
   function fmtDurAdaptive(durMs) {
@@ -1451,15 +1451,15 @@
     const SPOTLIGHT_ITEMS = [
       { key: null,        label: "All",            colorDark: "#76b900", colorLight: "#5b9400", isAll: true },
       { key: "gemm",      label: "GEMM",           colorDark: "#76b900", colorLight: "#5b9400" },
-      { key: "attn",      label: "Attention",      colorDark: "#3b82f6", colorLight: "#1d5fa7" },
-      { key: "gdn",       label: "GDN/FLA",        colorDark: "#06b6d4", colorLight: "#0e7490" },
-      { key: "moe",       label: "MoE",            colorDark: "#a855f7", colorLight: "#7c3aed" },
-      { key: "norm",      label: "Norm",           colorDark: "#eab308", colorLight: "#b45309" },
-      { key: "elementwise", label: "Elem/Mem",     colorDark: "#64748b", colorLight: "#475569" },
-      { key: "dma",       label: "DMA",            colorDark: "#38bdf8", colorLight: "#0284c7" },
-      { key: "comm_wait", label: "Comm Wait w_p",  colorDark: "#f59e0b", colorLight: "#d97706", hatch: true },
-      { key: "comm_body", label: "Comm Body c_p",  colorDark: "#ef4444", colorLight: "#dc2626" },
-      { key: "overlap",   label: "Overlap C∩Comm", colorDark: "#76b900", colorLight: "#5b9400" },
+      { key: "attn",      label: "Attention",      colorDark: "#4c89d1", colorLight: "#1d5fa7" },
+      { key: "gdn",       label: "GDN/FLA",        colorDark: "#1fa884", colorLight: "#0d7a5f" },
+      { key: "moe",       label: "MoE",            colorDark: "#6b77c7", colorLight: "#4e5a9e" },
+      { key: "norm",      label: "Norm",           colorDark: "#6e9b78", colorLight: "#4b7a57" },
+      { key: "elementwise", label: "Elem/Mem",     colorDark: "#717b8a", colorLight: "#5a6370" },
+      { key: "dma",       label: "DMA",            colorDark: "#4b93b3", colorLight: "#2a6f8e" },
+      { key: "comm_wait", label: "Comm Wait w_p",  colorDark: "#d9902b", colorLight: "#b45309", hatch: true },
+      { key: "comm_body", label: "Comm Body c_p",  colorDark: "#d95353", colorLight: "#c23333" },
+      { key: "overlap",   label: "Overlap C∩Comm", colorDark: "#1fa884", colorLight: "#0d7a5f" },
     ];
     const l1Bar = el("div", { class: "mg-l1-bar mg-legend" });
     const l1Chips = [];
@@ -1755,22 +1755,22 @@
 
     function nvtxBandColor(name, p) {
       const s = String(name || "").toLowerCase();
-      if (s.includes("fwd") || s.includes("forward")) return p.dark ? "#1e3a5f" : "#dbeafe";
-      if (s.includes("bwd") || s.includes("backward") || s.includes("recomp")) return p.dark ? "#1d3d23" : "#dcfce7";
-      if (s.includes("opt") || s.includes("adam")) return p.dark ? "#422c10" : "#fef3c7";
-      if (s.includes("attn") || s.includes("qsa")) return p.dark ? "#1d3557" : "#dbeafe";
-      if (s.includes("moe") || s.includes("mlp") || s.includes("ffn")) return p.dark ? "#331e4d" : "#f3e8ff";
-      if (s.includes("comm") || s.includes("nccl")) return p.dark ? "#451a1a" : "#fee2e2";
-      return p.dark ? "#1e293b" : "#e2e8f0";
+      if (s.includes("fwd") || s.includes("forward")) return p.dark ? "#19293e" : "#e3edf8";
+      if (s.includes("bwd") || s.includes("backward") || s.includes("recomp")) return p.dark ? "#1b2e16" : "#eaf3dc";
+      if (s.includes("opt") || s.includes("adam")) return p.dark ? "#352613" : "#f7ecd9";
+      if (s.includes("attn") || s.includes("qsa")) return p.dark ? "#19293e" : "#e3edf8";
+      if (s.includes("moe") || s.includes("mlp") || s.includes("ffn")) return p.dark ? "#22263e" : "#e9ebf7";
+      if (s.includes("comm") || s.includes("nccl")) return p.dark ? "#381c1c" : "#fae4e4";
+      return p.dark ? "#191c22" : "#eae9e2";
     }
 
     function nvtxAccentColor(name, p) {
       const s = String(name || "").toLowerCase();
-      if (s.includes("fwd") || s.includes("forward")) return "#3b82f6";
+      if (s.includes("fwd") || s.includes("forward")) return p.dark ? "#4c89d1" : "#1d5fa7";
       if (s.includes("bwd") || s.includes("backward")) return p.nvGreen;
-      if (s.includes("opt") || s.includes("adam")) return "#eab308";
-      if (s.includes("moe") || s.includes("mlp")) return "#a855f7";
-      return "#06b6d4";
+      if (s.includes("opt") || s.includes("adam")) return p.commWait;
+      if (s.includes("moe") || s.includes("mlp")) return p.dark ? "#6b77c7" : "#4e5a9e";
+      return p.ovCompComm;
     }
 
     function clientToCoords(targetCanvas, ev) {
@@ -2617,7 +2617,7 @@
         const rl = perRank[curRank] || {};
         const st = rl.stats || {};
         const laneAccent = {
-          nvtx: "#06b6d4",
+          nvtx: p.ovCompComm,
           compute: p.nvGreen,
           comm: p.commBody,
           h2d: p.dmaH2d,
@@ -2710,7 +2710,7 @@
         for (let i = 0; i < lanes.length; i++) {
           const ln = lanes[i];
           if (ln.id === "nvtx") {
-            drawLaneChrome(ln, i, "", "", "#06b6d4");
+            drawLaneChrome(ln, i, "", "", p.ovCompComm);
             drawNvtxBlocks(getNvtxList(perRank[ln.rank] || {}), ln.rank, ln.y + 2, ln.h - 4);
             continue;
           }
@@ -2926,7 +2926,7 @@
         if (hit) {
           return {
             kind: "nvtx", rank: rk, s: Number(hit[0]), e: Number(hit[1]),
-            badge: "NVTX", badgeBg: "#06b6d4", badgeFg: "#080c10",
+            badge: "NVTX", badgeBg: p.ovCompComm, badgeFg: "#0c0d0f",
             symbol: String(hit[2] || hit[3] || "NVTX"),
             nvtx: String(hit[3] || ""),
           };
@@ -5089,19 +5089,19 @@
       ])
     );
 
-    // Single crisp 14px 100% Wall-Clock Budget Ribbon
+    // Single crisp 14px 100% Wall-Clock Budget Ribbon (unified NVIDIA × Cauldron tokens)
     const segs = wo.span_ms ? [
-      { k: "纯计算", ms: Number(wo.compute_only_ms || 0), pct: Number(wo.compute_only_pct || 0), c: "#3b82f6" },
-      { k: "算∩通重叠", ms: Number(wo.compute_comm_overlap_ms || 0), pct: Number(wo.compute_comm_overlap_pct || 0), c: "#76b900" },
-      { k: "算∩DMA重叠", ms: Number(wo.compute_dma_overlap_ms || 0), pct: Number(wo.compute_dma_overlap_pct || 0), c: "#06b6d4" },
-      { k: "暴露通信", ms: Number(wo.comm_only_exposed_ms || 0), pct: Number(wo.comm_only_exposed_pct || 0), c: "#ef4444" },
-      { k: "暴露DMA", ms: Number(wo.dma_only_exposed_ms || 0), pct: Number(wo.dma_only_exposed_pct || 0), c: "#fb923c" },
-      { k: "GPU 空闲", ms: Number(wo.gpu_idle_ms || 0), pct: Number(wo.gpu_idle_pct || 0), c: "#64748b" },
+      { k: "纯计算", ms: Number(wo.compute_only_ms || 0), pct: Number(wo.compute_only_pct || 0), c: "var(--nv-budget-comp, #5b9400)" },
+      { k: "算∩通重叠", ms: Number(wo.compute_comm_overlap_ms || 0), pct: Number(wo.compute_comm_overlap_pct || 0), c: "var(--accent, #0d7a5f)" },
+      { k: "算∩DMA重叠", ms: Number(wo.compute_dma_overlap_ms || 0), pct: Number(wo.compute_dma_overlap_pct || 0), c: "var(--blue, #1d5fa7)" },
+      { k: "暴露通信", ms: Number(wo.comm_only_exposed_ms || 0), pct: Number(wo.comm_only_exposed_pct || 0), c: "var(--crimson, #c23333)" },
+      { k: "暴露DMA", ms: Number(wo.dma_only_exposed_ms || 0), pct: Number(wo.dma_only_exposed_pct || 0), c: "var(--amber, #b45309)" },
+      { k: "GPU 空闲", ms: Number(wo.gpu_idle_ms || 0), pct: Number(wo.gpu_idle_pct || 0), c: "var(--pad-span, #d4d4d8)" },
     ] : [
-      { k: "计算", ms: Number(ac.compute_only_ms || 0), pct: (100 * Number(ac.compute_only_ms || 0)) / spanMs, c: "#3b82f6" },
-      { k: "暴露通信", ms: Number(ac.comm_exposed_ms || 0), pct: (100 * Number(ac.comm_exposed_ms || 0)) / spanMs, c: "#ef4444" },
-      { k: "暴露DMA", ms: Number(ac.dma_exposed_ms || 0), pct: (100 * Number(ac.dma_exposed_ms || 0)) / spanMs, c: "#fb923c" },
-      { k: "空闲", ms: Number(ac.idle_ms || 0), pct: (100 * Number(ac.idle_ms || 0)) / spanMs, c: "#64748b" },
+      { k: "计算", ms: Number(ac.compute_only_ms || 0), pct: (100 * Number(ac.compute_only_ms || 0)) / spanMs, c: "var(--nv-budget-comp, #5b9400)" },
+      { k: "暴露通信", ms: Number(ac.comm_exposed_ms || 0), pct: (100 * Number(ac.comm_exposed_ms || 0)) / spanMs, c: "var(--crimson, #c23333)" },
+      { k: "暴露DMA", ms: Number(ac.dma_exposed_ms || 0), pct: (100 * Number(ac.dma_exposed_ms || 0)) / spanMs, c: "var(--amber, #b45309)" },
+      { k: "空闲", ms: Number(ac.idle_ms || 0), pct: (100 * Number(ac.idle_ms || 0)) / spanMs, c: "var(--pad-span, #d4d4d8)" },
     ];
 
     const ribbon = el("div", { class: "mg-ribbon" });
@@ -5288,7 +5288,7 @@
               el("tr", null, [
                 el("td", { class: "knm", title: r[kField], text: r[kField] }),
                 el("td", { class: "num", style: "font-weight:600", text: fmtNum(r.per_rank_ms, 1) }),
-                pctMicroCell(r.pct_of_gpu, "#3b82f6"),
+                pctMicroCell(r.pct_of_gpu, "var(--blue)"),
                 el("td", { class: "num", text: fmtNum(r.compute_ms, 1) }),
                 el("td", { class: "num", style: Number(r.comm_ms || 0) > 50 ? "color:var(--crimson)" : "", text: fmtNum(r.comm_ms, 1) }),
                 el("td", { class: "num", style: Number(r.dma_ms || 0) > 50 ? "color:var(--warn)" : "", text: fmtNum(r.dma_ms, 1) }),

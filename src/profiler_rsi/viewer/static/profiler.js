@@ -178,12 +178,12 @@ function normalizeLibItem(raw, idx) {
 
 // Compact inline wall-clock budget strip used ONLY inside the Compare Core Metrics Matrix
 const BUDGET_SEG = [
-  ['compute', '纯计算', 'var(--blue)'],
+  ['compute', '纯计算', 'var(--nv-budget-comp, #5b9400)'],
   ['overlap_comm', '算通重叠', 'var(--accent)'],
-  ['overlap_dma', '算DMA重叠', 'var(--s6)'],
+  ['overlap_dma', '算DMA重叠', 'var(--blue)'],
   ['overlap', '计算重叠', 'var(--accent)'],
   ['exposed_comm', '暴露通信', 'var(--crimson)'],
-  ['exposed_dma', '暴露DMA', 'var(--s2)'],
+  ['exposed_dma', '暴露DMA', 'var(--amber)'],
   ['idle', 'Idle', 'var(--pad-span)'],
 ];
 function inlineBudgetStrip(an, label) {

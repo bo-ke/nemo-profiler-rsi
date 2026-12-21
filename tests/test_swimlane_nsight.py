@@ -154,8 +154,8 @@ class SwimlaneNsightTest(unittest.TestCase):
         pal = taxonomy.category_palette()
         self.assertEqual(pal["gemm"]["color_dark"].lower(), "#76b900")
         self.assertEqual(pal["gemm"]["color_light"].lower(), "#5b9400")
-        self.assertEqual(pal["attn"]["color_dark"].lower(), "#3b82f6")
-        self.assertEqual(pal["comm"]["color_dark"].lower(), "#ef4444")
+        self.assertEqual(pal["attn"]["color_dark"].lower(), "#4c89d1")
+        self.assertEqual(pal["comm"]["color_dark"].lower(), "#d95353")
         # Previously misclassified as 'other' in Qwen4 traces
         self.assertEqual(taxonomy.classify_kernel_l1("_gr_inject_fwd_kernel"), "norm")
         self.assertEqual(taxonomy.classify_kernel_l1("_gr_mix_bwd_dup_only_kernel"), "norm")
