@@ -1332,9 +1332,6 @@
     const inspectorStrip = el("div", { class: "mg-inspector empty" + (nsDark ? "" : " light") });
     card.appendChild(inspectorStrip);
 
-    const zoomBar = el("div", { class: "mg-zoombar" });
-    card.appendChild(zoomBar);
-
     function setLivePill(cls, text) {
       liveStateClass = cls;
       liveStateText = text;
@@ -1343,12 +1340,14 @@
     }
 
     function updateZoomBar() {
-      const loS = (viewLo / 1000).toFixed(3);
-      const hiS = (viewHi / 1000).toFixed(3);
-      const srcPath = (sourceInfo && sourceInfo.path) || "<trace_dir>";
-      const rArg = mode === "single" ? curRank : ranks[0];
       winReadout.textContent = `${viewLo.toFixed(1)} – ${viewHi.toFixed(1)} ms · Δ ${fmtDurAdaptive(viewHi - viewLo)}`;
-      zoomBar.innerHTML = `<span class="meta">离线切片导出 CLI:</span> <code>profiler_rsi mgraph export-trace "${esc(srcPath)}" --diagnose --window ${loS} ${hiS} --merge-rank ${esc(rArg)} -o zoom_${loS}_${hiS}s.json.gz</code>`;
+      const exportBtn = typeof document !== "undefined" && document.getElementById ? document.getElementById("wb-export-trace") : null;
+      if (exportBtn && options.exportTraceUrl) {
+        const loS = (viewLo / 1000).toFixed(3);
+        const hiS = (viewHi / 1000).toFixed(3);
+        const sep = options.exportTraceUrl.includes("?") ? "&" : "?";
+        exportBtn.href = `${options.exportTraceUrl}${sep}window=${loS},${hiS}`;
+      }
     }
 
     function sliceCovers(sl, lo, hi) {
