@@ -7,6 +7,7 @@ Pure Python stdlib (zero external dependencies).
 
 from __future__ import annotations
 
+from functools import lru_cache
 import re
 from typing import Any
 
@@ -134,6 +135,7 @@ def l1_from_category(category: str) -> str:
     return _CATEGORY_TO_L1.get(category.strip().lower(), "other")
 
 
+@lru_cache(maxsize=8192)
 def classify_kernel_detailed(name: str, cat: str = "") -> tuple[str, str, bool, bool, str | None]:
     """Return ``(mgraph_category, l1_key, is_comm, is_memcpy, memcpy_dir)`` for a GPU activity."""
     low = (name or "").lower()
@@ -364,6 +366,7 @@ def _clean_identifier(raw: str) -> str:
     return s
 
 
+@lru_cache(maxsize=8192)
 def short_kernel_label(name: str, category: str = "", op_name: str = "") -> str:
     """Return a concise (<=28-char) human-readable label for inline swimlane blocks."""
     raw = (name or op_name or category or "kernel").strip()

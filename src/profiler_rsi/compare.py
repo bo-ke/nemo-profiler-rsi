@@ -666,6 +666,8 @@ def _merge_one(
         "indexed": indexed,
         "legacy_cache": legacy_cache,
         "stale": bool(status_info.get("stale")),
+        "stale_reason": status_info.get("stale_reason"),
+        "cache_rev": int(status_info.get("cache_rev") or 0),
         "has_timeline_index": has_tidx,
         "has_trace": False,
         "has_mgraph": has_mgraph,

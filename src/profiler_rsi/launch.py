@@ -447,6 +447,34 @@ def write_run_meta(
         return None
 
 
+def spawn_background_ingest(
+    target_path: str | Path,
+    *,
+    cache_dir: str | Path | None = None,
+    rank_zero_only: bool = True,
+) -> bool:
+    """Spawn a detached, fail-open ``profiler_rsi ingest`` right after capture finishes."""
+    try:
+        if rank_zero_only and _current_rank() != 0:
+            return False
+        tp = Path(target_path)
+        if not tp.exists():
+            return False
+        cmd = [sys.executable, "-m", "profiler_rsi", "ingest", str(tp)]
+        if cache_dir:
+            cmd.extend(["--cache-dir", str(cache_dir)])
+        subprocess.Popen(
+            cmd,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            start_new_session=True,
+        )
+        return True
+    except Exception as exc:
+        _warn_once("spawn_background_ingest", "[profiler_rsi] background ingest skipped (%s: %s)", type(exc).__name__, exc)
+        return False
+
+
 def maybe_reexec() -> None:
     """Re-exec under nsys when configured; otherwise return. Never raises."""
     try:

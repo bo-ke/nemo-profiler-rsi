@@ -21,6 +21,7 @@ from contextlib import closing
 import gzip
 import heapq
 import json
+import os
 from pathlib import Path
 import re
 import sqlite3
@@ -899,7 +900,17 @@ def load_chrome_traces(
             merge_gap_us=merge_gap_us,
         )
 
-    parsed_list = [_parse_chrome_trace_raw(fp) for fp in file_list]
+    if len(file_list) > 1 and (os.cpu_count() or 1) > 1:
+        max_workers = min(len(file_list), 8, max(1, os.cpu_count() or 1))
+        try:
+            from concurrent.futures import ProcessPoolExecutor
+
+            with ProcessPoolExecutor(max_workers=max_workers) as pool:
+                parsed_list = list(pool.map(_parse_chrome_trace_raw, file_list))
+        except Exception:
+            parsed_list = [_parse_chrome_trace_raw(fp) for fp in file_list]
+    else:
+        parsed_list = [_parse_chrome_trace_raw(fp) for fp in file_list]
     explicit_ranks = [x["rank"] for x in parsed_list if x["rank"] is not None]
     if explicit_ranks and len(explicit_ranks) != len(parsed_list):
         missing = [x["path"] for x in parsed_list if x["rank"] is None]

@@ -162,6 +162,10 @@ function normalizeLibItem(raw, idx) {
     source_origin: raw.source_origin || 'manifest',
     indexed,
     legacy_cache: Boolean(raw.legacy_cache),
+    stale: Boolean(raw.stale),
+    stale_reason: raw.stale_reason || null,
+    cache_rev: Number(raw.cache_rev || 0),
+    active_job: raw.active_job || null,
     has_timeline_index: Boolean(raw.has_timeline_index),
     flags: Array.isArray(raw.flags) ? raw.flags : [],
     config: Object.assign({}, rm.model_config || {}, rm.topology || {}, cfg),
@@ -384,6 +388,11 @@ async function renderLibrary(seq, signal) {
 
   const rawList = Array.isArray(d.items) ? d.items : (d.strategies || []);
   const allItems = rawList.map(normalizeLibItem);
+  for (const it of allItems) {
+    if (it.active_job && it.active_job.job_id && it.target && !ACTIVE_JOBS.has(it.target)) {
+      ACTIVE_JOBS.set(it.target, it.active_job);
+    }
+  }
   const indexedCount = allItems.filter(x => x.indexed).length;
   const manifestCount = allItems.filter(x => x.source_origin === 'manifest').length;
   const discCount = allItems.filter(x => x.source_origin === 'discovered').length;
@@ -407,10 +416,17 @@ async function renderLibrary(seq, signal) {
   };
 
   const statusCell = (s) => {
-    const job = ACTIVE_JOBS.get(s.target);
-    if (job) {
+    const job = ACTIVE_JOBS.get(s.target) || s.active_job;
+    if (job && (job.status === 'queued' || job.status === 'running')) {
       const pct = Math.max(4, Math.min(100, Number(job.progress_pct || 10)));
-      return `<span class="job-inline" data-job-target="${esc(s.target)}"><span class="mini-track"><i style="width:${pct}%"></i></span>${esc(job.stage || '分析中')} ${Math.round(pct)}%</span>`;
+      const lbl = (s.stale || s.legacy_cache) ? '升级中' : (job.stage || '索引中');
+      return `<span class="job-inline" data-job-target="${esc(s.target)}" title="${esc(job.message || '后台自动索引中')}"><span class="mini-track"><i style="width:${pct}%"></i></span>${esc(lbl)} ${Math.round(pct)}%</span>`;
+    }
+    if (s.legacy_cache) {
+      return `<span class="idx-badge idx-legacy" title="旧版缓存，打开实验或后台扫描将自动无感升级">待自动升级</span>`;
+    }
+    if (s.indexed && s.stale) {
+      return `<span class="idx-badge idx-legacy" title="检测到新版分析引擎或 trace 更新，后台将自动升级 (${esc(s.stale_reason || 'stale')})">待自动升级</span>`;
     }
     if (s.indexed) {
       const tip = s.has_timeline_index
@@ -418,12 +434,8 @@ async function renderLibrary(seq, signal) {
         : '已完成统一摘要索引';
       return `<span class="idx-badge idx-ok" title="${esc(tip)}">已索引</span>`;
     }
-    if (s.legacy_cache) {
-      return `<span class="idx-badge idx-legacy" title="旧版缓存，建议升级以启用高清泳道索引">旧缓存</span>` +
-        (s.target ? ` <button class="ghost" data-analyze="${esc(s.target)}" data-force="1" style="padding:1px 6px;font-size:11px">升级</button>` : '');
-    }
     if (s.target) {
-      return `<span class="idx-badge idx-none">未分析</span> <button class="ghost" data-analyze="${esc(s.target)}" style="padding:1px 7px;font-size:11px;color:var(--accent)">分析</button>`;
+      return `<span class="idx-badge idx-none" title="点击实验将自动开始索引，后台扫描也会自动处理">待索引</span>`;
     }
     return '<span class="idx-badge idx-none">无 trace</span>';
   };
@@ -579,6 +591,39 @@ async function renderLibrary(seq, signal) {
 
   updSel();
   renderTable();
+
+  // Auto-subscribe to any background/auto-queued indexing jobs hydrated from /api/library
+  // so inline progress bars live-update and refresh the row on completion without clicking anything.
+  const polledTargets = new Set();
+  for (const it of allItems) {
+    const job = ACTIVE_JOBS.get(it.target) || it.active_job;
+    if (!it.target || !job || !job.job_id) continue;
+    if (job.status !== 'queued' && job.status !== 'running') continue;
+    if (polledTargets.has(it.target)) continue;
+    polledTargets.add(it.target);
+    pollAnalyzeJob(it.target, job.job_id, {
+      onUpdate(st) {
+        if (seq != null && seq !== ROUTE_SEQ) return;
+        const pct = Math.max(4, Math.min(100, Number(st.progress_pct || 10)));
+        const lbl = (it.stale || it.legacy_cache) ? '升级中' : (st.stage || '索引中');
+        const nodes = view().querySelectorAll('[data-job-target]');
+        for (const el of nodes) {
+          if (el.getAttribute('data-job-target') === it.target) {
+            el.title = st.message || '后台自动索引中';
+            el.innerHTML = `<span class="mini-track"><i style="width:${pct}%"></i></span>${esc(lbl)} ${Math.round(pct)}%`;
+          }
+        }
+      },
+      onDone() {
+        if (seq != null && seq !== ROUTE_SEQ) return;
+        route();
+      },
+      onError() {
+        if (seq != null && seq !== ROUTE_SEQ) return;
+        renderTable();
+      },
+    });
+  }
 
   view().querySelectorAll('#lib-filters [data-filter]').forEach(b => {
     b.onclick = () => {
@@ -875,11 +920,12 @@ async function renderProfile(ref, seq, signal) {
       ${srcBadge(meta.trace_kind)}
       ${meta.rank_count ? `<span class="src-origin">${meta.rank_count}r</span>` : ''}
       <span class=sub>${esc(meta.sub || target)}</span>
+      <span id=wb-swr-pill class=wb-swr-pill hidden></span>
       <span class=grow></span>
       ${indexed && dlReportUrl ? `<a class=ghost href="${esc(dlReportUrl)}" title="导出离线单文件 HTML 报告">导出 HTML ↓</a>` : ''}
       ${indexed && exportTraceUrl ? `<a class=ghost id=wb-export-trace href="${esc(exportTraceUrl)}" title="导出窗口 Perfetto Overlay 轨迹 (.json.gz)">导出窗口轨 ↓</a>` : ''}
-      ${indexed && target ? `<button class=ghost id=wb-recompute title="重新解析 trace 并刷新统一缓存与 R-Tree 时间线索引">重新索引</button>` : ''}
       ${tlAvail ? `<a class=ghost target=_blank rel=noopener href="${esc(tlHref)}" title="在新窗口打开外部 Tracelight">Tracelight ↗</a>` : ''}
+      ${indexed && target ? `<button class="ghost wb-force-icon" id=wb-recompute title="强制重新解析原始 trace（通常无需手动点击，系统会自动后台更新）" aria-label="强制重新解析">↻</button>` : ''}
     </div>
     ${buildUnifiedKpiTiles(meta, summary)}
     <div id=wb-job-host></div>
@@ -888,46 +934,86 @@ async function renderProfile(ref, seq, signal) {
 
   const jobHost = $('#wb-job-host');
   const mgHost = $('#mg-host');
+  const swrPill = $('#wb-swr-pill');
 
-  const renderJobProgress = (st) => {
+  const renderJobProgress = (st, isSwr) => {
     const pct = Math.max(4, Math.min(100, Number((st && st.progress_pct) || 8)));
+    if (isSwr && swrPill) {
+      swrPill.hidden = false;
+      swrPill.innerHTML = `<span class="mini-track"><i style="width:${pct}%"></i></span>后台升级视图中 · ${esc((st && st.stage) || 'updating')} ${Math.round(pct)}%`;
+      return;
+    }
     jobHost.innerHTML = `<div class=card>
       <div class=job-prog>
-        <div class=job-prog-row><b>${esc((st && st.stage) || '正在分析 Trace & 构建时间线索引…')}</b><span>${Math.round(pct)}%</span></div>
+        <div class=job-prog-row><b>自动建立 MGraph 与 R-Tree 时间线索引 · ${esc((st && st.stage) || '准备中')}</b><span>${Math.round(pct)}%</span></div>
         <div class=bigmeter><i style="width:${pct}%"></i></div>
         <div class="meta dim">${esc((st && st.message) || target)}</div>
       </div></div>`;
   };
 
-  const triggerAnalyze = (opts) => {
-    renderJobProgress({ stage: '提交任务', progress_pct: 5, message: target });
-    startAnalyzeJob(target, opts, {
-      onUpdate(st) { if (seq === ROUTE_SEQ) renderJobProgress(st); },
+  const attachJobPoller = (jobObj, isSwr) => {
+    if (!jobObj || !jobObj.job_id) return;
+    ACTIVE_JOBS.set(target, jobObj);
+    renderJobProgress(jobObj, isSwr);
+    pollAnalyzeJob(target, jobObj.job_id, {
+      onUpdate(st) { if (seq === ROUTE_SEQ) renderJobProgress(st, isSwr); },
       onDone() {
-        toast('分析与索引构建完成');
+        toast(isSwr ? '已自动更新到最新索引视图' : '索引构建完成');
         if (seq === ROUTE_SEQ) route();
       },
       onError(err) {
         if (seq !== ROUTE_SEQ) return;
-        jobHost.innerHTML = `<div class=card><div class=empty>分析失败: ${esc(err.message)}</div></div>`;
+        if (isSwr && swrPill) {
+          swrPill.hidden = true;
+          toast('后台升级失败: ' + err.message);
+        } else {
+          jobHost.innerHTML = `<div class=card><div class=empty>自动索引失败: ${esc(err.message)}</div></div>`;
+        }
       },
     });
   };
 
-  if ($('#wb-recompute')) $('#wb-recompute').onclick = () => triggerAnalyze({ force: true });
+  const triggerAnalyze = (opts, isSwr) => {
+    renderJobProgress({ stage: '提交任务', progress_pct: 5, message: target }, isSwr);
+    startAnalyzeJob(target, opts, {
+      onUpdate(st) { if (seq === ROUTE_SEQ) renderJobProgress(st, isSwr); },
+      onDone() {
+        toast(isSwr ? '已自动更新到最新索引视图' : '索引构建完成');
+        if (seq === ROUTE_SEQ) route();
+      },
+      onError(err) {
+        if (seq !== ROUTE_SEQ) return;
+        if (isSwr && swrPill) {
+          swrPill.hidden = true;
+          toast('重新解析失败: ' + err.message);
+        } else {
+          jobHost.innerHTML = `<div class=card><div class=empty>分析失败: ${esc(err.message)}</div></div>`;
+        }
+      },
+    });
+  };
+
+  if ($('#wb-recompute')) $('#wb-recompute').onclick = () => triggerAnalyze({ force: true }, indexed);
+
+  const activeJob = resp.active_job || (target ? ACTIVE_JOBS.get(target) : null);
 
   if (!indexed) {
     if (!target) {
       mgHost.innerHTML = '<div class=card><div class=empty>这条实验未关联 trace 文件，仅展示声明配置与指标。</div></div>';
       return;
     }
-    mgHost.innerHTML = `<div class=card><div class=empty style="max-width:48em">
-      <div>该实验尚未完成统一分析与 R-Tree 时间线索引构建（<code>${esc(target)}</code>）。</div>
-      <div class=btns style="margin-top:12px;justify-content:center">
-        <button class=primary id=wb-run-now>立即运行统一分析 &amp; 构建时间线索引</button>
-      </div></div></div>`;
-    $('#wb-run-now').onclick = () => triggerAnalyze({ force: false });
+    // Zero-manual-click UX: auto-attach or auto-start indexing immediately on page open
+    if (activeJob && activeJob.job_id && (activeJob.status === 'queued' || activeJob.status === 'running')) {
+      attachJobPoller(activeJob, false);
+    } else {
+      triggerAnalyze({ force: false }, false);
+    }
     return;
+  }
+
+  // Stale-While-Revalidate: show existing workbench IMMEDIATELY while silently upgrading in background
+  if (activeJob && activeJob.job_id && (activeJob.status === 'queued' || activeJob.status === 'running')) {
+    attachJobPoller(activeJob, true);
   }
 
   // Render unified Nsight Swimlane + high-signal tabbed analytical workspace (zero duplicate KPIs)

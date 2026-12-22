@@ -15,9 +15,9 @@ from __future__ import annotations
 
 import argparse
 import atexit
-from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
+import heapq
 import math
 import os
 from pathlib import Path
@@ -85,14 +85,52 @@ def _now_iso() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
 
 
+PRIORITY_INTERACTIVE = 0
+PRIORITY_BACKGROUND = 10
+_BG_RETRY_COOLDOWN_S = 120.0
+
+
 class JobManager:
-    """Thread-safe background ingest job coordinator (deduplicates concurrent identical requests)."""
+    """Priority-aware, thread-safe background ingest job coordinator.
+
+    - Strictly deduplicates by canonical target path (never by ``force``) so concurrent
+      background and interactive requests for the same trace never race.
+    - Supports priority promotion: if a user opens an experiment queued in the background,
+      its job jumps ahead to ``PRIORITY_INTERACTIVE``.
+    - Applies a cooldown to failed automatic background retries so corrupt traces never spin.
+    """
 
     def __init__(self, max_workers: int = 2) -> None:
         self._lock = threading.Lock()
+        self._cond = threading.Condition(self._lock)
         self._jobs: dict[str, dict[str, Any]] = {}
-        self._inflight: dict[tuple[str, bool, bool, bool], str] = {}
-        self._executor = ThreadPoolExecutor(max_workers=max_workers, thread_name_prefix="rsi-ingest")
+        self._inflight: dict[str, str] = {}  # resolved_path -> job_id
+        self._tasks: dict[str, dict[str, Any]] = {}  # job_id -> runnable config
+        self._heap: list[tuple[int, int, str]] = []  # (priority, seq, job_id)
+        self._failed_at: dict[str, float] = {}  # resolved_path -> monotonic timestamp
+        self._seq = 0
+        self._stop = False
+        self._workers: list[threading.Thread] = []
+        for idx in range(max(1, int(max_workers))):
+            t = threading.Thread(target=self._worker_loop, name=f"rsi-ingest-{idx}", daemon=True)
+            t.start()
+            self._workers.append(t)
+
+    def _key(self, target_path: Path) -> str:
+        try:
+            return str(target_path.resolve())
+        except OSError:
+            return str(target_path)
+
+    def active_for_target(self, target_path: Path) -> dict[str, Any] | None:
+        key = self._key(target_path)
+        with self._lock:
+            jid = self._inflight.get(key)
+            if jid and jid in self._jobs:
+                j = self._jobs[jid]
+                if j["status"] in ("queued", "running"):
+                    return dict(j)
+        return None
 
     def submit(
         self,
@@ -103,14 +141,39 @@ class JobManager:
         summary_only: bool = False,
         what_if: bool = False,
         cache_root: str | Path | None = None,
-    ) -> dict[str, Any]:
-        dedup_key = (str(target_path.resolve()), bool(force), bool(summary_only), bool(what_if))
-        with self._lock:
+        priority: int = PRIORITY_INTERACTIVE,
+        reason: str = "manual",
+    ) -> dict[str, Any] | None:
+        dedup_key = self._key(target_path)
+        now_mono = time.monotonic()
+        with self._cond:
+            if self._stop:
+                return None
             existing_id = self._inflight.get(dedup_key)
             if existing_id and existing_id in self._jobs:
                 j = self._jobs[existing_id]
                 if j["status"] in ("queued", "running"):
+                    # Promote priority & upgrade flags if still queued
+                    if priority < int(j.get("priority", PRIORITY_BACKGROUND)):
+                        j["priority"] = int(priority)
+                        tcfg = self._tasks.get(existing_id)
+                        if tcfg is not None:
+                            if force:
+                                tcfg["force"] = True
+                            if not summary_only:
+                                tcfg["summary_only"] = False
+                            if what_if:
+                                tcfg["what_if"] = True
+                            self._seq += 1
+                            heapq.heappush(self._heap, (int(priority), self._seq, existing_id))
+                            self._cond.notify()
                     return dict(j)
+
+            # Respect cooldown for automatic background retries after a recent failure
+            if priority >= PRIORITY_BACKGROUND and not force:
+                last_fail = self._failed_at.get(dedup_key)
+                if last_fail is not None and (now_mono - last_fail) < _BG_RETRY_COOLDOWN_S:
+                    return None
 
             job_id = uuid.uuid4().hex[:12]
             now = _now_iso()
@@ -121,6 +184,8 @@ class JobManager:
                 "stage": "queued",
                 "progress_pct": 0,
                 "message": "Queued for analysis",
+                "priority": int(priority),
+                "reason": reason,
                 "error": None,
                 "result_ready": False,
                 "created_at": now,
@@ -128,6 +193,17 @@ class JobManager:
             }
             self._jobs[job_id] = rec
             self._inflight[dedup_key] = job_id
+            self._tasks[job_id] = {
+                "dedup_key": dedup_key,
+                "target_path": target_path,
+                "rel_target": rel_target,
+                "force": bool(force),
+                "summary_only": bool(summary_only),
+                "what_if": bool(what_if),
+                "cache_root": cache_root,
+            }
+            self._seq += 1
+            heapq.heappush(self._heap, (int(priority), self._seq, job_id))
             # Prune oldest completed jobs if history grows large
             if len(self._jobs) > 100:
                 finished = [
@@ -136,6 +212,32 @@ class JobManager:
                 ]
                 for old_id in finished[:-50]:
                     self._jobs.pop(old_id, None)
+            self._cond.notify()
+            return dict(rec)
+
+    def _worker_loop(self) -> None:
+        while True:
+            task: dict[str, Any] | None = None
+            job_id: str | None = None
+            with self._cond:
+                while not self._stop and not self._heap:
+                    self._cond.wait(timeout=0.5)
+                if self._stop:
+                    return
+                while self._heap:
+                    _prio, _seq, cand_id = heapq.heappop(self._heap)
+                    cand_task = self._tasks.pop(cand_id, None)
+                    if cand_task is not None:
+                        job_id = cand_id
+                        task = cand_task
+                        break
+            if task is None or job_id is None:
+                continue
+            self._execute_task(job_id, task)
+
+    def _execute_task(self, job_id: str, task: dict[str, Any]) -> None:
+        dedup_key = task["dedup_key"]
+        rel_target = task["rel_target"]
 
         def _update(stage: str, pct: int, msg: str) -> None:
             with self._lock:
@@ -146,47 +248,45 @@ class JobManager:
                     self._jobs[job_id]["message"] = msg
                     self._jobs[job_id]["updated_at"] = _now_iso()
 
-        def _run() -> None:
-            _update("starting", 2, f"Starting analysis for {rel_target}")
-            try:
-                mgraph_cache.ingest_trace(
-                    target_path,
-                    run_diagnose=True,
-                    what_if_mode="on" if what_if else "auto",
-                    build_timeline=not summary_only,
-                    force=force,
-                    cache_root=cache_root,
-                    progress_cb=_update,
-                )
-                with self._lock:
-                    if job_id in self._jobs:
-                        self._jobs[job_id].update({
-                            "status": "done",
-                            "stage": "done",
-                            "progress_pct": 100,
-                            "message": "Analysis complete",
-                            "error": None,
-                            "result_ready": True,
-                            "updated_at": _now_iso(),
-                        })
-                    if self._inflight.get(dedup_key) == job_id:
-                        self._inflight.pop(dedup_key, None)
-            except Exception as exc:
-                with self._lock:
-                    if job_id in self._jobs:
-                        self._jobs[job_id].update({
-                            "status": "error",
-                            "stage": "error",
-                            "message": f"Failed: {type(exc).__name__}",
-                            "error": f"{type(exc).__name__}: {exc}",
-                            "result_ready": False,
-                            "updated_at": _now_iso(),
-                        })
-                    if self._inflight.get(dedup_key) == job_id:
-                        self._inflight.pop(dedup_key, None)
-
-        self._executor.submit(_run)
-        return dict(rec)
+        _update("starting", 2, f"Starting analysis for {rel_target}")
+        try:
+            mgraph_cache.ingest_trace(
+                task["target_path"],
+                run_diagnose=True,
+                what_if_mode="on" if task["what_if"] else "auto",
+                build_timeline=not task["summary_only"],
+                force=task["force"],
+                cache_root=task["cache_root"],
+                progress_cb=_update,
+            )
+            with self._lock:
+                self._failed_at.pop(dedup_key, None)
+                if job_id in self._jobs:
+                    self._jobs[job_id].update({
+                        "status": "done",
+                        "stage": "done",
+                        "progress_pct": 100,
+                        "message": "Analysis complete",
+                        "error": None,
+                        "result_ready": True,
+                        "updated_at": _now_iso(),
+                    })
+                if self._inflight.get(dedup_key) == job_id:
+                    self._inflight.pop(dedup_key, None)
+        except Exception as exc:
+            with self._lock:
+                self._failed_at[dedup_key] = time.monotonic()
+                if job_id in self._jobs:
+                    self._jobs[job_id].update({
+                        "status": "error",
+                        "stage": "error",
+                        "message": f"Failed: {type(exc).__name__}",
+                        "error": f"{type(exc).__name__}: {exc}",
+                        "result_ready": False,
+                        "updated_at": _now_iso(),
+                    })
+                if self._inflight.get(dedup_key) == job_id:
+                    self._inflight.pop(dedup_key, None)
 
     def get(self, job_id: str) -> dict[str, Any] | None:
         with self._lock:
@@ -200,7 +300,11 @@ class JobManager:
         return items[:50]
 
     def shutdown(self) -> None:
-        self._executor.shutdown(wait=False, cancel_futures=True)
+        with self._cond:
+            self._stop = True
+            self._tasks.clear()
+            self._heap.clear()
+            self._cond.notify_all()
 
 
 def _resolve_target_any(st, rel_path: str | None = None, exp_id: str | None = None) -> tuple[Path | None, str]:
@@ -322,12 +426,53 @@ async def api_meta(request):
     })
 
 
+def _enqueue_background_upgrades(st, items: list[dict[str, Any]]) -> None:
+    """Queue low-priority background indexing for any stale / legacy / unindexed traces."""
+    if not getattr(st, "auto_index", True):
+        return
+    for it in items:
+        rel = it.get("target") or it.get("trace")
+        if not rel:
+            continue
+        needs_work = (not it.get("indexed")) or bool(it.get("stale")) or bool(it.get("legacy_cache"))
+        if not needs_work:
+            continue
+        tp = _safe_target(st.base, str(rel))
+        if tp is None or not tp.exists():
+            continue
+        raw_trace = _resolve_raw_trace_from_target(tp)
+        if raw_trace is None:
+            continue
+        st.jobs.submit(
+            target_path=raw_trace,
+            rel_target=str(rel),
+            force=bool(it.get("stale") or it.get("legacy_cache")),
+            summary_only=False,
+            what_if=False,
+            cache_root=st.cache_dir,
+            priority=PRIORITY_BACKGROUND,
+            reason="auto_bg_upgrade" if (it.get("stale") or it.get("legacy_cache")) else "auto_bg_discover",
+        )
+
+
 async def api_library(request):
     st = request.app.state
 
     def _work():
         m = compare.load_manifest_safe(st.manifest_path)
-        return compare.library(m, st.base, include_discovered=True, cache_root=st.cache_dir)
+        data = compare.library(m, st.base, include_discovered=True, cache_root=st.cache_dir)
+        items = data.get("items") or []
+        for it in items:
+            rel = it.get("target") or it.get("trace")
+            if rel:
+                tp = _safe_target(st.base, str(rel))
+                if tp is not None:
+                    raw_trace = _resolve_raw_trace_from_target(tp)
+                    if raw_trace is not None:
+                        aj = st.jobs.active_for_target(raw_trace)
+                        if aj is not None:
+                            it["active_job"] = aj
+        return data
 
     data = await run_in_threadpool(_work)
     return JSONResponse(data)
@@ -357,10 +502,11 @@ async def api_exp(request):
     st = request.app.state
     exp_id = request.path_params.get("id")
     target_q = request.query_params.get("target") or request.query_params.get("path")
+    no_auto = request.query_params.get("no_auto", "0") in ("1", "true", "yes")
 
     def _work():
         m = compare.load_manifest_safe(st.manifest_path)
-        return compare.exp(
+        rec = compare.exp(
             m,
             st.base,
             exp_id,
@@ -369,8 +515,31 @@ async def api_exp(request):
             cache_root=st.cache_dir,
             include_summary=True,
         )
+        if not rec:
+            return None, None
+        active_job = None
+        rel = rec.get("target") or rec.get("trace")
+        if rel:
+            tp = _safe_target(st.base, str(rel))
+            raw_trace = _resolve_raw_trace_from_target(tp) if (tp is not None and tp.exists()) else None
+            if raw_trace is not None:
+                active_job = st.jobs.active_for_target(raw_trace)
+                needs_work = (not rec.get("indexed")) or bool(rec.get("stale")) or bool(rec.get("legacy_cache"))
+                if needs_work and not no_auto and getattr(st, "auto_index", True):
+                    # Stale-While-Revalidate + Auto-Start on open (interactive priority jumps queue)
+                    active_job = st.jobs.submit(
+                        target_path=raw_trace,
+                        rel_target=str(rel),
+                        force=bool(rec.get("stale") or rec.get("legacy_cache")),
+                        summary_only=False,
+                        what_if=False,
+                        cache_root=st.cache_dir,
+                        priority=PRIORITY_INTERACTIVE,
+                        reason="swr_upgrade" if (rec.get("stale") or rec.get("legacy_cache")) else "auto_open",
+                    ) or active_job
+        return rec, active_job
 
-    rec = await run_in_threadpool(_work)
+    rec, active_job = await run_in_threadpool(_work)
     if not rec:
         return PlainTextResponse("not found", status_code=404)
     summary = rec.pop("summary", None)
@@ -379,6 +548,7 @@ async def api_exp(request):
     resp = dict(rec)
     resp["meta"] = dict(rec)
     resp["summary"] = summary
+    resp["active_job"] = active_job
     resp["tracelight_available"] = tl_avail
     resp["tracelight_url"] = tl_url
     return JSONResponse(resp)
@@ -453,7 +623,11 @@ async def api_jobs_analyze(request):
         summary_only=summary_only,
         what_if=what_if,
         cache_root=st.cache_dir,
+        priority=PRIORITY_INTERACTIVE,
+        reason="manual_force" if force else "manual_analyze",
     )
+    if job is None:
+        return JSONResponse({"error": "server shutting down"}, status_code=503)
     return JSONResponse(job)
 
 
@@ -787,21 +961,50 @@ def build_app(
     *,
     cache_dir: str | Path | None = None,
     on_shutdown: Callable[[], None] | None = None,
+    auto_index: bool = True,
+    startup_scan_delay_s: float = 1.5,
+    rescan_interval_s: float = 30.0,
 ) -> Starlette:
     base = Path(out_dir).resolve()
     base.mkdir(parents=True, exist_ok=True)
     jobs = JobManager(max_workers=2)
+    stop_watcher = threading.Event()
+
+    def _bg_watcher_loop(st_obj) -> None:
+        if stop_watcher.wait(max(0.0, float(startup_scan_delay_s))):
+            return
+        while not stop_watcher.is_set():
+            try:
+                m = compare.load_manifest_safe(st_obj.manifest_path)
+                lib = compare.library(m, st_obj.base, include_discovered=True, cache_root=st_obj.cache_dir)
+                _enqueue_background_upgrades(st_obj, lib.get("items") or [])
+            except Exception:
+                pass
+            if rescan_interval_s <= 0 or stop_watcher.wait(float(rescan_interval_s)):
+                return
 
     @asynccontextmanager
     async def _lifespan(app: Starlette):
         client = httpx.AsyncClient(timeout=httpx.Timeout(60.0), follow_redirects=True)
         app.state.http = client
+        watcher_thread: threading.Thread | None = None
+        if auto_index:
+            watcher_thread = threading.Thread(
+                target=_bg_watcher_loop,
+                args=(app.state,),
+                name="rsi-auto-indexer",
+                daemon=True,
+            )
+            watcher_thread.start()
         try:
             yield
         finally:
+            stop_watcher.set()
             await client.aclose()
             app.state.http = None
             jobs.shutdown()
+            if watcher_thread is not None:
+                watcher_thread.join(timeout=1.0)
             if on_shutdown is not None:
                 try:
                     on_shutdown()
@@ -840,6 +1043,7 @@ def build_app(
     app.state.cache_dir = str(cache_dir) if cache_dir else None
     app.state.http = None
     app.state.jobs = jobs
+    app.state.auto_index = bool(auto_index)
     return app
 
 

@@ -577,3 +577,9 @@ button.mg-phase-pill.clickable:hover { border-color: var(--nv-green, #76b900); c
 .mg-ir-json { margin: 8px 0 0; padding: 8px 10px; border-radius: 4px; max-height: 220px; overflow: auto;
   background: #0c0d0f; border: 1px solid #232731; color: #cbd2de; font: 10.5px/1.45 var(--mono); }
 .mg-inspector.light .mg-ir-json { background: #ffffff; border-color: #d5d4cc; color: #27272a; }
+.wb-swr-pill { display: inline-flex; align-items: center; gap: 6px; padding: 2px 9px; border-radius: 99px;
+  background: var(--nv-green-wash, rgba(91,148,0,.10)); border: 1px solid var(--nv-green-bd, rgba(91,148,0,.32));
+  color: var(--nv-green-dark, #5b9400); font: 600 11px/1.4 var(--mono); white-space: nowrap; }
+:root[data-theme="dark"] .wb-swr-pill { color: var(--nv-green, #76b900); }
+.wb-force-icon { padding: 3px 7px !important; font-size: 13px !important; opacity: .68; }
+.wb-force-icon:hover { opacity: 1; }

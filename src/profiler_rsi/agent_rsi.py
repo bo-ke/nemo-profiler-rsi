@@ -168,13 +168,34 @@ def _clock_alignment_mode(payload: dict[str, Any], n_ranks: int) -> str:
     return "shared_clock"
 
 
+_AUTO_INGEST_MAX_BYTES = 20 * 1024 * 1024  # Auto-ingest small traces (<=20MB, ~<3s) unless --no-ingest
+
+
+def _estimate_raw_trace_bytes(p: Path) -> int:
+    try:
+        if p.is_file():
+            return int(p.stat().st_size)
+        if p.is_dir():
+            total = 0
+            for child in p.iterdir():
+                if child.is_file() and not child.name.startswith("."):
+                    low = child.name.lower()
+                    if low.endswith((".nsys-rep", ".sqlite", ".json", ".json.gz", ".jsonl")):
+                        total += int(child.stat().st_size)
+            return total
+    except OSError:
+        pass
+    return _AUTO_INGEST_MAX_BYTES + 1
+
+
 def _load_or_ingest_summary(
     target: str,
     *,
     cache_dir: str | None = None,
     allow_ingest: bool = False,
+    no_ingest: bool = False,
 ) -> tuple[dict[str, Any] | None, dict[str, Any] | None, int]:
-    """Load cached ``summary.json`` non-blockingly; optionally ingest only when opted in.
+    """Load cached ``summary.json`` non-blockingly; auto-ingest small traces or when ``--ingest`` is set.
 
     Returns ``(payload, status_info, exit_code)``.
     """
@@ -182,8 +203,11 @@ def _load_or_ingest_summary(
     info = top_cache.load_summary_nonblocking(p, cache_root=cache_dir)
     st = info["status"]
     if st in ("indexed", "legacy") and isinstance(info.get("payload"), dict):
-        return info["payload"], info, EXIT_OK
-    if st == "legacy" and info.get("legacy_analysis") is not None:
+        if allow_ingest and info.get("stale") and p.exists() and not mgraph_cache.has_cache_name(p):
+            pass
+        else:
+            return info["payload"], info, EXIT_OK
+    if st == "legacy" and info.get("legacy_analysis") is not None and not allow_ingest:
         _err(
             f"error: {target} only has a legacy .rsi-analysis.json sidecar (not unified .rsi/summary.json).\n"
             f"hint: run `profiler_rsi ingest {_shell_quote(target)}` to build unified .rsi/ cache."
@@ -192,13 +216,15 @@ def _load_or_ingest_summary(
     if st == "missing":
         _err(f"error: target path does not exist: {target}")
         return None, info, EXIT_BAD_ARGS
-    if st == "error":
+    if st == "error" and not allow_ingest:
         _err(f"error: failed to load cache for {target}: {info.get('error')}")
         return None, info, EXIT_BAD_ARGS
-    # st == "unindexed"
-    if not allow_ingest:
+
+    raw_bytes = _estimate_raw_trace_bytes(p)
+    should_ingest = bool(allow_ingest) or (not no_ingest and st == "unindexed" and raw_bytes <= _AUTO_INGEST_MAX_BYTES)
+    if not should_ingest:
         _err(
-            f"error: target is not indexed yet: {target}\n"
+            f"error: target is not indexed yet: {target} ({raw_bytes / (1024 * 1024):.1f} MB)\n"
             f"hint: run `profiler_rsi ingest {_shell_quote(target)}` first "
             f"(or re-run with `--ingest` to opt in)."
         )
@@ -212,6 +238,7 @@ def _load_or_ingest_summary(
             p,
             cache_root=cache_dir,
             build_timeline=True,
+            force=bool(info.get("stale")),
             progress_cb=_prog,
         )
     except Exception as exc:
@@ -226,6 +253,8 @@ def _load_or_ingest_summary(
         "cache_path": res.get("summary_path"),
         "has_timeline_index": bool(tpath is not None and Path(tpath).is_file()),
         "stale": False,
+        "stale_reason": None,
+        "cache_rev": mgraph_cache.CACHE_REV,
         "error": None,
     }
     return payload, new_info, EXIT_OK
@@ -2464,13 +2493,19 @@ def main_brief(argv: list[str] | None = None) -> int:
     ap.add_argument("--top", type=int, default=6, help="Max ROI-ranked opportunities (default: 6)")
     ap.add_argument("--max-chars", type=int, default=8000, help="Output character budget (default: 8000)")
     ap.add_argument("--cache-dir", default=None, help="Explicit cache root directory")
-    ap.add_argument("--ingest", action="store_true", help="Opt in to auto-ingesting if target is unindexed")
+    ap.add_argument("--ingest", action="store_true", help="Auto-ingest if unindexed or refresh if stale")
+    ap.add_argument("--no-ingest", action="store_true", help="Strictly disable automatic small-trace ingest (always fail-fast exit 3)")
     try:
         args = ap.parse_args(argv)
     except SystemExit as exc:
         return int(exc.code) if isinstance(exc.code, int) else EXIT_BAD_ARGS
 
-    payload, info, rc = _load_or_ingest_summary(args.target, cache_dir=args.cache_dir, allow_ingest=args.ingest)
+    payload, info, rc = _load_or_ingest_summary(
+        args.target,
+        cache_dir=args.cache_dir,
+        allow_ingest=args.ingest,
+        no_ingest=args.no_ingest,
+    )
     if rc != EXIT_OK or payload is None or info is None:
         return rc
 
@@ -2481,6 +2516,11 @@ def main_brief(argv: list[str] | None = None) -> int:
         stale=bool(info.get("stale")),
         top_n=args.top,
     )
+    if info.get("stale"):
+        brief["cache_stale"] = True
+        brief["cache_rev"] = int(info.get("cache_rev") or 0)
+        if info.get("stale_reason"):
+            brief["stale_reason"] = str(info["stale_reason"])
     if args.json:
         print(_fit_brief_json_budget(brief, args.max_chars))
     else:
@@ -2511,6 +2551,8 @@ def main_query(argv: list[str] | None = None) -> int:
     fmt.add_argument("--json", action="store_true", help="Emit pure JSON (rsi.query.v1) on stdout")
     fmt.add_argument("--md", action="store_true", help="Emit concise Markdown on stdout (default)")
     ap.add_argument("--cache-dir", default=None, help="Explicit cache root directory")
+    ap.add_argument("--ingest", action="store_true", help="Auto-ingest if timeline index is missing")
+    ap.add_argument("--no-ingest", action="store_true", help="Strictly disable automatic small-trace ingest")
     try:
         args = ap.parse_args(argv)
     except SystemExit as exc:
@@ -2533,11 +2575,24 @@ def main_query(argv: list[str] | None = None) -> int:
 
     sqlite_path = mgraph_cache.find_timeline_index_path(p, cache_root=args.cache_dir)
     if sqlite_path is None:
-        _err(
-            f"error: no .rsi/timeline.sqlite index found for: {args.target}\n"
-            f"hint: run `profiler_rsi ingest {_shell_quote(args.target)}` (without --summary-only) first."
-        )
-        return EXIT_NOT_INDEXED
+        raw_bytes = _estimate_raw_trace_bytes(p)
+        should_ingest = bool(args.ingest) or (not args.no_ingest and raw_bytes <= _AUTO_INGEST_MAX_BYTES)
+        if should_ingest:
+            def _qprog(stage: str, pct: int, msg: str) -> None:
+                _err(f"[ingest {pct:3d}%] {stage}: {msg}")
+
+            try:
+                res = mgraph_cache.ingest_trace(p, cache_root=args.cache_dir, build_timeline=True, progress_cb=_qprog)
+                sqlite_path = res.get("timeline_path") or mgraph_cache.find_timeline_index_path(p, cache_root=args.cache_dir)
+            except Exception as exc:
+                _err(f"error: ingest failed for {args.target}: {type(exc).__name__}: {exc}")
+                return EXIT_BAD_ARGS
+        if sqlite_path is None:
+            _err(
+                f"error: no .rsi/timeline.sqlite index found for: {args.target}\n"
+                f"hint: run `profiler_rsi ingest {_shell_quote(args.target)}` (or pass `--ingest`) first."
+            )
+            return EXIT_NOT_INDEXED
 
     try:
         rep = query_timeline(
@@ -2578,16 +2633,27 @@ def main_diff(argv: list[str] | None = None) -> int:
     fmt.add_argument("--md", action="store_true", help="Emit concise Markdown on stdout (default)")
     ap.add_argument("--gate-pct", type=float, default=0.80, help="Minimum speedup %% to pass gate (default: 0.80)")
     ap.add_argument("--cache-dir", default=None, help="Explicit cache root directory")
-    ap.add_argument("--ingest", action="store_true", help="Opt in to auto-ingesting if either side is unindexed")
+    ap.add_argument("--ingest", action="store_true", help="Auto-ingest if unindexed or refresh if stale")
+    ap.add_argument("--no-ingest", action="store_true", help="Strictly disable automatic small-trace ingest")
     try:
         args = ap.parse_args(argv)
     except SystemExit as exc:
         return int(exc.code) if isinstance(exc.code, int) else EXIT_BAD_ARGS
 
-    b_payload, b_info, b_rc = _load_or_ingest_summary(args.base, cache_dir=args.cache_dir, allow_ingest=args.ingest)
+    b_payload, b_info, b_rc = _load_or_ingest_summary(
+        args.base,
+        cache_dir=args.cache_dir,
+        allow_ingest=args.ingest,
+        no_ingest=args.no_ingest,
+    )
     if b_rc != EXIT_OK or b_payload is None or b_info is None:
         return b_rc
-    c_payload, c_info, c_rc = _load_or_ingest_summary(args.cand, cache_dir=args.cache_dir, allow_ingest=args.ingest)
+    c_payload, c_info, c_rc = _load_or_ingest_summary(
+        args.cand,
+        cache_dir=args.cache_dir,
+        allow_ingest=args.ingest,
+        no_ingest=args.no_ingest,
+    )
     if c_rc != EXIT_OK or c_payload is None or c_info is None:
         return c_rc
 
@@ -2600,6 +2666,8 @@ def main_diff(argv: list[str] | None = None) -> int:
         base_stale=bool(b_info.get("stale")),
         cand_stale=bool(c_info.get("stale")),
     )
+    if b_info.get("stale") or c_info.get("stale"):
+        rep["cache_stale"] = True
     if args.json:
         print(json.dumps(rep, ensure_ascii=False, indent=2))
     else:

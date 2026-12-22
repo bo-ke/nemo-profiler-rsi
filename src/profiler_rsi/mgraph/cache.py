@@ -24,6 +24,7 @@ from profiler_rsi.mgraph.ir import ExecutionInstance
 from profiler_rsi.mgraph import passes, simulate
 
 SCHEMA_VERSION = "rsi.v3"
+CACHE_REV = 4  # Monotonic cache content revision; bump whenever summary/mgraph_view/passes add fields
 MGRAPH_VERSION = "3.0"
 SUPPORTED_SCHEMA_VERSIONS = frozenset({"mgraph.v1", "mgraph.v2", "rsi.v3"})
 REQUIRED_OBSERVE_KEYS = (
@@ -33,6 +34,7 @@ REQUIRED_OBSERVE_KEYS = (
     "timeline_buckets",
     "module_overlap",
     "overlap_swimlane",
+    "mgraph_view",
 )
 
 # Unified hidden cache directory layout
@@ -566,9 +568,10 @@ def build_cache_payload(
 
     ranks = (obs.get("summary") or {}).get("ranks") or []
     rank_count = len(ranks)
+    n_op_nodes = len(inst.nodes)
     should_run_what_if = (
         what_if_mode == "on"
-        or (what_if_mode == "auto" and rank_count <= 1)
+        or (what_if_mode == "auto" and rank_count <= 1 and n_op_nodes <= 15_000)
     )
     what_if_rows: list[dict[str, Any]] = []
     what_if_skipped_reason: str | None = None
@@ -578,6 +581,11 @@ def build_cache_payload(
         what_if_skipped_reason = (
             f"Skipped automatic What-If presets for {rank_count}-rank trace "
             f"(pass --what-if-presets to compute)"
+        )
+    elif what_if_mode == "auto" and n_op_nodes > 15_000:
+        what_if_skipped_reason = (
+            f"Deferred What-If presets for large graph ({n_op_nodes:,} OpNodes; "
+            f"use interactive MGraph What-If slider or --what-if-presets)"
         )
     else:
         what_if_skipped_reason = "Disabled (--no-what-if)"
@@ -596,6 +604,7 @@ def build_cache_payload(
 
     return {
         "schema_version": SCHEMA_VERSION,
+        "cache_rev": CACHE_REV,
         "mgraph_version": MGRAPH_VERSION,
         "generated_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
         "title": title or run_meta.get("label") or tp.name or str(tp),
@@ -664,51 +673,88 @@ def load_cache(cache_path: str | Path) -> dict[str, Any]:
     return data
 
 
+def cache_freshness_status(
+    cache_path: str | Path,
+    trace_path: str | Path,
+    *,
+    payload: dict[str, Any] | None = None,
+    window_s: tuple[float, float] | None = None,
+    merge_gap_us: float = 50.0,
+    require_diagnose: bool = False,
+    require_what_if: bool = False,
+    require_timeline_index: bool = False,
+) -> tuple[bool, str | None, dict[str, Any] | None]:
+    """Check whether a cache is fresh and return ``(is_fresh, stale_reason, payload)``.
+
+    Accepts an already-loaded ``payload`` to avoid double JSON parsing on hot paths.
+    """
+    cp = Path(cache_path)
+    if payload is None:
+        if not cp.is_file():
+            return False, "missing", None
+        try:
+            payload = load_cache(cp)
+        except Exception:
+            return False, "corrupt", None
+    if payload.get("schema_version") != SCHEMA_VERSION:
+        return False, "schema_version_outdated", payload
+    try:
+        rev = int(payload.get("cache_rev") or 0)
+    except (TypeError, ValueError):
+        rev = 0
+    if rev < CACHE_REV:
+        return False, "cache_rev_outdated", payload
+    obs = payload.get("observe")
+    if not isinstance(obs, dict) or not all(k in obs for k in REQUIRED_OBSERVE_KEYS):
+        return False, "missing_observe_keys", payload
+    sw = obs.get("overlap_swimlane")
+    if not isinstance(sw, dict) or (sw.get("applicable", True) and sw.get("schema") != "swimlane.v2"):
+        return False, "swimlane_outdated", payload
+    if "analysis_compat" not in payload:
+        return False, "missing_analysis_compat", payload
+    src = payload.get("source") or {}
+    want_win = [float(window_s[0]), float(window_s[1])] if window_s is not None else None
+    if src.get("window_s") != want_win:
+        return False, "window_mismatch", payload
+    if abs(float(src.get("merge_gap_us", 50.0)) - float(merge_gap_us)) > 1e-6:
+        return False, "merge_gap_mismatch", payload
+    tp = Path(trace_path)
+    if tp.exists() and src.get("fingerprint") != _source_fingerprint(tp):
+        return False, "fingerprint_mismatch", payload
+    if require_diagnose and not payload.get("diagnose"):
+        return False, "missing_diagnose", payload
+    if require_what_if and not ((payload.get("what_if_meta") or {}).get("ran")):
+        return False, "missing_what_if", payload
+    if require_timeline_index:
+        tidx = cp.with_name(TIMELINE_INDEX_NAME)
+        if not payload.get("has_timeline_index") or not tidx.is_file():
+            return False, "missing_timeline_index", payload
+    return True, None, payload
+
+
 def is_cache_fresh(
     cache_path: str | Path,
     trace_path: str | Path,
     *,
+    payload: dict[str, Any] | None = None,
     window_s: tuple[float, float] | None = None,
     merge_gap_us: float = 50.0,
     require_diagnose: bool = False,
     require_what_if: bool = False,
     require_timeline_index: bool = False,
 ) -> dict[str, Any] | None:
-    """Return cached payload if fresh (``rsi.v3``) and matching query parameters, else ``None``."""
-    cp = Path(cache_path)
-    if not cp.is_file():
-        return None
-    try:
-        payload = load_cache(cp)
-    except Exception:
-        return None
-    if payload.get("schema_version") != SCHEMA_VERSION:
-        return None
-    obs = payload.get("observe")
-    if not isinstance(obs, dict) or not all(k in obs for k in REQUIRED_OBSERVE_KEYS):
-        return None
-    sw = obs.get("overlap_swimlane")
-    if not isinstance(sw, dict) or (sw.get("applicable", True) and sw.get("schema") != "swimlane.v2"):
-        return None
-    if "analysis_compat" not in payload:
-        return None
-    src = payload.get("source") or {}
-    want_win = [float(window_s[0]), float(window_s[1])] if window_s is not None else None
-    if src.get("window_s") != want_win:
-        return None
-    if abs(float(src.get("merge_gap_us", 50.0)) - float(merge_gap_us)) > 1e-6:
-        return None
-    if src.get("fingerprint") != _source_fingerprint(trace_path):
-        return None
-    if require_diagnose and not payload.get("diagnose"):
-        return None
-    if require_what_if and not ((payload.get("what_if_meta") or {}).get("ran")):
-        return None
-    if require_timeline_index:
-        tidx = cp.with_name(TIMELINE_INDEX_NAME)
-        if not payload.get("has_timeline_index") or not tidx.is_file():
-            return None
-    return payload
+    """Return cached payload if fresh (``rsi.v3`` + ``CACHE_REV``) and matching query parameters, else ``None``."""
+    fresh, _reason, loaded = cache_freshness_status(
+        cache_path,
+        trace_path,
+        payload=payload,
+        window_s=window_s,
+        merge_gap_us=merge_gap_us,
+        require_diagnose=require_diagnose,
+        require_what_if=require_what_if,
+        require_timeline_index=require_timeline_index,
+    )
+    return loaded if fresh else None
 
 
 def ingest_trace(
@@ -816,11 +862,21 @@ def ingest_trace(
                 saved_summary_target = out_dir / SUMMARY_NAME
 
             if build_timeline:
-                _prog("timeline_index", 80, "Building SQLite R-Tree timeline index...")
+                # Two-phase commit: persist summary.json immediately so UI renders without waiting on SQLite R-Tree
+                _prog("save_summary", 72, "Writing summary.json (phase 1)...")
+                tidx_target = out_dir / TIMELINE_INDEX_NAME
+                had_existing_tidx = tidx_target.is_file() and tidx_target.stat().st_size > 0
+                if had_existing_tidx:
+                    payload["has_timeline_index"] = True
+                    sw = payload.get("observe", {}).get("overlap_swimlane")
+                    if isinstance(sw, dict):
+                        sw["has_live_index"] = True
+                saved_summary = save_cache(payload, saved_summary_target)
+
+                _prog("timeline_index", 82, "Building SQLite R-Tree timeline index...")
                 try:
                     from profiler_rsi.mgraph import timeline_index as tidx_mod
 
-                    tidx_target = out_dir / TIMELINE_INDEX_NAME
                     tidx_mod.build_timeline_index(
                         inst,
                         payload["observe"],
@@ -836,7 +892,7 @@ def ingest_trace(
                 except ImportError:
                     pass
 
-            _prog("save", 95, "Writing summary.json...")
+            _prog("save", 95, "Finalizing summary.json...")
             saved_summary = save_cache(payload, saved_summary_target)
         except OSError:
             saved_summary = None

@@ -33,9 +33,12 @@ All Agent-RSI commands strictly separate machine output (`stdout`) from progress
 |---:|---|---|
 | `0` | Success (`stdout` is 100% pure JSON when `--json` is passed) | Parse `stdout` directly |
 | `2` | Invalid arguments, nonexistent path, invalid regex/window, or corrupt cache | Fix invocation arguments; do not retry blindly |
-| `3` | Target exists but is **not indexed** (or missing `.rsi/timeline.sqlite`) | Inspect `stderr` hint and explicitly run `profiler_rsi ingest <target>` (or pass `--ingest` on `brief`/`diff` to opt in) |
+| `3` | Target exists but is **not indexed** (or missing `.rsi/timeline.sqlite`) | Inspect `stderr` hint and explicitly run `profiler_rsi ingest <target>` (or pass `--ingest` on `brief`/`query`/`diff` to opt in) |
 
-> **Fail-fast guarantee**: `brief`, `query`, and `diff` NEVER silently stall for minutes parsing raw multi-GB traces unless `--ingest` is explicitly passed.
+> **Small-trace convenience vs. Fail-fast guarantee**:
+> - For small raw traces (`<= 20 MB` on disk), `brief`, `query`, and `diff` automatically run fast ingest on first read unless `--no-ingest` is passed (which always enforces strict exit code `3`).
+> - For large traces (`> 20 MB`), commands NEVER silently stall for minutes parsing raw multi-GB traces unless `--ingest` is explicitly passed.
+> - When an existing cache is outdated (`cache_rev < CACHE_REV` or trace files changed), `brief`/`query`/`diff` still return fast from cache with `meta.cache_stale: true` (and `stale_reason`), or refresh cleanly when `--ingest` is passed.
 
 ## 3. Command Reference & JSON Schemas
 
@@ -44,7 +47,7 @@ Parses `.nsys-rep`, `.sqlite`, `.json[.gz]`, `.jsonl`, or multi-rank session dir
 - Do **not** pass `--summary-only` if the agent plans to use `profiler_rsi query`.
 - Read-only source directories automatically fall back to `--cache-dir` or `~/.cache/profiler_rsi/`.
 
-### 3.2 `profiler_rsi brief <target> [--json | --md] [--top 6] [--max-chars 8000] [--cache-dir DIR] [--ingest]`
+### 3.2 `profiler_rsi brief <target> [--json | --md] [--top 6] [--max-chars 8000] [--cache-dir DIR] [--ingest | --no-ingest]`
 Emits **`schema_version = "rsi.brief.v1"`** (guaranteed valid JSON within `--max-chars`):
 
 ```json
@@ -148,12 +151,12 @@ Emits **`schema_version = "rsi.brief.v1"`** (guaranteed valid JSON within `--max
 - `critical_edges`: top 6 collective / sync-DMA / serial bottleneck edges.
 - `top_causal_chain`: 1-line Alg. 3 root-cause propagation chain (or critical-path backbone on single-rank / unaligned traces). Also rendered as `## MGraph Dependency Skeleton` in `brief --md`.
 
-### 3.3 `profiler_rsi query <target> [--window LO HI] [--rank R] [--lane all|compute|comm|h2d|d2h|dma|sync|nvtx] [--op REGEX] [--category L1] [--min-dur-ms F] [--limit 30] [--summary] [--json | --md]`
+### 3.3 `profiler_rsi query <target> [--window LO HI] [--rank R] [--lane all|compute|comm|h2d|d2h|dma|sync|nvtx] [--op REGEX] [--category L1] [--min-dur-ms F] [--limit 30] [--summary] [--ingest | --no-ingest] [--json | --md]`
 Emits **`schema_version = "rsi.query.v1"`** directly over `.rsi/timeline.sqlite` R-Tree in `<50 ms` for windowed queries:
 - Default mode returns chronological `events[]` (with `rank`, `lane`, `l1`, `stream_id`, `start_ms`, `end_ms`, `dur_ms`, `short_label`, `raw_name`, plus `pg`/`wait_ms`/`body_ms`/`is_straggler` for comm), exact `window_stats` (concurrent compute/comm/DMA overlap & active streams), and contextual `barriers[]`, `syncs[]`, `nvtx[]`.
 - `--summary` mode aggregates matched events by `(raw_name, l1, stream_id)` returning `count`, `sum_ms`, `avg_ms`, `p95_ms`, `max_ms`, and `rank_count`.
 
-### 3.4 `profiler_rsi diff <base> <cand> [--json | --md] [--gate-pct 0.80] [--cache-dir DIR] [--ingest]`
+### 3.4 `profiler_rsi diff <base> <cand> [--json | --md] [--gate-pct 0.80] [--cache-dir DIR] [--ingest | --no-ingest]`
 Emits **`schema_version = "rsi.diff.v1"`** (supports cross-format `.nsys-rep` vs `.json.gz`):
 - `verdict`: `{base_step_ms, cand_step_ms, delta_step_ms, speedup_pct, gate_pct, passes_gate, summary}`
 - `causal_waterfall`: `{delta_compute_ms, delta_overlap_ms, delta_exposed_comm_ms, delta_dma_ms, delta_idle_ms}` (strictly conserves `delta_step_ms` within `<= 0.1 ms`), plus total-comm sub-attribution metadata `{delta_comm_wait_ms, delta_comm_body_ms}`.

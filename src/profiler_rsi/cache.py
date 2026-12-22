@@ -194,11 +194,18 @@ def load_summary_nonblocking(
     if cpath is not None:
         try:
             payload = mgraph_cache.load_cache(cpath)
-            is_fresh_v3 = (
-                not is_legacy
-                and payload.get("schema_version") == mgraph_cache.SCHEMA_VERSION
-                and (not p.exists() or mgraph_cache.is_cache_fresh(cpath, p) is not None)
-            )
+            if is_legacy:
+                is_fresh_v3, stale_reason = False, "legacy_cache"
+            else:
+                is_fresh_v3, stale_reason, _ = mgraph_cache.cache_freshness_status(
+                    cpath,
+                    p,
+                    payload=payload,
+                )
+            try:
+                c_rev = int(payload.get("cache_rev") or 0)
+            except (TypeError, ValueError):
+                c_rev = 0
             return {
                 "status": "legacy" if is_legacy else "indexed",
                 "payload": payload,
@@ -206,6 +213,8 @@ def load_summary_nonblocking(
                 "cache_path": cpath,
                 "has_timeline_index": tidx is not None,
                 "stale": not is_fresh_v3,
+                "stale_reason": stale_reason,
+                "cache_rev": c_rev,
                 "error": None,
             }
         except Exception as exc:
@@ -216,6 +225,8 @@ def load_summary_nonblocking(
                 "cache_path": cpath,
                 "has_timeline_index": False,
                 "stale": True,
+                "stale_reason": "corrupt",
+                "cache_rev": 0,
                 "error": f"{type(exc).__name__}: {exc}",
             }
 
