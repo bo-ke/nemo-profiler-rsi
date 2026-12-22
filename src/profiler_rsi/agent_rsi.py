@@ -1083,6 +1083,150 @@ def _build_brief_caveats(
     return caveats
 
 
+def _build_graph_skeleton(payload: dict[str, Any]) -> dict[str, Any]:
+    """Extract a compact (<1.5 KB) MGraph dependency skeleton for ``rsi.brief.v1``."""
+    obs = payload.get("observe") if isinstance(payload.get("observe"), dict) else {}
+    mv = obs.get("mgraph_view") if isinstance(obs.get("mgraph_view"), dict) else None
+
+    crit_nodes: list[dict[str, Any]] = []
+    crit_edges: list[dict[str, Any]] = []
+    top_chain = ""
+
+    if mv and mv.get("schema") == "mgraph_view.v1":
+        raw_nodes = [n for n in (mv.get("nodes") or []) if isinstance(n, dict)]
+        cp_nodes = [n for n in raw_nodes if n.get("is_on_cp") or float(n.get("cp_ms") or 0.0) > 0.0]
+        src_nodes = cp_nodes if cp_nodes else raw_nodes
+        src_nodes.sort(
+            key=lambda n: (float(n.get("cp_ms") or 0.0), float(n.get("per_rank_ms") or 0.0)),
+            reverse=True,
+        )
+        for n in src_nodes[:6]:
+            crit_nodes.append(
+                {
+                    "id": str(n.get("id") or ""),
+                    "phase": str(n.get("phase") or "step"),
+                    "label": _truncate_str(str(n.get("label") or ""), 28),
+                    "l1": str(n.get("l1") or "other"),
+                    "per_rank_ms": _r3(float(n.get("per_rank_ms") or 0.0)),
+                    "cp_ms": _r3(float(n.get("cp_ms") or 0.0)),
+                    "is_root_cause": bool(n.get("is_root_cause", False)),
+                }
+            )
+
+        raw_edges = [e for e in (mv.get("edges") or []) if isinstance(e, dict)]
+        raw_edges.sort(
+            key=lambda e: (
+                1 if e.get("kind") in ("collective", "sync_dma") else 0,
+                1 if e.get("on_cp") else 0,
+                0 if e.get("is_back_edge") else 1,
+                float(e.get("wait_ms") or 0.0) + float(e.get("exposed_ms") or 0.0) + float(e.get("blocked_ms") or 0.0),
+                int(e.get("count") or 0),
+            ),
+            reverse=True,
+        )
+        for e in raw_edges[:6]:
+            pg_val = e.get("pg")
+            crit_edges.append(
+                {
+                    "src": str(e.get("src") or ""),
+                    "dst": str(e.get("dst") or ""),
+                    "kind": str(e.get("kind") or "stream_order"),
+                    "pg": _truncate_str(str(pg_val), 34) if pg_val else None,
+                    "wait_ms": _r3(float(e["wait_ms"])) if e.get("wait_ms") is not None else None,
+                    "exposed_ms": _r3(float(e["exposed_ms"])) if e.get("exposed_ms") is not None else None,
+                    "on_cp": bool(e.get("on_cp", False)),
+                }
+            )
+
+        cc = mv.get("causal_chain") if isinstance(mv.get("causal_chain"), dict) else {}
+        cc_nodes = [n for n in (cc.get("nodes") or []) if isinstance(n, dict)]
+        cc_edges = [e for e in (cc.get("edges") or []) if isinstance(e, dict)]
+        if cc.get("available") and cc_nodes:
+            node_map = {str(n.get("id") or ""): n for n in cc_nodes}
+            out_adj: dict[str, list[dict[str, Any]]] = defaultdict(list)
+            for ce in cc_edges:
+                out_adj[str(ce.get("src") or "")].append(ce)
+            if cc.get("mode") == "alg3_root_cause":
+                roots = [n for n in cc_nodes if n.get("role") == "root_cause"]
+                roots.sort(key=lambda n: float(n.get("evidence_ms") or 0.0), reverse=True)
+                start_n = roots[0] if roots else cc_nodes[0]
+                dd = float(start_n.get("delta_d_ms") or 0.0)
+                dg = float(start_n.get("delta_g_ms") or 0.0)
+                sig = f"+Δd={dd:.1f}ms" if dd >= dg else f"+Δg={dg:.1f}ms"
+                parts = [f"r{start_n.get('rank', 0)}:{start_n.get('label', start_n.get('op', 'op'))}({sig})"]
+                cur_id = str(start_n.get("id") or "")
+                seen_ids = {cur_id}
+                for _ in range(3):
+                    nxt_edges = [e for e in out_adj.get(cur_id, ()) if str(e.get("dst") or "") not in seen_ids]
+                    if not nxt_edges:
+                        break
+                    ce = nxt_edges[0]
+                    dst_id = str(ce.get("dst") or "")
+                    dst_n = node_map.get(dst_id)
+                    if dst_n is None:
+                        break
+                    seen_ids.add(dst_id)
+                    if ce.get("kind") == "collective" or dst_n.get("role") == "straggler_barrier":
+                        w_val = ce.get("wait_ms")
+                        w_txt = f", w_p={float(w_val):.1f}ms" if w_val is not None else ""
+                        parts.append(f"collective({dst_n.get('label', 'comm')}{w_txt})")
+                    else:
+                        parts.append(f"r{dst_n.get('rank', 0)}:{dst_n.get('label', 'op')}({float(dst_n.get('dur_ms') or 0.0):.1f}ms)")
+                    cur_id = dst_id
+                top_chain = _truncate_str(" -> ".join(parts), 160)
+            else:
+                parts = [
+                    f"r{n.get('rank', 0)}:{n.get('label', 'op')}({float(n.get('dur_ms') or 0.0):.1f}ms)"
+                    for n in cc_nodes[:4]
+                ]
+                top_chain = _truncate_str("CP: " + " -> ".join(parts), 160)
+    else:
+        # Fallback for legacy cached summaries without obs.mgraph_view
+        mo = obs.get("module_overlap") if isinstance(obs.get("module_overlap"), dict) else {}
+        mods = [m for m in (mo.get("module_breakdown") or []) if isinstance(m, dict)]
+        for i, m in enumerate(mods[:6]):
+            mname = str(m.get("module") or f"mod{i}")
+            l1 = taxonomy.classify_kernel_l1(mname, is_comm=("comm" in mname.lower()), is_memcpy=("dma" in mname.lower()))
+            crit_nodes.append(
+                {
+                    "id": f"step:mod:{i}",
+                    "phase": "step",
+                    "label": _truncate_str(mname, 28),
+                    "l1": l1,
+                    "per_rank_ms": _r3(float(m.get("per_rank_ms") or 0.0)),
+                    "cp_ms": _r3(float(m.get("on_cp_ms") or 0.0)),
+                    "is_root_cause": False,
+                }
+            )
+        diag = payload.get("diagnose") if isinstance(payload.get("diagnose"), dict) else {}
+        rcs = diag.get("root_causes") if isinstance(diag.get("root_causes"), list) else []
+        if rcs and isinstance(rcs[0], dict):
+            r0 = rcs[0]
+            top_chain = _truncate_str(
+                f"r{r0.get('rank', 0)}:{r0.get('op', 'op')}(ev={float(r0.get('evidence_ms') or 0.0):.1f}ms)",
+                160,
+            )
+
+    skel: dict[str, Any] = {
+        "critical_nodes": crit_nodes,
+        "critical_edges": crit_edges,
+        "top_causal_chain": top_chain,
+    }
+    # Strictly enforce < 1.5 KB budget for graph_skeleton alone (balanced node/edge trim)
+    while len(json.dumps(skel, ensure_ascii=False, separators=(",", ":"))) >= 1500:
+        if len(skel["critical_nodes"]) > len(skel["critical_edges"]) and len(skel["critical_nodes"]) > 3:
+            skel["critical_nodes"].pop()
+        elif len(skel["critical_edges"]) > 3:
+            skel["critical_edges"].pop()
+        elif len(skel["critical_nodes"]) > 3:
+            skel["critical_nodes"].pop()
+        elif len(skel["top_causal_chain"]) > 80:
+            skel["top_causal_chain"] = _truncate_str(skel["top_causal_chain"], 80)
+        else:
+            break
+    return skel
+
+
 def build_brief(
     target: str,
     payload: dict[str, Any],
@@ -1118,6 +1262,7 @@ def build_brief(
     )
     top_kernels = _build_top_kernels(obs, what_if_map, n_ranks=n_ranks, limit=8)
     comm_pgs = _build_comm_pgs(obs, straggler_by_pg, allow_straggler=allow_straggler, limit=8)
+    graph_skeleton = _build_graph_skeleton(payload)
     caveats = _build_brief_caveats(
         target,
         payload,
@@ -1143,6 +1288,7 @@ def build_brief(
         "opportunities": opportunities,
         "top_kernels": top_kernels,
         "comm_pgs": comm_pgs,
+        "graph_skeleton": graph_skeleton,
         "caveats": caveats,
     }
 
@@ -1159,28 +1305,34 @@ def _fit_brief_json_budget(brief: dict[str, Any], max_chars: int) -> str:
 
     # Progressive lossless-first trimming to stay valid JSON <= max_chars
     work = json.loads(compact)
-    # 1. Trim raw_name / target_symbol / run_meta
+    # 1. Trim raw_name / target_symbol / top_causal_chain
     for k in work.get("top_kernels", []):
         k["raw_name"] = _truncate_str(k.get("raw_name", ""), 64)
     for o in work.get("opportunities", []):
         o["target_symbol"] = _truncate_str(o.get("target_symbol", ""), 64)
+    gs = work.get("graph_skeleton")
+    if isinstance(gs, dict) and gs.get("top_causal_chain"):
+        gs["top_causal_chain"] = _truncate_str(gs["top_causal_chain"], 120)
     out = json.dumps(work, ensure_ascii=False, separators=(",", ":"))
     if len(out) <= budget:
         return out
 
-    # 2. Trim secondary lists while preserving core fields
-    for k_cap, p_cap, o_cap, c_cap in (
-        (6, 6, 5, 6),
-        (5, 5, 4, 5),
-        (4, 4, 3, 4),
-        (3, 3, 2, 3),
-        (2, 2, 1, 2),
-        (1, 1, 1, 1),
+    # 2. Trim secondary lists (including graph_skeleton) while preserving core fields
+    for k_cap, p_cap, o_cap, c_cap, g_cap in (
+        (6, 6, 5, 6, 5),
+        (5, 5, 4, 5, 4),
+        (4, 4, 3, 4, 3),
+        (3, 3, 2, 3, 2),
+        (2, 2, 1, 2, 1),
+        (1, 1, 1, 1, 1),
     ):
         work["top_kernels"] = work.get("top_kernels", [])[:k_cap]
         work["comm_pgs"] = work.get("comm_pgs", [])[:p_cap]
         work["opportunities"] = work.get("opportunities", [])[:o_cap]
         work["caveats"] = work.get("caveats", [])[:c_cap]
+        if isinstance(work.get("graph_skeleton"), dict):
+            work["graph_skeleton"]["critical_nodes"] = work["graph_skeleton"].get("critical_nodes", [])[:g_cap]
+            work["graph_skeleton"]["critical_edges"] = work["graph_skeleton"].get("critical_edges", [])[:g_cap]
         work["budget_trimmed"] = True
         out = json.dumps(work, ensure_ascii=False, separators=(",", ":"))
         if len(out) <= budget:
@@ -1191,11 +1343,19 @@ def _fit_brief_json_budget(brief: dict[str, Any], max_chars: int) -> str:
         o["evidence"] = {}
         o["next_probe_cmd"] = _truncate_str(o.get("next_probe_cmd", ""), 80)
     work["caveats"] = [_truncate_str(c, 100) for c in work.get("caveats", [])[:1]]
+    if isinstance(work.get("graph_skeleton"), dict):
+        work["graph_skeleton"] = {
+            "critical_nodes": [],
+            "critical_edges": [],
+            "top_causal_chain": _truncate_str(work["graph_skeleton"].get("top_causal_chain", ""), 80),
+        }
     out = json.dumps(work, ensure_ascii=False, separators=(",", ":"))
     if len(out) <= budget:
         return out
     work["top_kernels"] = []
     work["comm_pgs"] = []
+    if isinstance(work.get("graph_skeleton"), dict):
+        work["graph_skeleton"]["top_causal_chain"] = ""
     out = json.dumps(work, ensure_ascii=False, separators=(",", ":"))
     if len(out) <= budget:
         return out
@@ -1284,6 +1444,32 @@ def format_brief_md(brief: dict[str, Any], *, max_chars: int = 8000) -> str:
                 f"| `{_truncate_str(p['pg'], 40)}` | {p['wait_ms']:.2f} | {p['body_ms']:.2f} | "
                 f"{p['wait_ratio'] * 100.0:.1f}% | {p['exposed_ms']:.2f} | {sr} |"
             )
+
+    gs = brief.get("graph_skeleton") if isinstance(brief.get("graph_skeleton"), dict) else {}
+    g_nodes = gs.get("critical_nodes") or []
+    g_edges = gs.get("critical_edges") or []
+    g_chain = str(gs.get("top_causal_chain") or "").strip()
+    if g_nodes or g_edges or g_chain:
+        lines.append("")
+        lines.append("## MGraph Dependency Skeleton")
+        if g_nodes:
+            node_bits = [
+                f"`{n['id']}` ({n['per_rank_ms']:.1f}ms/rk, CP {n['cp_ms']:.1f}ms{' [RC]' if n.get('is_root_cause') else ''})"
+                for n in g_nodes[:4]
+            ]
+            lines.append(f"- **CP Nodes**: {' · '.join(node_bits)}")
+        if g_edges:
+            edge_bits = []
+            for e in g_edges[:3]:
+                meta_bits = [str(e.get("kind") or "stream")]
+                if e.get("wait_ms") is not None:
+                    meta_bits.append(f"w={float(e['wait_ms']):.1f}ms")
+                if e.get("exposed_ms") is not None:
+                    meta_bits.append(f"exp={float(e['exposed_ms']):.1f}ms")
+                edge_bits.append(f"`{e['src']} -> {e['dst']}` ({', '.join(meta_bits)})")
+            lines.append(f"- **Bottleneck Edges**: {' · '.join(edge_bits)}")
+        if g_chain:
+            lines.append(f"- **Top Causal Chain**: `{g_chain}`")
 
     cavs = brief.get("caveats") or []
     if cavs:

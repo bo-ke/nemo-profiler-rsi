@@ -49,6 +49,7 @@ from profiler_rsi.mgraph.export_trace import (
 )
 from profiler_rsi.mgraph.passes import (
     build_analysis_compat,
+    build_mgraph_view,
     comm_overlap,
     compare_observations,
     critical_path,
@@ -106,6 +107,7 @@ __all__ = [
     "attribute_kernels_by_submission_order",
     "build_analysis_compat",
     "build_cache_payload",
+    "build_mgraph_view",
     "build_perfetto_overlay",
     "build_timeline_index",
     "calibrate_shared_clock",

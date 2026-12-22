@@ -112,11 +112,41 @@ Emits **`schema_version = "rsi.brief.v1"`** (guaranteed valid JSON within `--max
       "straggler_rank": 3
     }
   ],
+  "graph_skeleton": {
+    "critical_nodes": [
+      {
+        "id": "backward:comp:attn",
+        "phase": "backward",
+        "label": "QSA Attention",
+        "l1": "attn",
+        "per_rank_ms": 4012.5,
+        "cp_ms": 4012.5,
+        "is_root_cause": false
+      }
+    ],
+    "critical_edges": [
+      {
+        "src": "backward:comp:moe",
+        "dst": "backward:comm:ep",
+        "kind": "collective",
+        "pg": "EXPERT_MODEL_PARALLEL_GROUP[0..7]",
+        "wait_ms": 380.2,
+        "exposed_ms": 620.4,
+        "on_cp": true
+      }
+    ],
+    "top_causal_chain": "r4:H2D(+Δg=62.2ms) -> collective(EP, w_p=100.0ms) -> r4:QSA_bwd(12.4ms)"
+  },
   "caveats": ["..."]
 }
 ```
 
 **Conservation identity**: `pure_compute_ms + overlap_ms + exposed_comm_ms + exposed_dma_ms + idle_ms == step_ms` (100% wall-clock conserved, per-rank mean). `comm_wait_ms + comm_body_ms` decomposes total comm union, and `host_sync_stall_ms <= idle_ms` is the host/sync-attributed share of GPU idle.
+
+**MGraph Dependency Skeleton (`graph_skeleton`, `< 1.5 KB`)**: Summarizes the folded `mgraph_view.v1` execution DAG directly inside `brief` (auto-trimmed cleanly under tight `--max-chars`):
+- `critical_nodes`: top 6 folded semantic nodes on global critical path `P` (`cp_ms` is global critical-path contribution, never divided by `n_ranks`; `per_rank_ms` is strictly per-rank).
+- `critical_edges`: top 6 collective / sync-DMA / serial bottleneck edges.
+- `top_causal_chain`: 1-line Alg. 3 root-cause propagation chain (or critical-path backbone on single-rank / unaligned traces). Also rendered as `## MGraph Dependency Skeleton` in `brief --md`.
 
 ### 3.3 `profiler_rsi query <target> [--window LO HI] [--rank R] [--lane all|compute|comm|h2d|d2h|dma|sync|nvtx] [--op REGEX] [--category L1] [--min-dur-ms F] [--limit 30] [--summary] [--json | --md]`
 Emits **`schema_version = "rsi.query.v1"`** directly over `.rsi/timeline.sqlite` R-Tree in `<50 ms` for windowed queries:

@@ -9,13 +9,14 @@ from __future__ import annotations
 import bisect
 from collections import defaultdict
 import heapq
+import json
 import math
 import re
 import statistics
 from typing import Any
 
 from profiler_rsi import taxonomy
-from profiler_rsi.mgraph.ir import ExecutionInstance, OpNode
+from profiler_rsi.mgraph.ir import EdgeKind, ExecutionInstance, OpNode
 from profiler_rsi.mgraph import timeline_index as _tindex
 
 
@@ -4184,6 +4185,1476 @@ def build_analysis_compat(obs: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+# ---------- Pass 13: Folded Execution DAG & Alg.3 Causal Chain View (mgraph_view.v1) ----------
+
+_MGRAPH_VIEW_SCHEMA = "mgraph_view.v1"
+_PHASE_CANON_ORDER = ("forward", "backward", "grad_sync", "optimizer")
+_PHASE_LABELS = {
+    "forward": "Forward",
+    "backward": "Backward",
+    "grad_sync": "GradSync",
+    "optimizer": "Optimizer",
+    "step": "Step",
+}
+
+
+def _mgraph_clean_op_regex(raw_name: str, max_len: int = 44) -> str:
+    """Return a clean, token-aligned regex stem matching ``raw_name`` (no mid-word chop)."""
+    s = str(raw_name or "").strip()
+    if not s:
+        return ""
+    stem = re.sub(r"^(?:void|__global__|static)\s+", "", s)
+    stem = stem.split("(", 1)[0].split("<", 1)[0].strip()
+    if "::" in stem and len(stem) > max_len:
+        stem = stem.split("::")[-1]
+    if not stem:
+        stem = s
+    if len(stem) > max_len:
+        cut = stem[:max_len]
+        last_sep = max(cut.rfind("_"), cut.rfind(" "), cut.rfind(":"))
+        stem = cut[:last_sep] if last_sep >= 12 else cut
+    pat = re.escape(stem)
+    if re.search(pat, s):
+        return pat
+    m = re.search(r"[A-Za-z_][A-Za-z0-9_]{5,}", s)
+    if m:
+        return re.escape(m.group(0)[:max_len])
+    return re.escape(s[:max_len])
+
+
+def _short_pg_name(pg_raw: str) -> tuple[str, str]:
+    """Return ``(slug, short_display_label)`` for a process group name."""
+    s = str(pg_raw or "").strip()
+    base = s.split("[", 1)[0].strip()
+    low = base.lower()
+    if "expert" in low or low == "ep":
+        return "ep", "EP"
+    if "tensor_and_context" in low or "tp_cp" in low:
+        return "tp_cp", "TP+CP"
+    if "context_parallel" in low or low == "cp":
+        return "cp", "CP"
+    if "data_parallel" in low or low in ("dp", "dp_cp"):
+        return "dp", "DP"
+    if "tensor_model" in low or low == "tp":
+        return "tp", "TP"
+    if "pipeline" in low or low == "pp":
+        return "pp", "PP"
+    if "intra_distributed_optimizer" in low or "optimizer" in low:
+        return "opt_pg", "OptPG"
+    if not low or low in ("comm", "default_pg", "world"):
+        return "nccl", "NCCL"
+    slug = re.sub(r"[^a-z0-9]+", "_", low).strip("_")[:18] or "nccl"
+    lbl = base[:14]
+    return slug, lbl
+
+
+def _clamp_view_window(
+    start_ms: float,
+    end_ms: float,
+    step_span_ms: float,
+    *,
+    min_half_ms: float = 25.0,
+    max_half_ms: float = 150.0,
+) -> list[float]:
+    if step_span_ms <= 0.0:
+        return [0.0, 0.0]
+    s = max(0.0, min(step_span_ms, float(start_ms)))
+    e = max(s, min(step_span_ms, float(end_ms)))
+    mid = 0.5 * (s + e)
+    half = max(min_half_ms, min(max_half_ms, (e - s) * 2.0 + min_half_ms))
+    lo = max(0.0, mid - half)
+    hi = min(step_span_ms, mid + half)
+    if hi <= lo:
+        lo, hi = 0.0, step_span_ms
+    return [round(lo, 2), round(hi, 2)]
+
+
+def _classify_op_phase(node: OpNode) -> str:
+    """Classify an OpNode into canonical phase or ``''`` if unattributed."""
+    ph_raw = str(node.meta.get("phase") or "").lower()
+    op_low = (node.op or "").lower()
+    unit_low = (node.unit_id or "").lower()
+    top_k_low = str(node.meta.get("top_kernel") or "").lower()
+    pg_low = str(node.meta.get("pg_domain") or node.meta.get("pg_label") or node.comm_scope or "").lower()
+
+    if (
+        "phase=opt" in ph_raw
+        or "optimizer" in ph_raw
+        or "opt" == ph_raw
+        or "optimizer" in op_low
+        or ":optimizer" in unit_low
+        or node.kind.lower() == "optimizer"
+        or "muon" in ph_raw
+        or "muon" in top_k_low
+        or "fusedadam" in top_k_low
+        or "multi_tensor_adam" in top_k_low
+        or "intra_distributed_optimizer" in pg_low
+    ):
+        return "optimizer"
+
+    if (
+        "grad_sync" in ph_raw
+        or "grad_sync" in op_low
+        or (
+            node.comm_semantics.carries_comm()
+            and ("data_parallel" in pg_low or pg_low in ("dp", "dp_cp") or "grad_sync" in pg_low)
+        )
+    ):
+        return "grad_sync"
+
+    if (
+        "bwd" in ph_raw
+        or "backward" in ph_raw
+        or "recompute" in ph_raw
+        or "bwd" in op_low
+        or "backward" in op_low
+        or ":bwd:" in unit_low
+        or "_bwd" in top_k_low
+        or "bwd_" in top_k_low
+    ):
+        return "backward"
+
+    if (
+        "fwd" in ph_raw
+        or "forward" in ph_raw
+        or "fwd" in op_low
+        or "forward" in op_low
+        or ":fwd:" in unit_low
+        or "_fwd" in top_k_low
+        or "fwd_" in top_k_low
+    ):
+        return "forward"
+
+    return ""
+
+
+def _classify_op_group(node: OpNode, phase: str) -> tuple[str, str, str, str, str | None]:
+    """Return ``(group_key, label, node_kind, l1_key, pg_label_or_none)`` for an OpNode."""
+    if node.comm_semantics.carries_comm() or node.kind == "Comm":
+        pg_full = str(node.meta.get("pg_label") or node.meta.get("pg_domain") or node.comm_scope or "comm")
+        slug, short_pg = _short_pg_name(pg_full)
+        nccl_op = str(node.meta.get("nccl_op") or "")
+        op_low = (node.op or "").lower()
+        if "dispatch" in op_low:
+            lbl = f"{short_pg} Dispatch"
+        elif "combine" in op_low:
+            lbl = f"{short_pg} Combine"
+        elif slug == "dp":
+            lbl = "DP GradSync"
+        elif nccl_op and nccl_op not in ("Comm", "Other"):
+            lbl = f"{short_pg} {nccl_op}"
+        else:
+            lbl = f"{short_pg} Comm"
+        return f"comm:{slug}", lbl[:26], "comm", "comm", pg_full
+
+    is_memcpy = bool(node.meta.get("is_memcpy")) or node.kind in (
+        "Memcpy_HtoD",
+        "Memcpy_DtoH",
+        "Memcpy_DtoD",
+        "Memcpy",
+        "Memset",
+    )
+    if is_memcpy:
+        mdir = str(node.meta.get("memcpy_dir") or "")
+        if mdir == "HtoD" or node.kind == "Memcpy_HtoD":
+            return "dma:h2d", "DMA H2D", "dma", "dma", None
+        if mdir == "DtoH" or node.kind == "Memcpy_DtoH":
+            return "dma:d2h", "DMA D2H", "dma", "dma", None
+        return "dma:d2d", "DMA D2D/Memset", "dma", "dma", None
+
+    top_k = str(node.meta.get("top_kernel") or node.op or "")
+    top_k_low = top_k.lower()
+    op_low = (node.op or "").lower()
+
+    l1 = taxonomy.l1_from_category(node.kind)
+    if l1 == "other" and node.kind != "CrossEntropy":
+        l1 = taxonomy.classify_kernel_l1(top_k)
+        if l1 == "other" and op_low:
+            l1 = taxonomy.classify_kernel_l1(node.op)
+        if l1 == "other":
+            if "expert" in top_k_low or "expert" in op_low:
+                l1 = "moe"
+            elif "mlp" in top_k_low or "mlp" in op_low or "linear" in op_low:
+                l1 = "gemm"
+
+    if node.kind == "CrossEntropy" or "cross_entropy" in top_k_low or "xentropy" in top_k_low:
+        return "comp:loss", "CrossEntropy Loss", "compute", "other", None
+    if phase == "optimizer" and (
+        "optimizer" in op_low
+        or "adam" in top_k_low
+        or "muon" in top_k_low
+        or node.kind.lower() == "optimizer"
+    ):
+        return "comp:opt", "Optimizer Update", "compute", l1 if l1 != "other" else "elementwise", None
+    if l1 == "attn":
+        lbl = "QSA Attention" if ("qsa" in top_k_low or "gqa" in top_k_low) else "Attention"
+        return "comp:attn", lbl, "compute", "attn", None
+    if l1 == "gdn":
+        return "comp:gdn", "GDN / Linear Attn", "compute", "gdn", None
+    if l1 == "moe":
+        return "comp:moe", "MoE Experts", "compute", "moe", None
+    if l1 == "gemm":
+        return "comp:gemm", "GEMM / Linear", "compute", "gemm", None
+    if l1 == "norm":
+        return "comp:norm", "Norm / Residual", "compute", "norm", None
+    if l1 == "elementwise":
+        return "comp:elem", "Elementwise / Mem", "compute", "elementwise", None
+    if phase == "optimizer":
+        return "comp:opt", "Optimizer Step", "compute", "other", None
+    return "comp:other", "Other Compute", "compute", "other", None
+
+
+def _resolve_clock_alignment_mode(
+    inst: ExecutionInstance,
+    obs: dict[str, Any],
+    n_ranks: int,
+) -> str:
+    summ = obs.get("summary") if isinstance(obs.get("summary"), dict) else {}
+    flags = dict(inst.flags)
+    if isinstance(summ.get("flags"), dict):
+        flags.update(summ["flags"])
+    co = obs.get("comm_overlap") if isinstance(obs.get("comm_overlap"), dict) else {}
+    if n_ranks <= 1 or flags.get("single_rank_no_rendezvous") or co.get("single_rank_no_rendezvous"):
+        return "single_rank"
+    if flags.get("clock_unaligned_no_rendezvous") or co.get("clock_unaligned_no_rendezvous"):
+        return "unaligned"
+    if flags.get("clock_alignment_mode"):
+        return str(flags["clock_alignment_mode"])
+    tk = str(summ.get("trace_kind") or inst.metadata.get("trace_kind") or "")
+    if tk == "torch_chrome":
+        return "base_time_ns"
+    if tk == "nsys":
+        return "nvtx_clock_anchor"
+    return "shared_clock"
+
+
+def _build_causal_chain_view(
+    inst: ExecutionInstance,
+    valid_nodes: dict[str, OpNode],
+    cp_path_list: list[str],
+    cp_ids: set[str],
+    diag: dict[str, Any] | None,
+    *,
+    origin_us: float,
+    step_span_us: float,
+    step_span_ms: float,
+    n_ranks: int,
+    clock_alignment_mode: str,
+    max_nodes: int = 16,
+    max_edges: int = 20,
+) -> dict[str, Any]:
+    """Build View B: Alg. 3 Root-Cause Propagation Subgraph (or critical-path backbone fallback)."""
+    def _node_l1_and_kind(n: OpNode) -> tuple[str, str]:
+        if n.comm_semantics.carries_comm() or n.kind == "Comm":
+            return "comm", "comm"
+        if n.meta.get("is_memcpy") or n.kind in ("Memcpy_HtoD", "Memcpy_DtoH", "Memcpy_DtoD", "Memcpy", "Memset"):
+            return "dma", "dma"
+        l1 = taxonomy.l1_from_category(n.kind)
+        if l1 == "other" and n.kind != "CrossEntropy":
+            l1 = taxonomy.classify_kernel_l1(str(n.meta.get("top_kernel") or n.op or ""))
+            if l1 == "other":
+                op_l = (n.op or "").lower()
+                if "expert" in op_l:
+                    l1 = "moe"
+                elif "mlp" in op_l or "linear" in op_l:
+                    l1 = "gemm"
+        return l1, "compute"
+
+    def _short_label_for_node(n: OpNode) -> str:
+        if n.comm_semantics.carries_comm() or n.kind == "Comm":
+            pg_raw = str(n.meta.get("pg_label") or n.meta.get("pg_domain") or n.comm_scope or "")
+            _, spg = _short_pg_name(pg_raw)
+            nccl_op = str(n.meta.get("nccl_op") or "")
+            if nccl_op and nccl_op not in ("Comm", "Other"):
+                return f"{spg} {nccl_op}"[:28]
+            return f"{spg} {taxonomy.short_kernel_label(str(n.meta.get('top_kernel') or n.op), n.kind, n.op)}"[:28]
+        return taxonomy.short_kernel_label(str(n.meta.get("top_kernel") or n.op), n.kind, n.op)[:28]
+
+    def _make_cc_node(
+        cc_id: str,
+        n: OpNode,
+        role: str,
+        *,
+        delta_d_ms: float = 0.0,
+        delta_g_ms: float = 0.0,
+        evidence_ms: float = 0.0,
+    ) -> dict[str, Any]:
+        l1, nkind = _node_l1_and_kind(n)
+        s_ms = max(0.0, ((n.start_us or origin_us) - origin_us) / 1e3)
+        d_ms = max(0.0, (n.duration_us or 0.0) / 1e3)
+        return {
+            "id": cc_id,
+            "raw_node_id": n.node_id,
+            "rank": int(n.rank),
+            "op": str(n.op)[:64],
+            "label": _short_label_for_node(n),
+            "l1": l1,
+            "kind": nkind,
+            "start_ms": round(s_ms, 3),
+            "dur_ms": round(d_ms, 3),
+            "delta_d_ms": round(float(delta_d_ms), 3),
+            "delta_g_ms": round(float(delta_g_ms), 3),
+            "evidence_ms": round(float(evidence_ms), 3),
+            "role": role,
+            "window_ms": _clamp_view_window(s_ms, s_ms + d_ms, step_span_ms, min_half_ms=20.0, max_half_ms=120.0),
+        }
+
+    # --- Mode A: Alg. 3 Root-Cause Propagation Subgraph ---
+    raw_rcs = diag.get("root_causes") if isinstance(diag, dict) and isinstance(diag.get("root_causes"), list) else []
+    allow_alg3 = n_ranks > 1 and clock_alignment_mode not in ("single_rank", "unaligned") and bool(raw_rcs)
+
+    if allow_alg3:
+        rc_cands: list[tuple[int, float, dict[str, Any], OpNode]] = []
+        for rc in raw_rcs:
+            if not isinstance(rc, dict):
+                continue
+            nid = str(rc.get("node_id") or "")
+            node = valid_nodes.get(nid)
+            if node is None:
+                continue
+            rel = ((node.start_us or origin_us) - origin_us) / step_span_us if step_span_us > 0.0 else 0.5
+            is_steady = 1 if (0.005 <= rel <= 0.98) else 0
+            ev_ms = float(rc.get("evidence_ms") or 0.0)
+            rc_cands.append((is_steady, ev_ms, rc, node))
+        rc_cands.sort(key=lambda x: (x[0], x[1]), reverse=True)
+
+        # Pick up to 4 diverse seeds (avoiding near-duplicate timestamps on the same rank)
+        seeds: list[tuple[dict[str, Any], OpNode]] = []
+        used_rank_ts: list[tuple[int, float]] = []
+        for _st, _ev, rc, node in rc_cands:
+            if len(seeds) >= 4:
+                break
+            ts = float(node.start_us or 0.0)
+            if any(rk == node.rank and abs(ts - prev_ts) < 5000.0 for rk, prev_ts in used_rank_ts):
+                continue
+            seeds.append((rc, node))
+            used_rank_ts.append((node.rank, ts))
+
+        if seeds:
+            succs = inst.succs_map()
+            # Pre-index multi-rank collectives per rank (sorted by start_us) for fast cross-stream rendezvous lookup
+            coll_info: dict[str, tuple[float, int, str, list[str]]] = {}
+            rank_colls: dict[int, list[tuple[float, str, str]]] = defaultdict(list)
+            for cid, members in inst.collectives.items():
+                vmem = [valid_nodes[m] for m in members if m in valid_nodes]
+                if len(vmem) < 2:
+                    continue
+                max_w = max(float(m.barrier_wait_us or 0.0) for m in vmem)
+                strag = max(vmem, key=lambda m: (float(m.start_us or 0.0), -m.rank))
+                pg_raw = str(strag.meta.get("pg_label") or strag.meta.get("pg_domain") or strag.comm_scope or "comm")
+                _, spg = _short_pg_name(pg_raw)
+                m_ids = [m.node_id for m in vmem]
+                coll_info[cid] = (max_w, int(strag.rank), spg, m_ids)
+                for m in vmem:
+                    rank_colls[m.rank].append((float(m.start_us or 0.0), m.node_id, cid))
+            rank_coll_starts: dict[int, list[float]] = {}
+            for rk, lst in rank_colls.items():
+                lst.sort(key=lambda x: x[0])
+                rank_coll_starts[rk] = [x[0] for x in lst]
+
+            raw_to_cc: dict[str, str] = {}
+            cc_nodes: list[dict[str, Any]] = []
+            cc_edges_map: dict[tuple[str, str], dict[str, Any]] = {}
+
+            def _ensure_node(
+                node: OpNode,
+                role: str,
+                *,
+                delta_d_ms: float = 0.0,
+                delta_g_ms: float = 0.0,
+                evidence_ms: float = 0.0,
+            ) -> str | None:
+                if node.node_id in raw_to_cc:
+                    return raw_to_cc[node.node_id]
+                if len(cc_nodes) >= max_nodes:
+                    return None
+                cid_str = f"cc{len(cc_nodes)}"
+                raw_to_cc[node.node_id] = cid_str
+                cc_nodes.append(
+                    _make_cc_node(
+                        cid_str,
+                        node,
+                        role,
+                        delta_d_ms=delta_d_ms,
+                        delta_g_ms=delta_g_ms,
+                        evidence_ms=evidence_ms,
+                    )
+                )
+                return cid_str
+
+            def _add_cc_edge(src_cc: str, dst_cc: str, kind: str, wait_ms: float | None, label: str) -> None:
+                if src_cc == dst_cc or len(cc_edges_map) >= max_edges:
+                    return
+                if (src_cc, dst_cc) not in cc_edges_map:
+                    cc_edges_map[(src_cc, dst_cc)] = {
+                        "src": src_cc,
+                        "dst": dst_cc,
+                        "kind": kind,
+                        "wait_ms": round(wait_ms, 3) if wait_ms is not None else None,
+                        "label": label[:48],
+                    }
+
+            def _find_next_significant(start_nid: str, max_skip: int = 10) -> tuple[OpNode | None, int]:
+                """Walk forward along succs skipping tiny <100us glue ops to reach a meaningful op/comm."""
+                cur_id = start_nid
+                visited: set[str] = {start_nid}
+                for hop in range(1, max_skip + 1):
+                    cands = [valid_nodes[v] for v in succs.get(cur_id, ()) if v in valid_nodes and v not in visited]
+                    if not cands:
+                        return None, hop
+                    # Prefer collective/comm, then CP node, then earliest start
+                    cands.sort(
+                        key=lambda n: (
+                            0 if (n.comm_semantics.carries_comm() and n.collective_id in coll_info) else 1,
+                            0 if n.node_id in cp_ids else 1,
+                            float(n.start_us or 0.0),
+                        )
+                    )
+                    nxt = cands[0]
+                    visited.add(nxt.node_id)
+                    if (
+                        nxt.comm_semantics.carries_comm()
+                        or (nxt.duration_us or 0.0) >= 150.0
+                        or (nxt.node_id in cp_ids and (nxt.duration_us or 0.0) >= 50.0)
+                    ):
+                        return nxt, hop
+                    cur_id = nxt.node_id
+                return valid_nodes.get(cur_id) if cur_id != start_nid else None, max_skip
+
+            def _find_nearby_straggler_coll(node: OpNode) -> tuple[OpNode, str, float, str] | None:
+                """Find a cross-stream collective on ``node.rank`` immediately following ``node.end_us``."""
+                lst = rank_colls.get(node.rank)
+                starts = rank_coll_starts.get(node.rank)
+                if not lst or not starts:
+                    return None
+                t_end = float(node.end_us or node.start_us or 0.0)
+                idx = bisect.bisect_left(starts, t_end - 500.0)
+                best: tuple[float, OpNode, str, float, str] | None = None
+                for i in range(idx, min(len(lst), idx + 8)):
+                    c_start, c_nid, cid = lst[i]
+                    gap = c_start - t_end
+                    if gap > 25_000.0:
+                        break
+                    info = coll_info.get(cid)
+                    if info is None:
+                        continue
+                    max_w, strag_rk, spg, _mids = info
+                    if max_w < 200.0:
+                        continue
+                    c_node = valid_nodes.get(c_nid)
+                    if c_node is None or c_node.node_id == node.node_id:
+                        continue
+                    # Strongly prefer collectives where this rank IS the straggler
+                    score = (max_w * 2.0 if strag_rk == node.rank else max_w * 0.5) - max(0.0, gap) * 0.1
+                    if best is None or score > best[0]:
+                        best = (score, c_node, cid, max_w, spg)
+                if best is None:
+                    return None
+                return best[1], best[2], best[3], best[4]
+
+            for rc, seed_node in seeds:
+                if len(cc_nodes) >= max_nodes:
+                    break
+                cur_cc = _ensure_node(
+                    seed_node,
+                    "root_cause",
+                    delta_d_ms=float(rc.get("delta_d_ms") or 0.0),
+                    delta_g_ms=float(rc.get("delta_g_ms") or 0.0),
+                    evidence_ms=float(rc.get("evidence_ms") or 0.0),
+                )
+                if cur_cc is None:
+                    break
+                cur_node = seed_node
+
+                # Trace up to 3 hops forward per seed (root -> [op] -> straggler_barrier -> propagated_cp)
+                hit_barrier = False
+                for _step in range(3):
+                    if len(cc_nodes) >= max_nodes or len(cc_edges_map) >= max_edges:
+                        break
+                    # Check if cur_node itself is already a collective
+                    if cur_node.collective_id and cur_node.collective_id in coll_info and not hit_barrier:
+                        hit_barrier = True
+                        max_w, _srk, spg, mids = coll_info[cur_node.collective_id]
+                        # Find downstream propagated node on a peer rank (or same rank) on CP
+                        peer_next: OpNode | None = None
+                        for mid in mids:
+                            cand, _ = _find_next_significant(mid, max_skip=8)
+                            if cand is not None and cand.node_id != cur_node.node_id:
+                                if peer_next is None or (cand.node_id in cp_ids and peer_next.node_id not in cp_ids):
+                                    peer_next = cand
+                                    if cand.node_id in cp_ids and cand.rank != cur_node.rank:
+                                        break
+                        if peer_next is not None:
+                            nxt_cc = _ensure_node(peer_next, "propagated_cp")
+                            if nxt_cc is not None:
+                                w_ms = max_w / 1e3
+                                _add_cc_edge(
+                                    cur_cc,
+                                    nxt_cc,
+                                    "collective",
+                                    w_ms,
+                                    f"{spg} w_p={w_ms:.1f}ms",
+                                )
+                                cur_cc = nxt_cc
+                                cur_node = peer_next
+                                continue
+                        break
+
+                    # Check cross-stream straggler collective first if not yet hit a barrier
+                    if not hit_barrier:
+                        coll_hit = _find_nearby_straggler_coll(cur_node)
+                        if coll_hit is not None:
+                            c_node, cid, max_w, spg = coll_hit
+                            b_cc = _ensure_node(c_node, "straggler_barrier")
+                            if b_cc is not None:
+                                w_ms = max_w / 1e3
+                                edge_kind = "collective" if c_node.stream == cur_node.stream else "sync"
+                                _add_cc_edge(
+                                    cur_cc,
+                                    b_cc,
+                                    edge_kind,
+                                    w_ms,
+                                    f"{spg} barrier w_p={w_ms:.1f}ms",
+                                )
+                                cur_cc = b_cc
+                                cur_node = c_node
+                                hit_barrier = True
+                                # Also attach 1 downstream propagated op after barrier
+                                _, _, _, mids = coll_info[cid]
+                                down_node: OpNode | None = None
+                                for mid in [c_node.node_id] + [m for m in mids if m != c_node.node_id]:
+                                    cand, _ = _find_next_significant(mid, max_skip=8)
+                                    if cand is not None and cand.node_id != c_node.node_id:
+                                        if down_node is None or (cand.node_id in cp_ids and down_node.node_id not in cp_ids):
+                                            down_node = cand
+                                            if cand.node_id in cp_ids:
+                                                break
+                                if down_node is not None and len(cc_nodes) < max_nodes:
+                                    d_cc = _ensure_node(down_node, "propagated_cp")
+                                    if d_cc is not None:
+                                        _add_cc_edge(
+                                            b_cc,
+                                            d_cc,
+                                            "collective" if down_node.rank != c_node.rank else "stream_order",
+                                            w_ms if down_node.rank != c_node.rank else None,
+                                            f"{spg} -> r{down_node.rank}" if down_node.rank != c_node.rank else "downstream CP",
+                                        )
+                                        cur_cc = d_cc
+                                        cur_node = down_node
+                                continue
+
+                    # Direct graph successor along inst.edges
+                    nxt_node, hops = _find_next_significant(cur_node.node_id, max_skip=10)
+                    if nxt_node is None:
+                        break
+                    is_bar = bool(nxt_node.collective_id and nxt_node.collective_id in coll_info)
+                    role = "straggler_barrier" if is_bar else "propagated_cp"
+                    nxt_cc = _ensure_node(nxt_node, role)
+                    if nxt_cc is None:
+                        break
+                    if is_bar:
+                        hit_barrier = True
+                        max_w, _srk, spg, _mids = coll_info[nxt_node.collective_id]  # type: ignore[index]
+                        w_ms = max_w / 1e3
+                        _add_cc_edge(cur_cc, nxt_cc, "collective", w_ms, f"{spg} w_p={w_ms:.1f}ms")
+                    else:
+                        lbl = "stream_order" if hops == 1 else f"stream (+{hops} ops)"
+                        _add_cc_edge(cur_cc, nxt_cc, "stream_order", None, lbl)
+                    cur_cc = nxt_cc
+                    cur_node = nxt_node
+
+            if cc_nodes:
+                cc_nodes.sort(key=lambda x: (x["start_ms"], x["id"]))
+                return {
+                    "available": True,
+                    "mode": "alg3_root_cause",
+                    "note": (
+                        f"Alg. 3 root-cause propagation: {len(seeds)} top root cause(s) traced across "
+                        f"{len(cc_nodes)} nodes and {len(cc_edges_map)} edges."
+                    ),
+                    "nodes": cc_nodes[:max_nodes],
+                    "edges": list(cc_edges_map.values())[:max_edges],
+                }
+
+    # --- Mode B: Critical Path Backbone Fallback (single-rank / unaligned / no Alg. 3 anomalies) ---
+    cp_valid = [(idx, valid_nodes[nid]) for idx, nid in enumerate(cp_path_list) if nid in valid_nodes]
+    if not cp_valid:
+        return {
+            "available": False,
+            "mode": "critical_path_backbone",
+            "note": "No valid critical-path nodes available.",
+            "nodes": [],
+            "edges": [],
+        }
+
+    cap = min(12, max_nodes)
+    if len(cp_valid) <= cap:
+        chosen = cp_valid
+    else:
+        # Select top-12 heaviest spans along P with soft kind diversity so the backbone tells the full step story
+        ranked = sorted(cp_valid, key=lambda pair: float(pair[1].duration_us or 0.0), reverse=True)
+        picked: list[tuple[int, OpNode]] = []
+        picked_ids: set[str] = set()
+        kind_counts: dict[str, int] = defaultdict(int)
+        for pair in ranked:
+            if len(picked) >= cap:
+                break
+            k_key = f"{_classify_op_phase(pair[1])}:{pair[1].kind}"
+            if kind_counts[k_key] >= 3 and len(ranked) > cap * 2:
+                continue
+            picked.append(pair)
+            picked_ids.add(pair[1].node_id)
+            kind_counts[k_key] += 1
+        if len(picked) < cap:
+            for pair in ranked:
+                if len(picked) >= cap:
+                    break
+                if pair[1].node_id not in picked_ids:
+                    picked.append(pair)
+                    picked_ids.add(pair[1].node_id)
+        picked.sort(key=lambda pair: pair[0])
+        chosen = picked
+
+    bb_nodes: list[dict[str, Any]] = []
+    for i, (_pidx, n) in enumerate(chosen):
+        is_bar = bool(n.comm_semantics.carries_comm() and (n.barrier_wait_us or 0.0) >= 500.0)
+        bb_nodes.append(
+            _make_cc_node(
+                f"cp{i}",
+                n,
+                "straggler_barrier" if is_bar else "propagated_cp",
+            )
+        )
+
+    bb_edges: list[dict[str, Any]] = []
+    for i in range(len(chosen) - 1):
+        pidx_a, na = chosen[i]
+        pidx_b, nb = chosen[i + 1]
+        hops = max(1, pidx_b - pidx_a)
+        is_coll = na.comm_semantics.carries_comm() or nb.comm_semantics.carries_comm()
+        wait_us = (nb.barrier_wait_us or 0.0) if nb.comm_semantics.carries_comm() else (
+            (na.barrier_wait_us or 0.0) if na.comm_semantics.carries_comm() else 0.0
+        )
+        w_ms = round(wait_us / 1e3, 3) if (is_coll and wait_us > 0.0) else None
+        if is_coll:
+            comm_n = nb if nb.comm_semantics.carries_comm() else na
+            _, spg = _short_pg_name(str(comm_n.meta.get("pg_label") or comm_n.comm_scope or "comm"))
+            lbl = f"{spg} w_p={w_ms:.1f}ms" if w_ms is not None else f"{spg} comm"
+        else:
+            lbl = "stream_order" if hops == 1 else f"CP (+{hops} ops)"
+        bb_edges.append(
+            {
+                "src": f"cp{i}",
+                "dst": f"cp{i + 1}",
+                "kind": "collective" if is_coll else "stream_order",
+                "wait_ms": w_ms,
+                "label": lbl[:48],
+            }
+        )
+
+    reason = (
+        "single-rank trace"
+        if clock_alignment_mode == "single_rank"
+        else ("unaligned multi-rank clocks" if clock_alignment_mode == "unaligned" else "no Alg. 3 anomalies above threshold")
+    )
+    return {
+        "available": True,
+        "mode": "critical_path_backbone",
+        "note": f"Critical-path backbone ({len(bb_nodes)} heaviest spans along P; {reason}).",
+        "nodes": bb_nodes,
+        "edges": bb_edges[:max_edges],
+    }
+
+
+def build_mgraph_view(
+    inst: ExecutionInstance,
+    obs: dict[str, Any],
+    diag: dict[str, Any] | None = None,
+    *,
+    cp_path_ids: list[str] | None = None,
+) -> dict[str, Any]:
+    """Fold ``ExecutionInstance`` into a compact (<30 KB) ``mgraph_view.v1`` graph payload.
+
+    Exposes BOTH:
+    - View A: Semantic layered execution DAG (``phases[]``, ``nodes[]`` <=32, ``edges[]`` <=56)
+      with strictly acyclic forward edges (``is_back_edge`` flagged on backward arcs) and
+      global critical-path time ``cp_ms`` (never divided by ``n_ranks``) vs per-rank ``per_rank_ms``.
+    - View B: ``causal_chain`` (Alg. 3 root-cause propagation subgraph, falling back to
+      ``critical_path_backbone`` when single-rank or no Alg. 3 anomalies exist).
+    """
+    obs = obs if isinstance(obs, dict) else {}
+    valid_nodes = {nid: n for nid, n in inst.nodes.items() if n.is_valid}
+    ranks = sorted({n.rank for n in valid_nodes.values()} | {k.rank for k in inst.kernels})
+    n_ranks = max(1, len(ranks))
+
+    origin_us = inst.step_start_us()
+    step_span_us = max(0.0, inst.step_span_us())
+    summ = obs.get("summary") if isinstance(obs.get("summary"), dict) else {}
+    step_span_ms = float(summ.get("step_span_ms") or (step_span_us / 1e3))
+    if step_span_us <= 0.0 and step_span_ms > 0.0:
+        step_span_us = step_span_ms * 1e3
+
+    clock_mode = _resolve_clock_alignment_mode(inst, obs, n_ranks)
+
+    # Resolve ordered critical-path node list without redundant recomputation when provided
+    if cp_path_ids is not None:
+        cp_path_list = list(cp_path_ids)
+    else:
+        obs_cp = obs.get("critical_path") if isinstance(obs.get("critical_path"), dict) else {}
+        if isinstance(obs_cp.get("path_node_ids"), list) and obs_cp["path_node_ids"]:
+            cp_path_list = list(obs_cp["path_node_ids"])
+        elif valid_nodes:
+            cp_path_list = list(critical_path(inst).get("path_node_ids") or ())
+        else:
+            cp_path_list = []
+
+    cp_ids = set(cp_path_list)
+    cp_edge_set = {(cp_path_list[i], cp_path_list[i + 1]) for i in range(len(cp_path_list) - 1)}
+    obs_cp_len = (obs.get("critical_path") or {}).get("path_length_ms") if isinstance(obs.get("critical_path"), dict) else None
+    if obs_cp_len is not None:
+        critical_path_ms = float(obs_cp_len)
+    else:
+        critical_path_ms = sum((valid_nodes[nid].duration_us or 0.0) for nid in cp_ids if nid in valid_nodes) / 1e3
+
+    if not valid_nodes:
+        return {
+            "schema": _MGRAPH_VIEW_SCHEMA,
+            "stats": {
+                "raw_op_nodes": len(inst.nodes),
+                "raw_edges": len(inst.edges),
+                "folded_nodes": 0,
+                "folded_edges": 0,
+                "n_ranks": n_ranks,
+                "step_span_ms": round(step_span_ms, 3),
+                "critical_path_ms": round(critical_path_ms, 3),
+                "clock_alignment_mode": clock_mode,
+            },
+            "phases": [],
+            "nodes": [],
+            "edges": [],
+            "causal_chain": {
+                "available": False,
+                "mode": "critical_path_backbone",
+                "note": "No valid operation nodes present.",
+                "nodes": [],
+                "edges": [],
+            },
+        }
+
+    # --- Step 1: Phase attribution (explicit first, then enclosing/nearest named phase, else "step") ---
+    explicit_phase: dict[str, str] = {}
+    phase_starts_explicit: dict[str, list[float]] = defaultdict(list)
+    phase_bounds_explicit: dict[str, list[float]] = {}  # phase -> [min_s, max_e]
+    for nid, n in valid_nodes.items():
+        ph = _classify_op_phase(n)
+        if ph:
+            explicit_phase[nid] = ph
+            s_us = float(n.start_us or 0.0)
+            e_us = float(n.end_us or s_us)
+            phase_starts_explicit[ph].append(s_us)
+            b = phase_bounds_explicit.get(ph)
+            if b is None:
+                phase_bounds_explicit[ph] = [s_us, e_us]
+            else:
+                if s_us < b[0]:
+                    b[0] = s_us
+                if e_us > b[1]:
+                    b[1] = e_us
+
+    # Also incorporate swimlane phase_bookmarks if present
+    sw = obs.get("overlap_swimlane") if isinstance(obs.get("overlap_swimlane"), dict) else {}
+    for bm in (sw.get("phase_bookmarks") or []):
+        if not isinstance(bm, dict):
+            continue
+        p_raw = str(bm.get("phase") or "").lower()
+        p_key = (
+            "optimizer" if "opt" in p_raw
+            else ("grad_sync" if "grad" in p_raw else ("backward" if ("bwd" in p_raw or "back" in p_raw) else ("forward" if ("fwd" in p_raw or "forw" in p_raw) else "")))
+        )
+        if p_key and bm.get("start_ms") is not None and bm.get("end_ms") is not None:
+            bs = origin_us + float(bm["start_ms"]) * 1e3
+            be = origin_us + float(bm["end_ms"]) * 1e3
+            if p_key not in phase_bounds_explicit and be > bs:
+                phase_bounds_explicit[p_key] = [bs, be]
+                phase_starts_explicit[p_key].append(0.5 * (bs + be))
+
+    named_phases_present = [p for p in _PHASE_CANON_ORDER if p in phase_bounds_explicit]
+    phase_median_us: dict[str, float] = {}
+    for p in named_phases_present:
+        st_list = sorted(phase_starts_explicit[p])
+        phase_median_us[p] = st_list[len(st_list) // 2] if st_list else 0.5 * sum(phase_bounds_explicit[p])
+
+    node_phase: dict[str, str] = {}
+    if named_phases_present:
+        for nid, n in valid_nodes.items():
+            ph = explicit_phase.get(nid, "")
+            if not ph:
+                mid = 0.5 * (float(n.start_us or 0.0) + float(n.end_us or 0.0))
+                containing = [
+                    p for p in named_phases_present
+                    if phase_bounds_explicit[p][0] <= mid <= phase_bounds_explicit[p][1]
+                ]
+                if len(containing) == 1:
+                    ph = containing[0]
+                elif len(containing) > 1:
+                    ph = min(containing, key=lambda p: abs(mid - phase_median_us[p]))
+                else:
+                    ph = min(
+                        named_phases_present,
+                        key=lambda p: min(
+                            abs(mid - phase_bounds_explicit[p][0]),
+                            abs(mid - phase_bounds_explicit[p][1]),
+                        ),
+                    )
+            node_phase[nid] = ph
+    else:
+        for nid in valid_nodes:
+            node_phase[nid] = "step"
+
+    # --- Step 2: Fold raw OpNodes into (phase, semantic_group) buckets ---
+    buckets: dict[str, dict[str, Any]] = {}
+    raw_to_bucket: dict[str, str] = {}
+
+    for nid, n in valid_nodes.items():
+        ph = node_phase[nid]
+        gkey, glbl, nkind, l1, pg_val = _classify_op_group(n, ph)
+        fid = f"{ph}:{gkey}"
+        raw_to_bucket[nid] = fid
+
+        b = buckets.get(fid)
+        if b is None:
+            b = {
+                "id": fid,
+                "phase": ph,
+                "group_key": gkey,
+                "label": glbl,
+                "kind": nkind,
+                "l1": l1,
+                "pg": pg_val,
+                "total_us": 0.0,
+                "cp_us": 0.0,
+                "calls": 0,
+                "starts": [],
+                "per_rank_us": defaultdict(float),
+                "raw_name_us": defaultdict(float),
+                "peak": None,  # (dur_us, start_us, end_us, rank)
+                "wait_us": 0.0,
+                "body_us": 0.0,
+                "raw_comm_ids": [],
+                "is_root_cause": False,
+                "root_evidence_ms": 0.0,
+                "root_peak": None,  # (ev_ms, start_us, end_us, rank)
+            }
+            buckets[fid] = b
+
+        dur = float(n.duration_us or 0.0)
+        s_us = float(n.start_us or 0.0)
+        e_us = float(n.end_us or s_us)
+        b["total_us"] += dur
+        if nid in cp_ids:
+            b["cp_us"] += dur
+        b["calls"] += int(n.meta.get("kernel_count") or 1)
+        b["starts"].append(s_us)
+        b["per_rank_us"][n.rank] += dur
+
+        raw_nm = str(n.meta.get("top_kernel") or n.op or n.kind or "")[:120]
+        if raw_nm:
+            b["raw_name_us"][raw_nm] += dur
+
+        pk = b["peak"]
+        if pk is None or dur > pk[0]:
+            b["peak"] = (dur, s_us, e_us, int(n.rank))
+
+        if nkind == "comm":
+            b["wait_us"] += float(n.barrier_wait_us or 0.0)
+            b["body_us"] += float(n.comm_body_us if n.comm_body_us is not None else dur)
+            if n.collective_id:
+                b["raw_comm_ids"].append(n.collective_id)
+            if not b["pg"] and pg_val:
+                b["pg"] = pg_val
+
+    # Annotate Alg. 3 root causes onto folded buckets
+    if isinstance(diag, dict) and isinstance(diag.get("root_causes"), list):
+        for rc in diag["root_causes"]:
+            if not isinstance(rc, dict):
+                continue
+            rnid = str(rc.get("node_id") or "")
+            fid = raw_to_bucket.get(rnid)
+            if fid is None or fid not in buckets:
+                continue
+            ev_ms = float(rc.get("evidence_ms") or 0.0)
+            b = buckets[fid]
+            b["is_root_cause"] = True
+            if ev_ms > b["root_evidence_ms"]:
+                b["root_evidence_ms"] = ev_ms
+                rn = valid_nodes.get(rnid)
+                if rn is not None:
+                    b["root_peak"] = (ev_ms, float(rn.start_us or 0.0), float(rn.end_us or 0.0), int(rn.rank))
+
+    # --- Step 3: Optional synthetic sync node when device_sync_serialization / sync_bubbles is material ---
+    ds = obs.get("device_sync_serialization") if isinstance(obs.get("device_sync_serialization"), dict) else {}
+    sb = obs.get("sync_bubbles") if isinstance(obs.get("sync_bubbles"), dict) else {}
+    ds_ser_ms = float(ds.get("serialized_async_per_rank_ms") or 0.0) if ds.get("applicable") else 0.0
+    sb_drain_ms = float(sb.get("sync_drain_bubble_per_rank_ms") or 0.0) if sb.get("applicable") else 0.0
+    sync_node_id: str | None = None
+    sync_blocked_ms = 0.0
+    sync_win_ms: list[float] | None = None
+    sync_side_cats: list[str] = []
+
+    if ds_ser_ms >= 0.5 or sb_drain_ms >= 2.0:
+        if ds_ser_ms >= 0.5:
+            sync_blocked_ms = ds_ser_ms
+            top_ev = (ds.get("top_sync_events") or [None])[0]
+            ev_start_ms = float(top_ev.get("start_ms") or 0.0) if isinstance(top_ev, dict) else 0.0
+            ev_dur_ms = float(top_ev.get("dur_ms") or 1.0) if isinstance(top_ev, dict) else 1.0
+            ev_rank = int(top_ev.get("rank") or 0) if isinstance(top_ev, dict) else 0
+            sync_label = "DeviceSync Barrier"
+            sync_raw_name = "cudaDeviceSynchronize"
+            sync_calls = max(1, int(ds.get("blocking_sync_count") or 1) // n_ranks)
+            for row in (ds.get("side_stream_breakdown") or [])[:3]:
+                if isinstance(row, dict) and row.get("category"):
+                    sync_side_cats.append(str(row["category"]))
+        else:
+            sync_blocked_ms = sb_drain_ms
+            top_ev = (sb.get("top_bubbles") or [None])[0]
+            ev_start_ms = float(top_ev.get("start_ms") or 0.0) if isinstance(top_ev, dict) else 0.0
+            ev_dur_ms = float(top_ev.get("sync_dur_ms") or 1.0) if isinstance(top_ev, dict) else 1.0
+            ev_rank = int(top_ev.get("rank") or 0) if isinstance(top_ev, dict) else 0
+            top_api = str(top_ev.get("api") or "cudaStreamSynchronize") if isinstance(top_ev, dict) else "cudaStreamSynchronize"
+            sync_label = "StreamSync Drain"
+            sync_raw_name = top_api
+            sync_calls = max(1, int(sb.get("bubble_sync_count") or 1) // n_ranks)
+
+        # Normalize ev_start_ms (passes emit absolute us/1e3 or step-relative ms depending on origin_us)
+        if origin_us > 1e6 and ev_start_ms > step_span_ms * 1.5:
+            ev_start_ms = max(0.0, ev_start_ms - origin_us / 1e3)
+        ev_start_ms = max(0.0, min(step_span_ms, ev_start_ms))
+        sync_win_ms = _clamp_view_window(ev_start_ms, ev_start_ms + ev_dur_ms, step_span_ms)
+        ev_abs_us = origin_us + ev_start_ms * 1e3
+
+        # Pick phase for sync node
+        if named_phases_present:
+            sync_ph = min(
+                named_phases_present,
+                key=lambda p: (
+                    0.0
+                    if phase_bounds_explicit[p][0] <= ev_abs_us <= phase_bounds_explicit[p][1]
+                    else min(abs(ev_abs_us - phase_bounds_explicit[p][0]), abs(ev_abs_us - phase_bounds_explicit[p][1]))
+                ),
+            )
+        else:
+            sync_ph = "step"
+
+        sync_node_id = f"{sync_ph}:sync:barrier"
+        buckets[sync_node_id] = {
+            "id": sync_node_id,
+            "phase": sync_ph,
+            "group_key": "sync:barrier",
+            "label": sync_label,
+            "kind": "sync",
+            "l1": "other",
+            "pg": None,
+            "total_us": sync_blocked_ms * 1e3 * n_ranks,
+            "cp_us": 0.0,
+            "calls": sync_calls * n_ranks,
+            "starts": [ev_abs_us],
+            "per_rank_us": {r: sync_blocked_ms * 1e3 for r in ranks},
+            "raw_name_us": {sync_raw_name: sync_blocked_ms * 1e3},
+            "peak": (ev_dur_ms * 1e3, ev_abs_us, ev_abs_us + ev_dur_ms * 1e3, ev_rank),
+            "wait_us": 0.0,
+            "body_us": 0.0,
+            "raw_comm_ids": [],
+            "is_root_cause": False,
+            "root_evidence_ms": 0.0,
+            "root_peak": None,
+        }
+
+    # --- Step 4: Cap buckets to <= 32, folding tail buckets cleanly into same-phase fallback ---
+    max_folded_nodes = 32
+    if len(buckets) > max_folded_nodes:
+        must_keep = {fid for fid, b in buckets.items() if b["is_root_cause"] or b["kind"] == "sync"}
+        rest = [fid for fid in buckets if fid not in must_keep]
+        rest.sort(
+            key=lambda fid: (
+                buckets[fid]["cp_us"] * 2.0 + buckets[fid]["total_us"] / n_ranks,
+                fid,
+            ),
+            reverse=True,
+        )
+        keep_ids = set(list(must_keep)[:max_folded_nodes])
+        for fid in rest:
+            if len(keep_ids) >= max_folded_nodes:
+                break
+            keep_ids.add(fid)
+
+        # Remap pruned buckets to largest kept bucket in the same phase
+        kept_by_phase: dict[str, str] = {}
+        for fid in sorted(keep_ids, key=lambda x: buckets[x]["total_us"], reverse=True):
+            ph = buckets[fid]["phase"]
+            if ph not in kept_by_phase:
+                kept_by_phase[ph] = fid
+
+        remap: dict[str, str] = {}
+        for fid in list(buckets.keys()):
+            if fid in keep_ids:
+                remap[fid] = fid
+                continue
+            target_fid = kept_by_phase.get(buckets[fid]["phase"])
+            if target_fid is not None:
+                remap[fid] = target_fid
+                tb = buckets[target_fid]
+                sb_old = buckets[fid]
+                tb["total_us"] += sb_old["total_us"]
+                tb["cp_us"] += sb_old["cp_us"]
+                tb["calls"] += sb_old["calls"]
+                for rk, val in sb_old["per_rank_us"].items():
+                    tb["per_rank_us"][rk] += val
+            del buckets[fid]
+
+        for rnid, fid in list(raw_to_bucket.items()):
+            new_fid = remap.get(fid)
+            if new_fid is not None:
+                raw_to_bucket[rnid] = new_fid
+            else:
+                del raw_to_bucket[rnid]
+
+    # --- Step 5: Compute deterministic col_order within each phase & materialize nodes[] ---
+    co = obs.get("comm_overlap") if isinstance(obs.get("comm_overlap"), dict) else {}
+    comm_by_pg = co.get("comm_by_pg") if isinstance(co.get("comm_by_pg"), dict) else {}
+
+    # Compute total body_us per pg across comm buckets to apportion exposed_per_rank_ms accurately across phases
+    pg_body_total_us: dict[str, float] = defaultdict(float)
+    for b in buckets.values():
+        if b["kind"] == "comm" and b["pg"]:
+            pg_body_total_us[str(b["pg"])] += b["body_us"]
+
+    present_phases = (
+        [p for p in _PHASE_CANON_ORDER if any(b["phase"] == p for b in buckets.values())]
+        if named_phases_present
+        else ["step"]
+    )
+    phase_order_idx = {p: i for i, p in enumerate(present_phases)}
+
+    buckets_by_phase: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    for b in buckets.values():
+        starts = b["starts"]
+        starts.sort()
+        b["median_start_us"] = starts[len(starts) // 2] if starts else origin_us
+        buckets_by_phase[b["phase"]].append(b)
+
+    nodes_out: list[dict[str, Any]] = []
+    node_by_id: dict[str, dict[str, Any]] = {}
+    node_pos: dict[str, tuple[int, int]] = {}
+    comm_bucket_metrics: dict[str, dict[str, Any]] = {}
+
+    for ph in present_phases:
+        ph_buckets = buckets_by_phase.get(ph, [])
+        ph_buckets.sort(key=lambda b: (b["median_start_us"], b["id"]))
+        for col_idx, b in enumerate(ph_buckets):
+            per_rk_ms = (b["total_us"] / n_ranks) / 1e3
+            # CRITICAL: cp_ms is strictly from global critical path P (NO / n_ranks division!)
+            cp_ms = b["cp_us"] / 1e3
+            cp_share = (100.0 * cp_ms / critical_path_ms) if critical_path_ms > 0.0 else 0.0
+            pct_step = (100.0 * per_rk_ms / step_span_ms) if step_span_ms > 0.0 else 0.0
+            raw_calls = int(b["calls"])
+            calls_per_rk: int | float = (
+                raw_calls // n_ranks if (raw_calls % n_ranks == 0) else round(raw_calls / n_ranks, 1)
+            )
+            r_vals = [v for v in b["per_rank_us"].values() if v > 0.0]
+            skew = (max(r_vals) / min(r_vals)) if (len(r_vals) >= 2 and min(r_vals) > 0.0) else 1.0
+
+            top_raw = (
+                max(b["raw_name_us"].items(), key=lambda kv: (kv[1], kv[0]))[0]
+                if b["raw_name_us"]
+                else b["label"]
+            )
+            op_regex = _mgraph_clean_op_regex(top_raw)
+
+            # Determine peak_window_ms & peak_rank (prefer root_cause peak or steady-state comm worst_barrier)
+            peak_rank = 0
+            peak_win = [0.0, round(min(step_span_ms, 500.0), 2)]
+            if b["root_peak"] is not None:
+                _, rs, re_us, rrk = b["root_peak"]
+                peak_rank = rrk
+                peak_win = _clamp_view_window((rs - origin_us) / 1e3, (re_us - origin_us) / 1e3, step_span_ms)
+            elif b["peak"] is not None:
+                _, ps, pe_us, prk = b["peak"]
+                peak_rank = prk
+                peak_win = _clamp_view_window((ps - origin_us) / 1e3, (pe_us - origin_us) / 1e3, step_span_ms)
+
+            # Comm PG metrics for this bucket
+            if b["kind"] == "comm":
+                pg_key = str(b["pg"] or "comm")
+                pg_row = comm_by_pg.get(pg_key) if isinstance(comm_by_pg.get(pg_key), dict) else {}
+                w_ms = (b["wait_us"] / n_ranks) / 1e3
+                body_ms = (b["body_us"] / n_ranks) / 1e3
+                tot_pg_body = pg_body_total_us.get(pg_key, 0.0)
+                if pg_row and tot_pg_body > 0.0:
+                    frac = b["body_us"] / tot_pg_body
+                    exp_ms = float(pg_row.get("exposed_per_rank_ms") or 0.0) * frac
+                else:
+                    exp_ms = body_ms
+                strag_rk: int | None = None
+                worst_win: list[float] | None = None
+                # Prefer steady-state worst barrier within this bucket's collectives
+                best_b_key: tuple[int, float] | None = None
+                if clock_mode not in ("single_rank", "unaligned"):
+                    seen_cids: set[str] = set()
+                    for cid in b["raw_comm_ids"]:
+                        if cid in seen_cids:
+                            continue
+                        seen_cids.add(cid)
+                        mems = [valid_nodes[m] for m in inst.collectives.get(cid, ()) if m in valid_nodes]
+                        if len(mems) < 2:
+                            continue
+                        strag_n = max(mems, key=lambda m: (float(m.start_us or 0.0), -m.rank))
+                        rv_us = float(strag_n.start_us or 0.0)
+                        e0_us = min(float(m.start_us or 0.0) for m in mems)
+                        e1_us = max(float(m.end_us or rv_us) for m in mems)
+                        mw = max(float(m.barrier_wait_us or 0.0) for m in mems)
+                        mb = sum(float(m.comm_body_us or 0.0) for m in mems) / len(mems)
+                        rel = (rv_us - origin_us) / step_span_us if step_span_us > 0.0 else 0.5
+                        steady = 1 if (0.01 <= rel <= 0.98) else 0
+                        ck = (steady, mw * 1.5 + mb)
+                        if best_b_key is None or ck > best_b_key:
+                            best_b_key = ck
+                            strag_rk = int(strag_n.rank)
+                            worst_win = _clamp_view_window(
+                                (e0_us - origin_us) / 1e3,
+                                (e1_us - origin_us) / 1e3,
+                                step_span_ms,
+                            )
+                    if worst_win is None and isinstance(pg_row.get("worst_barrier"), dict):
+                        wb = pg_row["worst_barrier"]
+                        if wb.get("start_ms") is not None:
+                            worst_win = _clamp_view_window(
+                                float(wb["start_ms"]),
+                                float(wb.get("end_ms") or wb["start_ms"]),
+                                step_span_ms,
+                            )
+                            if wb.get("straggler_rank") is not None:
+                                strag_rk = int(wb["straggler_rank"])
+                if worst_win is not None:
+                    peak_win = worst_win
+                if strag_rk is not None:
+                    peak_rank = strag_rk
+                comm_bucket_metrics[b["id"]] = {
+                    "pg": pg_key,
+                    "wait_ms": round(w_ms, 3),
+                    "body_ms": round(body_ms, 3),
+                    "exposed_ms": round(exp_ms, 3),
+                    "straggler_rank": strag_rk,
+                    "worst_window_ms": worst_win or peak_win,
+                }
+
+            node_dict = {
+                "id": b["id"],
+                "phase": ph,
+                "col_order": col_idx,
+                "label": b["label"],
+                "kind": b["kind"],
+                "l1": b["l1"],
+                "per_rank_ms": round(per_rk_ms, 3),
+                "cp_ms": round(cp_ms, 3),
+                "cp_share_pct": round(cp_share, 2),
+                "pct_of_step": round(pct_step, 2),
+                "calls_per_rank": calls_per_rk,
+                "skew": round(skew, 2),
+                "is_on_cp": bool(b["cp_us"] > 0.0),
+                "is_root_cause": bool(b["is_root_cause"]),
+                "root_evidence_ms": round(float(b["root_evidence_ms"]), 3),
+                "peak_window_ms": peak_win,
+                "peak_rank": int(peak_rank),
+                "op_regex": op_regex,
+                "top_raw_name": top_raw[:120],
+                "pg": b["pg"],
+            }
+            nodes_out.append(node_dict)
+            node_by_id[b["id"]] = node_dict
+            node_pos[b["id"]] = (phase_order_idx[ph], col_idx)
+
+    # --- Step 6: Materialize phases[] with exact per-rank union active duration & global CP time ---
+    phase_intervals_by_pr: dict[tuple[str, int], list[tuple[float, float]]] = defaultdict(list)
+    phase_minmax_us: dict[str, list[float]] = {}
+    for nid, n in valid_nodes.items():
+        ph = node_phase[nid]
+        s_us = float(n.start_us or 0.0)
+        e_us = float(n.end_us or s_us)
+        if e_us > s_us:
+            phase_intervals_by_pr[(ph, n.rank)].append((s_us, e_us))
+        mm = phase_minmax_us.get(ph)
+        if mm is None:
+            phase_minmax_us[ph] = [s_us, e_us]
+        else:
+            if s_us < mm[0]:
+                mm[0] = s_us
+            if e_us > mm[1]:
+                mm[1] = e_us
+
+    phases_out: list[dict[str, Any]] = []
+    for ph in present_phases:
+        ph_nodes = [n for n in nodes_out if n["phase"] == ph]
+        active_us_sum = 0.0
+        for rk in ranks:
+            ivs = phase_intervals_by_pr.get((ph, rk))
+            if ivs:
+                active_us_sum += _intervals_len(_merge_intervals(ivs))
+        dur_ms = (active_us_sum / n_ranks) / 1e3
+        mm = phase_bounds_explicit.get(ph) or phase_minmax_us.get(ph) or [origin_us, origin_us]
+        st_ms = max(0.0, (mm[0] - origin_us) / 1e3)
+        en_ms = max(st_ms, (mm[1] - origin_us) / 1e3)
+        on_cp_ms = sum(float(n["cp_ms"]) for n in ph_nodes)
+        phases_out.append(
+            {
+                "key": ph,
+                "label": _PHASE_LABELS.get(ph, ph.title()),
+                "start_ms": round(st_ms, 3),
+                "end_ms": round(en_ms, 3),
+                "dur_ms": round(dur_ms, 3),
+                "pct_of_step": round(100.0 * dur_ms / step_span_ms, 2) if step_span_ms > 0.0 else 0.0,
+                "on_cp_ms": round(on_cp_ms, 3),
+            }
+        )
+
+    # --- Step 7: Aggregate REAL inst.edges + collective edges + sync_dma edges (max 56) ---
+    raw_edge_acc: dict[tuple[str, str], list[Any]] = {}  # (u, v) -> [count, on_cp, is_xrank]
+    for e in inst.edges:
+        u_f = raw_to_bucket.get(e.src)
+        v_f = raw_to_bucket.get(e.dst)
+        if u_f is None or v_f is None or u_f == v_f:
+            continue
+        if u_f not in node_by_id or v_f not in node_by_id:
+            continue
+        rec = raw_edge_acc.get((u_f, v_f))
+        is_cp_e = (e.src, e.dst) in cp_edge_set
+        is_xr = e.kind == EdgeKind.CROSS_RANK_TRANSFER
+        if rec is None:
+            raw_edge_acc[(u_f, v_f)] = [1, is_cp_e, is_xr]
+        else:
+            rec[0] += 1
+            if is_cp_e:
+                rec[1] = True
+            if is_xr:
+                rec[2] = True
+
+    def _is_back(src_id: str, dst_id: str) -> bool:
+        return node_pos[dst_id] <= node_pos[src_id]
+
+    edges_map: dict[tuple[str, str], dict[str, Any]] = {}
+    for (u_f, v_f), (cnt, on_cp, is_xr) in raw_edge_acc.items():
+        back = _is_back(u_f, v_f)
+        edges_map[(u_f, v_f)] = {
+            "src": u_f,
+            "dst": v_f,
+            "kind": "collective" if is_xr else "stream_order",
+            "count": int(cnt),
+            "on_cp": bool(on_cp),
+            "is_back_edge": back,
+            "pg": None,
+            "wait_ms": None,
+            "body_ms": None,
+            "exposed_ms": None,
+            "straggler_rank": None,
+            "blocked_ms": None,
+            "label": "PP xfer" if is_xr else "",
+            "worst_window_ms": None,
+        }
+
+    # Ensure every comm folded node has a collective edge carrying PG wait/body/exposed/straggler metadata
+    for c_id, cm in comm_bucket_metrics.items():
+        if c_id not in node_by_id:
+            continue
+        _, spg = _short_pg_name(cm["pg"])
+        w_ms = cm["wait_ms"]
+        b_ms = cm["body_ms"]
+        lbl = f"{spg} · w {w_ms:.0f} / c {b_ms:.0f}ms" if w_ms >= 0.5 else f"{spg} · c {b_ms:.1f}ms"
+
+        # Prefer an existing forward edge touching c_id
+        touching_fwd = [
+            key for key, ed in edges_map.items()
+            if (key[0] == c_id or key[1] == c_id) and not ed["is_back_edge"]
+        ]
+        if touching_fwd:
+            touching_fwd.sort(
+                key=lambda k: (
+                    1 if edges_map[k]["on_cp"] else 0,
+                    1 if k[0] == c_id else 0,
+                    edges_map[k]["count"],
+                ),
+                reverse=True,
+            )
+            chosen_k = touching_fwd[0]
+            ed = edges_map[chosen_k]
+            ed["kind"] = "collective"
+            ed["pg"] = cm["pg"]
+            ed["wait_ms"] = w_ms
+            ed["body_ms"] = b_ms
+            ed["exposed_ms"] = cm["exposed_ms"]
+            ed["straggler_rank"] = cm["straggler_rank"]
+            ed["label"] = lbl
+            ed["worst_window_ms"] = cm["worst_window_ms"]
+        else:
+            # Separate NCCL stream without raw stream_order edge to compute: wire to nearest non-comm anchor
+            c_pos = node_pos[c_id]
+            non_comm = [n["id"] for n in nodes_out if n["kind"] != "comm" and n["id"] != c_id]
+            prev_cands = [nid for nid in non_comm if node_pos[nid] < c_pos]
+            next_cands = [nid for nid in non_comm if node_pos[nid] > c_pos]
+            wired = False
+            if prev_cands:
+                anchor = max(prev_cands, key=lambda nid: (node_pos[nid][0], node_pos[nid][1], node_by_id[nid]["per_rank_ms"]))
+                edges_map[(anchor, c_id)] = {
+                    "src": anchor,
+                    "dst": c_id,
+                    "kind": "collective",
+                    "count": max(1, int(node_by_id[c_id]["calls_per_rank"] or 1)),
+                    "on_cp": bool(node_by_id[c_id]["is_on_cp"]),
+                    "is_back_edge": _is_back(anchor, c_id),
+                    "pg": cm["pg"],
+                    "wait_ms": w_ms,
+                    "body_ms": b_ms,
+                    "exposed_ms": cm["exposed_ms"],
+                    "straggler_rank": cm["straggler_rank"],
+                    "blocked_ms": None,
+                    "label": lbl,
+                    "worst_window_ms": cm["worst_window_ms"],
+                }
+                wired = True
+            if next_cands:
+                nxt_anchor = min(next_cands, key=lambda nid: (node_pos[nid][0], node_pos[nid][1], -node_by_id[nid]["per_rank_ms"]))
+                edges_map[(c_id, nxt_anchor)] = {
+                    "src": c_id,
+                    "dst": nxt_anchor,
+                    "kind": "collective" if not wired else "stream_order",
+                    "count": max(1, int(node_by_id[c_id]["calls_per_rank"] or 1)),
+                    "on_cp": bool(node_by_id[c_id]["is_on_cp"] and node_by_id[nxt_anchor]["is_on_cp"]),
+                    "is_back_edge": _is_back(c_id, nxt_anchor),
+                    "pg": cm["pg"] if not wired else None,
+                    "wait_ms": w_ms if not wired else None,
+                    "body_ms": b_ms if not wired else None,
+                    "exposed_ms": cm["exposed_ms"] if not wired else None,
+                    "straggler_rank": cm["straggler_rank"] if not wired else None,
+                    "blocked_ms": None,
+                    "label": lbl if not wired else "",
+                    "worst_window_ms": cm["worst_window_ms"] if not wired else None,
+                }
+
+    # Wire sync_dma edges when sync node was created
+    if sync_node_id is not None and sync_node_id in node_by_id:
+        s_ph = node_by_id[sync_node_id]["phase"]
+        dma_targets = [
+            n["id"] for n in nodes_out
+            if n["kind"] == "dma" and n["id"] != sync_node_id
+        ]
+        # Prefer DMA in same phase, else largest DMA, else largest compute in same phase
+        dma_targets.sort(
+            key=lambda nid: (
+                1 if node_by_id[nid]["phase"] == s_ph else 0,
+                node_by_id[nid]["per_rank_ms"],
+            ),
+            reverse=True,
+        )
+        targets = dma_targets[:2]
+        if not targets:
+            comp_targets = [
+                n["id"] for n in nodes_out
+                if n["kind"] == "compute" and n["phase"] == s_ph and n["id"] != sync_node_id
+            ]
+            comp_targets.sort(key=lambda nid: node_by_id[nid]["per_rank_ms"], reverse=True)
+            targets = comp_targets[:1]
+        for tid in targets:
+            # Orient forward whenever possible so sync_dma is visible as a clean forward edge
+            src_id, dst_id = (sync_node_id, tid) if not _is_back(sync_node_id, tid) else (tid, sync_node_id)
+            cat_hint = f" ({sync_side_cats[0]})" if sync_side_cats else ""
+            edges_map[(src_id, dst_id)] = {
+                "src": src_id,
+                "dst": dst_id,
+                "kind": "sync_dma",
+                "count": max(1, int(node_by_id[sync_node_id]["calls_per_rank"] or 1)),
+                "on_cp": bool(node_by_id[tid]["is_on_cp"]),
+                "is_back_edge": _is_back(src_id, dst_id),
+                "pg": None,
+                "wait_ms": None,
+                "body_ms": None,
+                "exposed_ms": None,
+                "straggler_rank": None,
+                "blocked_ms": round(sync_blocked_ms, 3),
+                "label": f"Sync/DMA{cat_hint} · {sync_blocked_ms:.1f}ms",
+                "worst_window_ms": sync_win_ms,
+            }
+
+    # Prune edges to <= 56 keeping collective/sync_dma, on_cp forward edges, top forward edges, and <=10 back edges
+    all_edges = list(edges_map.values())
+    special_edges = [e for e in all_edges if e["kind"] in ("collective", "sync_dma")]
+    fwd_stream = [e for e in all_edges if e["kind"] == "stream_order" and not e["is_back_edge"]]
+    back_stream = [e for e in all_edges if e["kind"] == "stream_order" and e["is_back_edge"]]
+
+    fwd_stream.sort(key=lambda e: (1 if e["on_cp"] else 0, e["count"], e["src"], e["dst"]), reverse=True)
+    back_stream.sort(key=lambda e: (1 if e["on_cp"] else 0, e["count"], e["src"], e["dst"]), reverse=True)
+
+    max_edges = 56
+    edges_out: list[dict[str, Any]] = []
+    seen_ek: set[tuple[str, str]] = set()
+    for grp, cap in ((special_edges, 24), (fwd_stream, 40), (back_stream, 10)):
+        added = 0
+        for ed in grp:
+            if len(edges_out) >= max_edges or added >= cap:
+                break
+            ek = (ed["src"], ed["dst"])
+            if ek in seen_ek:
+                continue
+            seen_ek.add(ek)
+            edges_out.append(ed)
+            added += 1
+
+    # --- Step 8: Build View B (Alg. 3 Root-Cause Propagation Subgraph / CP backbone) ---
+    causal_chain = _build_causal_chain_view(
+        inst,
+        valid_nodes,
+        cp_path_list,
+        cp_ids,
+        diag,
+        origin_us=origin_us,
+        step_span_us=step_span_us,
+        step_span_ms=step_span_ms,
+        n_ranks=n_ranks,
+        clock_alignment_mode=clock_mode,
+    )
+
+    view: dict[str, Any] = {
+        "schema": _MGRAPH_VIEW_SCHEMA,
+        "stats": {
+            "raw_op_nodes": len(inst.nodes),
+            "raw_edges": len(inst.edges),
+            "folded_nodes": len(nodes_out),
+            "folded_edges": len(edges_out),
+            "n_ranks": n_ranks,
+            "step_span_ms": round(step_span_ms, 3),
+            "critical_path_ms": round(critical_path_ms, 3),
+            "clock_alignment_mode": clock_mode,
+        },
+        "phases": phases_out,
+        "nodes": nodes_out,
+        "edges": edges_out,
+        "causal_chain": causal_chain,
+    }
+
+    # Hard < 30 KB JSON budget guard
+    if len(json.dumps(view, ensure_ascii=False, separators=(",", ":"))) > 29_500:
+        for nd in view["nodes"]:
+            nd["top_raw_name"] = str(nd.get("top_raw_name") or "")[:64]
+        if len(json.dumps(view, ensure_ascii=False, separators=(",", ":"))) > 29_500:
+            view["edges"] = [e for e in view["edges"] if e["kind"] != "stream_order" or e["on_cp"]][:36]
+            view["stats"]["folded_edges"] = len(view["edges"])
+        if len(json.dumps(view, ensure_ascii=False, separators=(",", ":"))) > 29_500:
+            view["causal_chain"]["nodes"] = view["causal_chain"]["nodes"][:12]
+            kept_cc = {n["id"] for n in view["causal_chain"]["nodes"]}
+            view["causal_chain"]["edges"] = [
+                e for e in view["causal_chain"]["edges"] if e["src"] in kept_cc and e["dst"] in kept_cc
+            ][:14]
+
+    return view
+
+
 # ---------- Unified observation bundle ----------
 
 def observe(
@@ -4193,6 +5664,7 @@ def observe(
     top_k: int = 30,
     include_path_ids: bool = True,
     include_timeline: bool = True,
+    include_mgraph_view: bool = True,
     num_bins: int = 250,
 ) -> dict[str, Any]:
     """Run all read-only MGraph observation passes and return a unified dict report.
@@ -4209,7 +5681,8 @@ def observe(
     )
 
     cp = critical_path(inst)
-    cp_ids = set(cp.get("path_node_ids", ()))
+    cp_path_list = list(cp.get("path_node_ids") or ())
+    cp_ids = set(cp_path_list)
     if not include_path_ids:
         cp = {k: v for k, v in cp.items() if k != "path_node_ids"}
     src_kind = inst.metadata.get("source_kind", "unknown")
@@ -4257,6 +5730,13 @@ def observe(
     if include_timeline:
         out["timeline_buckets"] = timeline_buckets(inst, num_bins=num_bins, window_s=eff_window_s)
         out["overlap_swimlane"] = overlap_swimlane(inst, window_s=eff_window_s)
+    if include_mgraph_view:
+        out["mgraph_view"] = build_mgraph_view(
+            inst,
+            out,
+            diag=None,
+            cp_path_ids=cp_path_list,
+        )
     return out
 
 

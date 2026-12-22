@@ -367,7 +367,7 @@
     if (p.lo != null && isFinite(Number(p.lo))) qs.set("lo", Number(p.lo).toFixed(2));
     if (p.hi != null && isFinite(Number(p.hi))) qs.set("hi", Number(p.hi).toFixed(2));
     if (p.rank != null && p.rank !== "") qs.set("rank", String(p.rank));
-    if (p.mode === "single" || p.mode === "multi") qs.set("mode", p.mode);
+    if (p.mode === "single" || p.mode === "multi" || p.mode === "graph") qs.set("mode", p.mode);
     if (p.spot) qs.set("spot", String(p.spot));
     const hash = expId
       ? `#/exp/${encodeURIComponent(expId)}${qs.toString() ? "?" + qs.toString() : ""}`
@@ -1176,6 +1176,634 @@
     };
   }
 
+  // ---------- MGraph Folded Execution DAG & Alg.3 Causal Chain Helpers ----------
+  const MG_PHASE_ORDER = ["forward", "backward", "grad_sync", "optimizer", "step"];
+  const MG_PHASE_LABELS = {
+    forward: "Forward",
+    backward: "Backward",
+    grad_sync: "GradSync",
+    optimizer: "Optimizer",
+    step: "Step",
+  };
+
+  function normalizePhaseKey(raw) {
+    const s = String(raw || "").toLowerCase();
+    if (!s) return "step";
+    if (s.includes("grad") || s.includes("allreduce") || s.includes("reduce_scatter") || s.includes("sync")) return "grad_sync";
+    if (s.includes("opt") || s.includes("adam") || s.includes("clip")) return "optimizer";
+    if (s.includes("bwd") || s.includes("back")) return "backward";
+    if (s.includes("fwd") || s.includes("forw")) return "forward";
+    if (s in MG_PHASE_LABELS) return s;
+    return "step";
+  }
+
+  function shortPgLabel(pg) {
+    const raw = String(pg || "").trim();
+    if (!raw) return "NCCL";
+    const s = raw.replace(/\[[^\]]*\]/g, "").trim();
+    const u = s.toUpperCase();
+    if (u.includes("EXPERT_DATA") || u === "EDP") return "EDP";
+    if (u.includes("EXPERT") || u === "EP") return "EP";
+    if (u.includes("CONTEXT") || u === "CP") return "CP";
+    if (u.includes("TENSOR") || u === "TP") return "TP";
+    if (u.includes("PIPELINE") || u === "PP") return "PP";
+    if (u.includes("DATA") || u === "DP") return "DP";
+    return s.length > 14 ? s.slice(0, 12) + "…" : s;
+  }
+
+  function truncateSvgText(text, maxChars) {
+    const s = String(text || "");
+    if (s.length <= maxChars) return s;
+    return s.slice(0, Math.max(2, maxChars - 1)) + "…";
+  }
+
+  function finiteNum(v, fb) {
+    const n = Number(v);
+    return isFinite(n) ? n : (fb == null ? 0 : fb);
+  }
+
+  function validWindowPair(win, spanMs) {
+    if (!Array.isArray(win) || win.length < 2) return null;
+    const lo = Number(win[0]), hi = Number(win[1]);
+    if (!isFinite(lo) || !isFinite(hi)) return null;
+    if (hi > lo) return [Math.max(0, lo), Math.min(spanMs > 0 ? spanMs : hi, hi)];
+    if (lo >= 0) return [Math.max(0, lo - 25), Math.min(spanMs > 0 ? spanMs : lo + 50, lo + 50)];
+    return null;
+  }
+
+  function synthesizeMGraphView(obs, diag, sw) {
+    const s = (obs && obs.summary) || {};
+    const cp = (obs && obs.critical_path) || {};
+    const mo = (obs && obs.module_overlap) || {};
+    const co = (obs && obs.comm_overlap) || {};
+    const kh = (obs && obs.kernel_hotspots) || {};
+    const sb = (obs && obs.sync_bubbles) || {};
+    const ds = (obs && obs.device_sync_serialization) || {};
+    const nRanks = obsRankCount(obs);
+    const spanMs = Math.max(finiteNum(s.step_span_ms || cp.step_span_ms || (sw && sw.spanMs), 1), 1e-3);
+    const cpTotalMs = Math.max(0, finiteNum(cp.path_length_ms, 0));
+    const bookmarks = (sw && Array.isArray(sw.bookmarks)) ? sw.bookmarks : [];
+
+    // 1. Build ordered phases
+    const bmByPhase = {};
+    for (const bm of bookmarks) {
+      const pk = normalizePhaseKey(bm.phase);
+      const st = finiteNum(bm.start_ms, 0), en = finiteNum(bm.end_ms, st);
+      if (!bmByPhase[pk]) bmByPhase[pk] = { start_ms: st, end_ms: en };
+      else {
+        bmByPhase[pk].start_ms = Math.min(bmByPhase[pk].start_ms, st);
+        bmByPhase[pk].end_ms = Math.max(bmByPhase[pk].end_ms, en);
+      }
+    }
+
+    const phaseMap = {};
+    const rawPhaseRows = Array.isArray(mo.phase_breakdown) ? mo.phase_breakdown : [];
+    for (const pr of rawPhaseRows) {
+      const pk = normalizePhaseKey(pr.phase);
+      const dur = finiteNum(pr.per_rank_ms, 0);
+      const onCp = finiteNum(pr.on_cp_ms, 0);
+      if (!phaseMap[pk]) {
+        phaseMap[pk] = {
+          key: pk,
+          label: MG_PHASE_LABELS[pk] || String(pr.phase || pk),
+          dur_ms: dur,
+          pct_of_step: finiteNum(pr.pct_of_step, (100 * dur) / spanMs),
+          on_cp_ms: onCp,
+        };
+      } else {
+        phaseMap[pk].dur_ms += dur;
+        phaseMap[pk].pct_of_step += finiteNum(pr.pct_of_step, (100 * dur) / spanMs);
+        phaseMap[pk].on_cp_ms += onCp;
+      }
+    }
+    let phases = MG_PHASE_ORDER.filter((k) => phaseMap[k]).map((k) => phaseMap[k]);
+    if (!phases.length && bookmarks.length) {
+      for (const pk of MG_PHASE_ORDER) {
+        if (!bmByPhase[pk]) continue;
+        const d = Math.max(0, bmByPhase[pk].end_ms - bmByPhase[pk].start_ms);
+        phases.push({
+          key: pk,
+          label: MG_PHASE_LABELS[pk] || pk,
+          start_ms: bmByPhase[pk].start_ms,
+          end_ms: bmByPhase[pk].end_ms,
+          dur_ms: d,
+          pct_of_step: (100 * d) / spanMs,
+          on_cp_ms: 0,
+        });
+      }
+    }
+    if (!phases.length) {
+      phases = [{
+        key: "step",
+        label: "Step",
+        start_ms: 0,
+        end_ms: spanMs,
+        dur_ms: spanMs,
+        pct_of_step: 100,
+        on_cp_ms: cpTotalMs,
+      }];
+    }
+    // Fill start_ms / end_ms cleanly
+    let cursor = 0;
+    const totalPhaseDur = phases.reduce((a, p) => a + Math.max(0, p.dur_ms), 0) || spanMs;
+    for (const ph of phases) {
+      if (bmByPhase[ph.key] && bmByPhase[ph.key].end_ms > bmByPhase[ph.key].start_ms) {
+        ph.start_ms = bmByPhase[ph.key].start_ms;
+        ph.end_ms = bmByPhase[ph.key].end_ms;
+      } else if (ph.start_ms == null || ph.end_ms == null) {
+        const w = (Math.max(0, ph.dur_ms) / totalPhaseDur) * spanMs;
+        ph.start_ms = cursor;
+        ph.end_ms = Math.min(spanMs, cursor + w);
+        cursor = ph.end_ms;
+      }
+    }
+
+    const phaseByKey = {};
+    for (const ph of phases) phaseByKey[ph.key] = ph;
+    const defaultPhase = (phaseByKey.backward && "backward") || (phaseByKey.forward && "forward") || phases[0].key;
+    const firstPhase = phases[0].key;
+    const hotspots = Array.isArray(kh.hotspots) ? kh.hotspots : [];
+    const rootCauses = (diag && Array.isArray(diag.root_causes)) ? diag.root_causes : [];
+
+    function pickPhaseForName(name, isComm) {
+      const s0 = String(name || "").toLowerCase();
+      if (phaseByKey.optimizer && (s0.includes("adam") || s0.includes("optim") || s0.includes("clip"))) return "optimizer";
+      if (phaseByKey.grad_sync && isComm && (s0.includes("dp") || s0.includes("data") || s0.includes("reduce_scatter") || s0.includes("allgather"))) return "grad_sync";
+      if (phaseByKey.backward && (s0.includes("bwd") || s0.includes("back") || s0.includes("grad"))) return "backward";
+      if (phaseByKey.forward && (s0.includes("fwd") || s0.includes("forw") || s0.includes("embed"))) return "forward";
+      return defaultPhase;
+    }
+
+    function matchRootCause(label, l1Key, phaseKey) {
+      let best = 0;
+      const lbl = String(label || "").toLowerCase();
+      for (const rc of rootCauses) {
+        const op = String(rc.op || "").toLowerCase();
+        const rkL1 = l1KeyFromLegacy(rc.kind || rc.op || "");
+        const ev = finiteNum(rc.evidence_ms, 0);
+        if (ev <= 0) continue;
+        if ((lbl && op.includes(lbl.split(" ")[0])) || (rkL1 === l1Key && normalizePhaseKey(op) === phaseKey)) {
+          if (ev > best) best = ev;
+        }
+      }
+      return best;
+    }
+
+    const nodes = [];
+    const edges = [];
+    const colCounter = {};
+    const nextCol = (phKey) => {
+      colCounter[phKey] = (colCounter[phKey] || 0) + 1;
+      return colCounter[phKey];
+    };
+
+    // 2. Compute semantic nodes from module_breakdown or top kernel hotspots
+    const modRows = Array.isArray(mo.module_breakdown) ? mo.module_breakdown.slice(0, 8) : [];
+    if (modRows.length) {
+      for (let i = 0; i < modRows.length; i++) {
+        const m = modRows[i];
+        const label = String(m.module || `Module ${i + 1}`);
+        const l1 = l1KeyFromLegacy(label);
+        if (l1 === "comm" || l1 === "dma") continue;
+        const perRk = finiteNum(m.compute_ms != null && m.compute_ms > 0 ? m.compute_ms : m.per_rank_ms, 0);
+        if (perRk <= 0.05) continue;
+        const cpMs = finiteNum(m.on_cp_ms, 0);
+        const matchK = hotspots.find((h) => l1KeyFromLegacy(h.category || h.name) === l1) || null;
+        const phKey = pickPhaseForName(matchK ? matchK.name : label, false);
+        const phObj = phaseByKey[phKey] || phases[0];
+        const win = (matchK && matchK.peak_start_ms != null && matchK.peak_end_ms != null)
+          ? [finiteNum(matchK.peak_start_ms, phObj.start_ms), finiteNum(matchK.peak_end_ms, phObj.end_ms)]
+          : [phObj.start_ms, phObj.end_ms];
+        const rcEv = matchRootCause(label, l1, phKey);
+        nodes.push({
+          id: `fb_mod_${i}`,
+          phase: phKey,
+          col_order: nextCol(phKey),
+          label,
+          kind: "compute",
+          l1,
+          per_rank_ms: perRk,
+          cp_ms: cpMs,
+          cp_share_pct: cpTotalMs > 0 ? (100 * cpMs) / cpTotalMs : 0,
+          pct_of_step: (100 * perRk) / spanMs,
+          calls_per_rank: Math.round(finiteNum(m.count, 0) / Math.max(1, nRanks)),
+          skew: matchK ? finiteNum(matchK.rank_skew_ratio, 1) : 1.0,
+          is_on_cp: cpMs > 0.5,
+          is_root_cause: rcEv > 0,
+          root_evidence_ms: rcEv,
+          peak_window_ms: win,
+          peak_rank: matchK && matchK.peak_rank != null ? matchK.peak_rank : (sw ? sw.defaultRank : 0),
+          op_regex: matchK ? cleanOpStem(matchK.name) : cleanOpStem(label),
+          top_raw_name: matchK ? String(matchK.name || label) : label,
+          pg: "",
+        });
+      }
+    }
+    if (!nodes.length && hotspots.length) {
+      for (let i = 0; i < Math.min(8, hotspots.length); i++) {
+        const h = hotspots[i];
+        const l1 = l1KeyFromLegacy(h.category || h.name);
+        const kind = l1 === "comm" ? "comm" : (l1 === "dma" ? "dma" : "compute");
+        const perRk = finiteNum(h.per_rank_ms, finiteNum(h.total_ms, 0) / Math.max(1, nRanks));
+        const cpMs = finiteNum(h.on_critical_path_ms, 0);
+        const phKey = pickPhaseForName(h.name, kind === "comm");
+        const phObj = phaseByKey[phKey] || phases[0];
+        const win = (h.peak_start_ms != null && h.peak_end_ms != null)
+          ? [finiteNum(h.peak_start_ms, phObj.start_ms), finiteNum(h.peak_end_ms, phObj.end_ms)]
+          : [phObj.start_ms, phObj.end_ms];
+        const rcEv = matchRootCause(h.name, l1, phKey);
+        nodes.push({
+          id: `fb_k_${i}`,
+          phase: phKey,
+          col_order: nextCol(phKey),
+          label: cleanOpStem(h.name) || String(h.category || `Kernel ${i + 1}`),
+          kind,
+          l1,
+          per_rank_ms: perRk,
+          cp_ms: cpMs,
+          cp_share_pct: cpTotalMs > 0 ? (100 * cpMs) / cpTotalMs : 0,
+          pct_of_step: (100 * perRk) / spanMs,
+          calls_per_rank: Math.round(finiteNum(h.count, 0) / Math.max(1, nRanks)),
+          skew: finiteNum(h.rank_skew_ratio, 1),
+          is_on_cp: cpMs > 0.5,
+          is_root_cause: rcEv > 0,
+          root_evidence_ms: rcEv,
+          peak_window_ms: win,
+          peak_rank: h.peak_rank != null ? h.peak_rank : (sw ? sw.defaultRank : 0),
+          op_regex: cleanOpStem(h.name),
+          top_raw_name: String(h.name || ""),
+          pg: "",
+        });
+      }
+    }
+    // Ensure at least one compute node exists if trace only had phases/summary
+    if (!nodes.length) {
+      for (let i = 0; i < phases.length; i++) {
+        const ph = phases[i];
+        nodes.push({
+          id: `fb_ph_${ph.key}`,
+          phase: ph.key,
+          col_order: 1,
+          label: `${ph.label} Compute`,
+          kind: "compute",
+          l1: "gemm",
+          per_rank_ms: finiteNum(ph.dur_ms, spanMs / phases.length),
+          cp_ms: finiteNum(ph.on_cp_ms, cpTotalMs / phases.length),
+          cp_share_pct: cpTotalMs > 0 ? (100 * finiteNum(ph.on_cp_ms, 0)) / cpTotalMs : 0,
+          pct_of_step: finiteNum(ph.pct_of_step, 100 / phases.length),
+          calls_per_rank: 0,
+          skew: 1.0,
+          is_on_cp: true,
+          is_root_cause: false,
+          root_evidence_ms: 0,
+          peak_window_ms: [ph.start_ms, ph.end_ms],
+          peak_rank: sw ? sw.defaultRank : 0,
+          op_regex: "",
+          top_raw_name: ph.label,
+          pg: "",
+        });
+      }
+    }
+
+    // 3. Dedicated Collective PG nodes from comm_by_pg
+    const commPgs = Object.entries(co.comm_by_pg || {})
+      .sort((a, b) => finiteNum(b[1] && b[1].raw_per_rank_ms, 0) - finiteNum(a[1] && a[1].raw_per_rank_ms, 0))
+      .slice(0, 4);
+    const commNodes = [];
+    for (let i = 0; i < commPgs.length; i++) {
+      const [pgName, pgInfo] = commPgs[i];
+      if (!pgInfo) continue;
+      const rawMs = finiteNum(pgInfo.raw_per_rank_ms, 0);
+      if (rawMs <= 0.05) continue;
+      const waitMs = finiteNum(pgInfo.barrier_wait_per_rank_ms, 0);
+      const bodyMs = finiteNum(pgInfo.comm_body_per_rank_ms, Math.max(0, rawMs - waitMs));
+      const expMs = finiteNum(pgInfo.exposed_per_rank_ms, bodyMs);
+      const wb = pgInfo.worst_barrier || null;
+      const phKey = pickPhaseForName(pgName, true);
+      const phObj = phaseByKey[phKey] || phases[0];
+      const wWin = wb && wb.start_ms != null && wb.end_ms != null
+        ? [finiteNum(wb.start_ms, phObj.start_ms), finiteNum(wb.end_ms, phObj.end_ms)]
+        : [phObj.start_ms, phObj.end_ms];
+      const shortPg = shortPgLabel(pgName);
+      const cn = {
+        id: `fb_pg_${i}`,
+        phase: phKey,
+        col_order: nextCol(phKey) + 1,
+        label: `NCCL ${shortPg}`,
+        kind: "comm",
+        l1: "comm",
+        per_rank_ms: rawMs,
+        cp_ms: expMs,
+        cp_share_pct: cpTotalMs > 0 ? Math.min(100, (100 * expMs) / cpTotalMs) : 0,
+        pct_of_step: (100 * rawMs) / spanMs,
+        calls_per_rank: Math.round(finiteNum(pgInfo.count, 0) / Math.max(1, nRanks)),
+        skew: waitMs > 0 && bodyMs > 0 ? Number((1 + waitMs / Math.max(1, bodyMs)).toFixed(2)) : 1.0,
+        is_on_cp: expMs > 0.5 || waitMs > 0.5,
+        is_root_cause: false,
+        root_evidence_ms: 0,
+        peak_window_ms: wWin,
+        peak_rank: wb && wb.straggler_rank != null ? wb.straggler_rank : (sw ? sw.defaultRank : 0),
+        op_regex: "nccl",
+        top_raw_name: pgName,
+        pg: pgName,
+        _pgStats: { shortPg, waitMs, bodyMs, expMs, straggler: wb ? wb.straggler_rank : null, count: finiteNum(pgInfo.count, 0), wWin },
+      };
+      nodes.push(cn);
+      commNodes.push(cn);
+    }
+
+    // 4. DMA nodes from memcpy_by_kind
+    const dmaEntries = Object.entries(co.memcpy_by_kind || {})
+      .sort((a, b) => finiteNum(b[1] && b[1].total_per_rank_ms, 0) - finiteNum(a[1] && a[1].total_per_rank_ms, 0))
+      .slice(0, 2);
+    const dmaNodes = [];
+    for (let i = 0; i < dmaEntries.length; i++) {
+      const [dk, dv] = dmaEntries[i];
+      if (!dv) continue;
+      const totMs = finiteNum(dv.total_per_rank_ms, 0);
+      if (totMs <= 0.5) continue;
+      const expMs = finiteNum(dv.exposed_per_rank_ms, 0);
+      const phKey = dk.includes("HtoD") ? firstPhase : (phaseByKey.optimizer ? "optimizer" : defaultPhase);
+      const phObj = phaseByKey[phKey] || phases[0];
+      const dn = {
+        id: `fb_dma_${i}`,
+        phase: phKey,
+        col_order: nextCol(phKey),
+        label: dk.replace("Memcpy_", "DMA "),
+        kind: "dma",
+        l1: "dma",
+        per_rank_ms: totMs,
+        cp_ms: expMs,
+        cp_share_pct: cpTotalMs > 0 ? Math.min(100, (100 * expMs) / cpTotalMs) : 0,
+        pct_of_step: (100 * totMs) / spanMs,
+        calls_per_rank: Math.round(finiteNum(dv.count, 0) / Math.max(1, nRanks)),
+        skew: 1.0,
+        is_on_cp: expMs > 1.0,
+        is_root_cause: false,
+        root_evidence_ms: 0,
+        peak_window_ms: [phObj.start_ms, phObj.end_ms],
+        peak_rank: sw ? sw.defaultRank : 0,
+        op_regex: dk,
+        top_raw_name: dk,
+        pg: "",
+      };
+      nodes.push(dn);
+      dmaNodes.push(dn);
+    }
+
+    // 5. Synthesize clean DAG edges
+    const computeNodes = nodes.filter((n) => n.kind === "compute");
+    const phaseIdxMap = {};
+    phases.forEach((p, idx) => { phaseIdxMap[p.key] = idx; });
+    computeNodes.sort((a, b) => (phaseIdxMap[a.phase] - phaseIdxMap[b.phase]) || (a.col_order - b.col_order));
+    for (let i = 0; i < computeNodes.length - 1; i++) {
+      const a = computeNodes[i], b = computeNodes[i + 1];
+      edges.push({
+        src: a.id,
+        dst: b.id,
+        kind: "stream_order",
+        count: Math.max(1, Math.min(a.calls_per_rank || 1, b.calls_per_rank || 1)),
+        on_cp: Boolean(a.is_on_cp && b.is_on_cp),
+        is_back_edge: false,
+        pg: "",
+        wait_ms: 0,
+        body_ms: 0,
+        exposed_ms: 0,
+        straggler_rank: null,
+        blocked_ms: 0,
+        label: "",
+        worst_window_ms: null,
+      });
+    }
+    for (let i = 0; i < commNodes.length; i++) {
+      const cn = commNodes[i];
+      const st = cn._pgStats;
+      const samePhaseComp = computeNodes.filter((n) => n.phase === cn.phase);
+      const anchor = samePhaseComp[i % Math.max(1, samePhaseComp.length)] || computeNodes[0];
+      if (anchor) {
+        edges.push({
+          src: anchor.id,
+          dst: cn.id,
+          kind: "collective",
+          count: st.count,
+          on_cp: cn.is_on_cp,
+          is_back_edge: false,
+          pg: cn.pg,
+          wait_ms: st.waitMs,
+          body_ms: st.bodyMs,
+          exposed_ms: st.expMs,
+          straggler_rank: st.straggler,
+          blocked_ms: 0,
+          label: `${st.shortPg} · w ${Math.round(st.waitMs)} / c ${Math.round(st.bodyMs)} ms`,
+          worst_window_ms: st.wWin,
+        });
+      }
+      delete cn._pgStats;
+    }
+    const syncDrain = perRankMetric(sb, "sync_drain_bubble_per_rank_ms", "sync_drain_bubble_ms", nRanks)
+      + perRankMetric(ds, "serialized_async_per_rank_ms", "serialized_async_ms", nRanks);
+    if (dmaNodes.length && computeNodes.length) {
+      const topBubble = Array.isArray(sb.top_bubbles) && sb.top_bubbles[0];
+      const bWin = topBubble && topBubble.start_ms != null
+        ? [Math.max(0, finiteNum(topBubble.start_ms, 0) - 30), finiteNum(topBubble.start_ms, 0) + 90]
+        : dmaNodes[0].peak_window_ms;
+      edges.push({
+        src: dmaNodes[0].id,
+        dst: computeNodes[0].id,
+        kind: "sync_dma",
+        count: Math.max(1, dmaNodes[0].calls_per_rank || 1),
+        on_cp: syncDrain > 1 || dmaNodes[0].is_on_cp,
+        is_back_edge: phaseIdxMap[dmaNodes[0].phase] > phaseIdxMap[computeNodes[0].phase],
+        pg: "",
+        wait_ms: 0,
+        body_ms: 0,
+        exposed_ms: dmaNodes[0].cp_ms,
+        straggler_rank: topBubble ? topBubble.rank : null,
+        blocked_ms: syncDrain,
+        label: syncDrain > 0.5 ? `Sync/DMA · ${syncDrain.toFixed(1)} ms` : "Sync/DMA",
+        worst_window_ms: bWin,
+      });
+    }
+
+    // 6. Causal chain fallback (Alg. 3 root causes or CP backbone)
+    const ccNodes = [];
+    const ccEdges = [];
+    const usableRoots = rootCauses.filter((r) => r && finiteNum(r.start_ms, 0) <= spanMs * 0.98).slice(0, 3);
+    let ccMode = "critical_path_backbone";
+    let ccNote = "Client-side fallback graph synthesized from cached summary (re-ingest trace for exact MGraph IR edges).";
+
+    if (usableRoots.length) {
+      ccMode = "alg3_root_cause";
+      ccNote = `Alg. 3 慢卡因果链 (fallback 视图 · ${diag.root_cause_count || usableRoots.length} root causes)`;
+      const r0 = usableRoots[0];
+      const r0Start = finiteNum(r0.start_ms, 0);
+      ccNodes.push({
+        id: "cc_rc_0",
+        raw_node_id: String(r0.node_id || ""),
+        rank: r0.rank != null ? r0.rank : 0,
+        op: String(r0.op || r0.kind || "Root Cause"),
+        label: String(r0.op || r0.kind || "Root Cause"),
+        l1: l1KeyFromLegacy(r0.kind || r0.op || ""),
+        kind: "compute",
+        start_ms: r0Start,
+        dur_ms: finiteNum(r0.duration_ms, 0),
+        delta_d_ms: finiteNum(r0.delta_d_ms, 0),
+        delta_g_ms: finiteNum(r0.delta_g_ms, 0),
+        evidence_ms: finiteNum(r0.evidence_ms, finiteNum(r0.local_delay_ms, 0)),
+        role: "root_cause",
+        window_ms: [Math.max(0, r0Start - 40), Math.min(spanMs, r0Start + Math.max(60, finiteNum(r0.duration_ms, 20) + 60))],
+      });
+      // Add worst collective barrier if available
+      const worstPg = commPgs[0] && commPgs[0][1] && commPgs[0][1].worst_barrier;
+      if (worstPg) {
+        const bStart = finiteNum(worstPg.start_ms || worstPg.t_ms, r0Start + 10);
+        const bEnd = finiteNum(worstPg.end_ms, bStart + finiteNum(worstPg.dur_ms, 5));
+        ccNodes.push({
+          id: "cc_bar_0",
+          raw_node_id: "",
+          rank: worstPg.straggler_rank != null ? worstPg.straggler_rank : (r0.rank != null ? r0.rank : 0),
+          op: `${shortPgLabel(commPgs[0][0])} Rendezvous`,
+          label: `${shortPgLabel(commPgs[0][0])} Barrier`,
+          l1: "comm",
+          kind: "comm",
+          start_ms: bStart,
+          dur_ms: finiteNum(worstPg.dur_ms, bEnd - bStart),
+          delta_d_ms: 0,
+          delta_g_ms: finiteNum(worstPg.wait_ms, 0),
+          evidence_ms: finiteNum(worstPg.wait_ms, 0),
+          role: "straggler_barrier",
+          window_ms: [Math.max(0, bStart - 30), Math.min(spanMs, bEnd + 50)],
+        });
+        ccEdges.push({
+          src: "cc_rc_0",
+          dst: "cc_bar_0",
+          kind: "collective",
+          wait_ms: finiteNum(worstPg.wait_ms, 0),
+          label: `collective wait w_p = ${fmtDurAdaptive(worstPg.wait_ms)}`,
+        });
+      }
+      // Append top CP downstream node
+      const topCpNode = [...nodes].sort((a, b) => finiteNum(b.cp_ms, 0) - finiteNum(a.cp_ms, 0))[0];
+      if (topCpNode) {
+        ccNodes.push({
+          id: "cc_cp_0",
+          raw_node_id: topCpNode.id,
+          rank: topCpNode.peak_rank != null ? topCpNode.peak_rank : 0,
+          op: topCpNode.top_raw_name || topCpNode.label,
+          label: topCpNode.label,
+          l1: topCpNode.l1,
+          kind: topCpNode.kind,
+          start_ms: Array.isArray(topCpNode.peak_window_ms) ? finiteNum(topCpNode.peak_window_ms[0], 0) : 0,
+          dur_ms: finiteNum(topCpNode.cp_ms, topCpNode.per_rank_ms),
+          delta_d_ms: 0,
+          delta_g_ms: 0,
+          evidence_ms: finiteNum(topCpNode.cp_ms, 0),
+          role: "propagated_cp",
+          window_ms: topCpNode.peak_window_ms || [0, spanMs],
+        });
+        ccEdges.push({
+          src: ccNodes[ccNodes.length - 2].id,
+          dst: "cc_cp_0",
+          kind: "stream_order",
+          wait_ms: 0,
+          label: "stream_order (CP)",
+        });
+      }
+    } else {
+      const cpNodes = nodes.filter((n) => n.is_on_cp).slice(0, 8);
+      const list = cpNodes.length ? cpNodes : nodes.slice(0, 6);
+      for (let i = 0; i < list.length; i++) {
+        const n = list[i];
+        ccNodes.push({
+          id: `cc_bb_${i}`,
+          raw_node_id: n.id,
+          rank: n.peak_rank != null ? n.peak_rank : 0,
+          op: n.top_raw_name || n.label,
+          label: n.label,
+          l1: n.l1,
+          kind: n.kind,
+          start_ms: Array.isArray(n.peak_window_ms) ? finiteNum(n.peak_window_ms[0], 0) : 0,
+          dur_ms: finiteNum(n.cp_ms || n.per_rank_ms, 0),
+          delta_d_ms: 0,
+          delta_g_ms: 0,
+          evidence_ms: finiteNum(n.cp_ms, 0),
+          role: n.kind === "comm" ? "straggler_barrier" : "propagated_cp",
+          window_ms: n.peak_window_ms || [0, spanMs],
+        });
+        if (i > 0) {
+          ccEdges.push({
+            src: `cc_bb_${i - 1}`,
+            dst: `cc_bb_${i}`,
+            kind: n.kind === "comm" ? "collective" : (n.kind === "dma" ? "sync" : "stream_order"),
+            wait_ms: 0,
+            label: n.kind === "comm" ? "collective" : "stream_order",
+          });
+        }
+      }
+    }
+
+    return {
+      schema: "mgraph_view.v1",
+      _synthesized: true,
+      stats: {
+        raw_op_nodes: finiteNum(s.op_nodes, 0),
+        raw_edges: finiteNum(s.edges, 0),
+        folded_nodes: nodes.length,
+        folded_edges: edges.length,
+        n_ranks: nRanks,
+        step_span_ms: spanMs,
+        critical_path_ms: cpTotalMs,
+        clock_alignment_mode: String((s.flags && s.flags.clock_alignment_mode) || ""),
+      },
+      phases,
+      nodes,
+      edges,
+      causal_chain: {
+        available: ccNodes.length > 0,
+        mode: ccMode,
+        note: ccNote,
+        nodes: ccNodes,
+        edges: ccEdges,
+      },
+    };
+  }
+
+  function resolveMGraphView(obs, diag, sw) {
+    const raw = obs && obs.mgraph_view;
+    if (raw && Array.isArray(raw.nodes) && raw.nodes.length > 0) {
+      return {
+        schema: raw.schema || "mgraph_view.v1",
+        _synthesized: false,
+        stats: raw.stats || {},
+        phases: Array.isArray(raw.phases) ? raw.phases : [],
+        nodes: raw.nodes,
+        edges: Array.isArray(raw.edges) ? raw.edges : [],
+        causal_chain: raw.causal_chain || { available: false, mode: "critical_path_backbone", note: "", nodes: [], edges: [] },
+      };
+    }
+    return synthesizeMGraphView(obs, diag, sw);
+  }
+
+  function detectUrlGraphMode() {
+    try {
+      if (typeof window === "undefined" || !window.location) return false;
+      const hash = String(window.location.hash || "");
+      const qIdx = hash.indexOf("?");
+      if (qIdx >= 0) {
+        const qs = new URLSearchParams(hash.slice(qIdx + 1));
+        if (qs.get("mode") === "graph") return true;
+      }
+      const search = String(window.location.search || "");
+      if (search) {
+        const qs2 = new URLSearchParams(search.replace(/^\?/, ""));
+        if (qs2.get("mode") === "graph") return true;
+      }
+    } catch (_) {}
+    return false;
+  }
+
+  let MG_SVG_MARKER_SEQ = 0;
+
   function renderOverlapSwimlaneCard(obs, sourceInfo, registerCleanup, opts) {
     const sw = normalizeSwimlane(obs.overlap_swimlane);
     if (!sw) return null;
@@ -1203,7 +1831,18 @@
       (options.liveTimelineUrl || (typeof window !== "undefined" && window.location && /^https?:/.test(window.location.protocol)))
     );
 
-    let mode = (initialView && initialView.mode === "multi" && ranks.length > 1) ? "multi" : "single";
+    let mode = (initialView && initialView.mode === "graph") || ((!initialView || !initialView.mode) && detectUrlGraphMode())
+      ? "graph"
+      : ((initialView && initialView.mode === "multi" && ranks.length > 1) ? "multi" : "single");
+    let graphSubView = "dag"; // "dag" | "causal"
+    let graphOnlyCp = false;
+    let graphSelected = null; // { kind: "node"|"edge"|"cc_node", data: ... }
+    let graphWhatIfScale = 0.5;
+    let mgViewCache = null;
+    function getMgView() {
+      if (!mgViewCache) mgViewCache = resolveMGraphView(obs, options.diag || null, sw);
+      return mgViewCache;
+    }
     let curRank = (initialView && initialView.rank != null && ranks.includes(String(initialView.rank)))
       ? String(initialView.rank)
       : (sw.defaultRank || ranks[0]);
@@ -1251,10 +1890,11 @@
 
     const card = el("section", { class: "card" });
 
-    // Mode switch
+    // Mode switch: [ 单卡多流 | 多卡同步 | 因果图 MGraph ]
     const btnSingle = el("button", { class: mode === "single" ? "active" : "", text: "单卡多流 (NVTX/CUDA/NCCL/DMA)" });
     const btnMulti = el("button", { class: mode === "multi" ? "active" : "", text: `多卡同步 (${ranks.length} Ranks + Rendezvous)` });
-    const modeTabs = el("div", { class: "mg-seg-tabs" }, ranks.length > 1 ? [btnSingle, btnMulti] : [btnSingle]);
+    const btnGraph = el("button", { class: mode === "graph" ? "active" : "", text: "因果图 MGraph", title: "折叠执行流 DAG 与 Alg.3 关键路径/慢卡因果链" });
+    const modeTabs = el("div", { class: "mg-seg-tabs" }, ranks.length > 1 ? [btnSingle, btnMulti, btnGraph] : [btnSingle, btnGraph]);
 
     const rankSel = el("select");
     for (const r of ranks) {
@@ -1289,16 +1929,23 @@
     }
 
     btnCopyLink.addEventListener("click", () => {
-      const url = buildDeepLinkUrl(expId, liveTarget, {
-        lo: viewLo,
-        hi: viewHi,
-        rank: mode === "single" ? curRank : undefined,
-        mode,
-        spot: lockedCat || undefined,
-      });
-      copyToClipboard(url, btnCopyLink, onToast, "已复制泳道深链接");
+      const url = buildDeepLinkUrl(expId, liveTarget, mode === "graph"
+        ? { mode: "graph" }
+        : {
+            lo: viewLo,
+            hi: viewHi,
+            rank: mode === "single" ? curRank : undefined,
+            mode,
+            spot: lockedCat || undefined,
+          });
+      copyToClipboard(url, btnCopyLink, onToast, mode === "graph" ? "已复制 MGraph 视图深链接" : "已复制泳道深链接");
     });
     btnCopyProbe.addEventListener("click", () => {
+      if (mode === "graph" && graphSelected) {
+        const cmd = buildGraphSelectionProbe(graphSelected);
+        copyToClipboard(cmd, btnCopyProbe, onToast, "已复制选中节点/边 RSI Probe 命令");
+        return;
+      }
       const cmd = buildRsiProbeCmd(probeTarget, {
         lo: viewLo,
         hi: viewHi,
@@ -1308,16 +1955,17 @@
       copyToClipboard(cmd, btnCopyProbe, onToast, "已复制 Agent-RSI Probe 命令");
     });
 
+    const headHint = el("span", {
+      class: "hint",
+      html: "<kbd>拖拽</kbd>标尺测距 · <kbd>Alt+拖</kbd>直接放大 · <kbd>Shift+拖</kbd>/<kbd>←→</kbd>平移 · <kbd>点击块</kbd>检视明细 · <kbd>滚轮</kbd>/<kbd>±</kbd>缩放 · <kbd>Esc</kbd>清除",
+    });
     const headChildren = [
       el("h2", null, [
         el("span", { class: "mg-nsight-tag" }, [el("i"), "NSIGHT"]),
-        "多流计算 · 通信 · Rendezvous 并发时间线",
+        "多流计算 · 通信 · MGraph 因果时间线",
       ]),
       el("span", { class: "grow" }),
-      el("span", {
-        class: "hint",
-        html: "<kbd>拖拽</kbd>标尺测距 · <kbd>Alt+拖</kbd>直接放大 · <kbd>Shift+拖</kbd>/<kbd>←→</kbd>平移 · <kbd>点击块</kbd>检视明细 · <kbd>滚轮</kbd>/<kbd>±</kbd>缩放 · <kbd>Esc</kbd>清除",
-      }),
+      headHint,
     ];
     if (options.exportTraceUrl) {
       headChildren.push(
@@ -1526,6 +2174,1345 @@
     // Pinned Nsight Event Inspector Strip (below canvas)
     const inspectorStrip = el("div", { class: "mg-inspector empty" + (nsDark ? "" : " light") });
     card.appendChild(inspectorStrip);
+
+    // ── MGraph Folded Execution DAG & Alg.3 Causal Chain Container (3rd Mode Tab) ──
+    const btnSubDag = el("button", { class: "active", text: "执行流 DAG (折叠架构)" });
+    const btnSubCausal = el("button", { text: "关键路径 & 慢卡因果链 (Alg.3)" });
+    const graphSubTabs = el("div", { class: "mg-graph-subtabs" }, [btnSubDag, btnSubCausal]);
+    const cpOnlyChk = el("input", { type: "checkbox" });
+    const cpOnlyLbl = el("label", { class: "mg-graph-cpchk", title: "将非关键路径节点与边淡化至 22% 透明度" }, [cpOnlyChk, "仅高亮关键路径 P"]);
+    const graphSummarySpan = el("span", { class: "mg-graph-summary" });
+    const graphBar = el("div", { class: "mg-graph-bar" }, [
+      graphSubTabs,
+      cpOnlyLbl,
+      el("span", { class: "grow" }),
+      graphSummarySpan,
+    ]);
+    const graphNoteBar = el("div", { class: "mg-cc-note", hidden: "" });
+    const graphSvgHost = el("div", { class: "mg-graph-svg-host" });
+    const graphLegend = el("div", { class: "mg-graph-leg" });
+    const graphSurface = el("div", { class: "mg-graph-wrap" + (nsDark ? "" : " mg-nsight-light") }, [
+      graphBar,
+      graphNoteBar,
+      graphSvgHost,
+      graphLegend,
+    ]);
+    const graphInspector = el("div", { class: "mg-inspector mg-graph-insp empty" + (nsDark ? "" : " light") });
+    const graphWrap = el("div", { class: "mg-graph-container", hidden: "" }, [graphSurface, graphInspector]);
+    card.appendChild(graphWrap);
+
+    function graphSelectionWindow(sel) {
+      const mg = getMgView();
+      const sMs = Math.max(spanMs, finiteNum(mg.stats && mg.stats.step_span_ms, spanMs));
+      if (!sel || !sel.data) return [fw.lo_ms, fw.hi_ms];
+      if (sel.kind === "node") {
+        const w = validWindowPair(sel.data.peak_window_ms, sMs);
+        if (w) return w;
+        const ph = (mg.phases || []).find((p) => p.key === sel.data.phase);
+        if (ph && isFinite(Number(ph.start_ms)) && isFinite(Number(ph.end_ms)) && Number(ph.end_ms) > Number(ph.start_ms)) {
+          return [Number(ph.start_ms), Number(ph.end_ms)];
+        }
+      } else if (sel.kind === "edge") {
+        const w = validWindowPair(sel.data.worst_window_ms, sMs);
+        if (w) return w;
+        const dstNode = (mg.nodes || []).find((n) => n.id === sel.data.dst);
+        const w2 = dstNode && validWindowPair(dstNode.peak_window_ms, sMs);
+        if (w2) return w2;
+      } else if (sel.kind === "cc_node") {
+        const w = validWindowPair(sel.data.window_ms, sMs);
+        if (w) return w;
+        if (sel.data.start_ms != null && isFinite(Number(sel.data.start_ms))) {
+          const st = Number(sel.data.start_ms);
+          const dur = Math.max(5, finiteNum(sel.data.dur_ms, 10));
+          return [Math.max(0, st - 30), Math.min(sMs, st + dur + 60)];
+        }
+      }
+      return [fw.lo_ms, fw.hi_ms];
+    }
+
+    function buildGraphSelectionProbe(sel) {
+      const win = graphSelectionWindow(sel);
+      const d = (sel && sel.data) || {};
+      let rankVal = undefined;
+      let laneVal = "";
+      let opVal = "";
+      if (sel.kind === "node") {
+        if (d.peak_rank != null) rankVal = d.peak_rank;
+        laneVal = d.kind === "comm" ? "comm" : (d.kind === "dma" ? "dma" : "compute");
+        opVal = d.op_regex || d.top_raw_name || d.label || "";
+      } else if (sel.kind === "edge") {
+        if (d.straggler_rank != null) rankVal = d.straggler_rank;
+        laneVal = d.kind === "collective" ? "comm" : (d.kind === "sync_dma" ? "dma" : "");
+        opVal = d.pg || d.label || "";
+      } else if (sel.kind === "cc_node") {
+        if (d.rank != null) rankVal = d.rank;
+        laneVal = d.kind === "comm" ? "comm" : (d.kind === "dma" ? "dma" : "compute");
+        opVal = d.op || d.label || "";
+      }
+      return buildRsiProbeCmd(probeTarget, {
+        lo: win[0],
+        hi: win[1],
+        rank: rankVal,
+        lane: laneVal,
+        op: opVal,
+      });
+    }
+
+    function jumpFromGraphSelection(sel) {
+      if (!sel || !sel.data || !card._swimApi) return;
+      const d = sel.data;
+      const win = graphSelectionWindow(sel);
+      const rawDur = Math.max(0, win[1] - win[0]);
+      const pad = rawDur < 20 ? 35 : Math.min(120, rawDur * 0.15);
+      const jumpLo = Math.max(0, win[0] - pad);
+      const jumpHi = Math.min(spanMs, win[1] + pad);
+      let targetMode = "single";
+      let targetRank = curRank;
+      let spotlight = null;
+
+      if (sel.kind === "edge") {
+        if (d.kind === "collective") {
+          targetMode = ranks.length > 1 ? "multi" : "single";
+          spotlight = "comm_wait";
+        } else if (d.kind === "sync_dma") {
+          targetMode = "single";
+          spotlight = "dma";
+        }
+        if (d.straggler_rank != null && ranks.includes(String(d.straggler_rank))) targetRank = String(d.straggler_rank);
+      } else if (sel.kind === "node") {
+        if ((d.is_root_cause || d.kind === "comm") && ranks.length > 1) targetMode = "multi";
+        else targetMode = "single";
+        if (d.peak_rank != null && ranks.includes(String(d.peak_rank))) targetRank = String(d.peak_rank);
+        if (d.kind === "comm") spotlight = "comm_body";
+        else if (d.kind === "dma") spotlight = "dma";
+        else if (d.l1) spotlight = l1KeyFromLegacy(d.l1);
+      } else if (sel.kind === "cc_node") {
+        if ((d.role === "root_cause" || d.role === "straggler_barrier") && ranks.length > 1) targetMode = "multi";
+        else targetMode = "single";
+        if (d.rank != null && ranks.includes(String(d.rank))) targetRank = String(d.rank);
+        if (d.role === "straggler_barrier" || d.kind === "comm") spotlight = "comm_wait";
+        else if (d.l1 || d.kind) spotlight = l1KeyFromLegacy(d.l1 || d.kind);
+      }
+      card._swimApi.jumpTo(jumpLo, jumpHi, {
+        mode: targetMode,
+        rank: targetRank,
+        spotlight,
+        caliperLo: rawDur >= 0.5 && rawDur <= spanMs * 0.4 ? win[0] : null,
+        caliperHi: rawDur >= 0.5 && rawDur <= spanMs * 0.4 ? win[1] : null,
+      });
+    }
+
+    function renderGraphInspector() {
+      const mg = getMgView();
+      const p = nsightPalette(nsDark);
+      const stepMs = Math.max(finiteNum(mg.stats && mg.stats.step_span_ms, spanMs), 1e-6);
+      graphInspector.className = "mg-inspector mg-graph-insp" + (graphSelected ? "" : " empty") + (nsDark ? "" : " light");
+      graphInspector.innerHTML = "";
+
+      if (!graphSelected || !graphSelected.data) {
+        const nodes = mg.nodes || [];
+        const topRc = nodes.find((n) => n.is_root_cause) || null;
+        const topCp = [...nodes].sort((a, b) => finiteNum(b.cp_ms, 0) - finiteNum(a.cp_ms, 0))[0] || null;
+        const promptRow = el("div", { style: "display:flex;flex-wrap:wrap;align-items:center;gap:6px 10px" }, [
+          el("span", { text: "点击上方 DAG 节点或 Collective/Sync 边：检视明细 · 实时 What-If 加速推演 · 跳转泳道精查 · 复制 RSI Probe" }),
+        ]);
+        if (topCp) {
+          const qb = el("button", { class: "mg-graph-quick-btn", text: `快选 Top CP: ${truncateSvgText(topCp.label, 22)}` });
+          qb.addEventListener("click", () => {
+            graphSelected = { kind: "node", data: topCp };
+            renderGraphView();
+          });
+          promptRow.appendChild(qb);
+        }
+        if (topRc && (!topCp || topRc.id !== topCp.id)) {
+          const qbRc = el("button", { class: "mg-graph-quick-btn", text: `快选 Root Cause: ${truncateSvgText(topRc.label, 20)}` });
+          qbRc.addEventListener("click", () => {
+            graphSelected = { kind: "node", data: topRc };
+            renderGraphView();
+          });
+          promptRow.appendChild(qbRc);
+        }
+        graphInspector.appendChild(promptRow);
+        return;
+      }
+
+      const sel = graphSelected;
+      const d = sel.data;
+      let badgeTxt = "";
+      let badgeBg = p.nvGreen;
+      let badgeFg = "#0c0d0f";
+      let titleTxt = "";
+      let effectiveCpMs = 0;
+      const metrics = [];
+
+      if (sel.kind === "node") {
+        const l1k = l1KeyFromLegacy(d.l1 || d.kind);
+        badgeTxt = d.is_root_cause ? "ROOT CAUSE" : ((L1_PALETTE[l1k] && L1_PALETTE[l1k].en) || String(d.kind || "NODE").toUpperCase());
+        badgeBg = d.is_root_cause ? p.commBody : l1Color(l1k, nsDark);
+        badgeFg = d.is_root_cause ? "#ffffff" : l1LabelInk(l1k, nsDark);
+        titleTxt = d.top_raw_name && d.top_raw_name !== d.label ? `${d.label}  ·  ${d.top_raw_name}` : String(d.label || d.id);
+        effectiveCpMs = Math.max(0, finiteNum(d.cp_ms, 0));
+        metrics.push(["Phase", MG_PHASE_LABELS[d.phase] || d.phase || "—"]);
+        metrics.push(["ms/rk", fmtDurAdaptive(d.per_rank_ms)]);
+        metrics.push(["CP ms", fmtDurAdaptive(d.cp_ms)]);
+        metrics.push(["CP%", `${fmtNum(d.cp_share_pct, 1)}%`]);
+        metrics.push(["Step%", `${fmtNum(d.pct_of_step, 1)}%`]);
+        metrics.push(["Calls/rk", Math.round(finiteNum(d.calls_per_rank, 0)).toLocaleString()]);
+        metrics.push(["Skew", `${fmtNum(finiteNum(d.skew, 1), 2)}×`]);
+        if (d.pg) metrics.push(["PG", String(d.pg)]);
+        if (d.is_root_cause && finiteNum(d.root_evidence_ms, 0) > 0) {
+          metrics.push(["Root Evid", `+${fmtDurAdaptive(d.root_evidence_ms)}`]);
+        }
+        if (d.peak_rank != null) metrics.push(["Peak Rank", `Rank ${d.peak_rank}`]);
+      } else if (sel.kind === "edge") {
+        const isColl = d.kind === "collective";
+        badgeTxt = isColl ? `COLLECTIVE · ${shortPgLabel(d.pg)}` : (d.kind === "sync_dma" ? "SYNC / DMA" : "STREAM ORDER");
+        badgeBg = isColl ? p.commBody : (d.kind === "sync_dma" ? p.barrierCol : p.nvGreen);
+        badgeFg = isColl ? "#ffffff" : "#0c0d0f";
+        const srcNode = (mg.nodes || []).find((n) => n.id === d.src);
+        const dstNode = (mg.nodes || []).find((n) => n.id === d.dst);
+        titleTxt = `${srcNode ? srcNode.label : d.src}  →  ${dstNode ? dstNode.label : d.dst}`;
+        effectiveCpMs = d.on_cp ? Math.max(0, finiteNum(d.exposed_ms || d.blocked_ms || d.wait_ms || d.body_ms, 0)) : 0;
+        if (d.pg) metrics.push(["PG", String(d.pg)]);
+        if (isColl || finiteNum(d.wait_ms, 0) > 0 || finiteNum(d.body_ms, 0) > 0) {
+          metrics.push(["PG Wait w_p", fmtDurAdaptive(d.wait_ms)]);
+          metrics.push(["Body c_p", fmtDurAdaptive(d.body_ms)]);
+          metrics.push(["Exposed", fmtDurAdaptive(d.exposed_ms)]);
+        }
+        if (finiteNum(d.blocked_ms, 0) > 0) metrics.push(["Blocked", fmtDurAdaptive(d.blocked_ms)]);
+        if (d.straggler_rank != null) metrics.push(["Straggler", `Rank ${d.straggler_rank}`]);
+        metrics.push(["Count", Math.round(finiteNum(d.count, 0)).toLocaleString()]);
+        metrics.push(["On CP", d.on_cp ? "Yes (P)" : "No"]);
+      } else if (sel.kind === "cc_node") {
+        const isRc = d.role === "root_cause";
+        const isBar = d.role === "straggler_barrier";
+        badgeTxt = isRc ? "ROOT CAUSE" : (isBar ? "STRAGGLER BARRIER" : "CRITICAL PATH");
+        badgeBg = isRc ? p.commBody : (isBar ? p.barrierCol : p.nvGreen);
+        badgeFg = isRc ? "#ffffff" : "#0c0d0f";
+        titleTxt = d.op && d.op !== d.label ? `${d.label}  ·  ${d.op}` : String(d.label || d.op || d.id);
+        effectiveCpMs = Math.max(0, finiteNum(d.evidence_ms, finiteNum(d.dur_ms, 0)));
+        if (d.rank != null) metrics.push(["Rank", `Rank ${d.rank}`]);
+        if (d.start_ms != null) metrics.push(["Start", `${fmtNum(d.start_ms, 2)} ms`]);
+        metrics.push(["Dur", fmtDurAdaptive(d.dur_ms)]);
+        if (finiteNum(d.delta_d_ms, 0) !== 0) metrics.push(["+Δd", fmtSigned(d.delta_d_ms, " ms", 2)]);
+        if (finiteNum(d.delta_g_ms, 0) !== 0) metrics.push(["+Δg", fmtSigned(d.delta_g_ms, " ms", 2)]);
+        if (finiteNum(d.evidence_ms, 0) > 0) metrics.push(["Evidence", fmtDurAdaptive(d.evidence_ms)]);
+      }
+
+      const btnJump = el("button", { class: "mg-caliper-btn", text: "跳转泳道精查 ↗", title: "切回泳道并定位至峰值/最慢窗口，自动高亮所属 L1 类别" });
+      btnJump.addEventListener("click", () => jumpFromGraphSelection(sel));
+      const btnProbe = el("button", { class: "mg-copy-btn", text: "复制 RSI Probe", title: "复制该节点/边的 profiler_rsi query 探针命令" });
+      btnProbe.addEventListener("click", () => {
+        copyToClipboard(buildGraphSelectionProbe(sel), btnProbe, onToast, "已复制节点/边 RSI Probe 命令");
+      });
+      const btnClr = el("button", { class: "mg-caliper-clr", text: "×", title: "清除选中" });
+      btnClr.addEventListener("click", () => {
+        graphSelected = null;
+        renderGraphView();
+      });
+
+      const headRow = el("div", { class: "mg-insp-head" }, [
+        el("span", { class: "mg-insp-badge", style: `background:${badgeBg};color:${badgeFg}`, text: badgeTxt }),
+        el("span", { class: "mg-insp-sym", title: titleTxt, text: titleTxt }),
+        btnJump,
+        btnProbe,
+        btnClr,
+      ]);
+      graphInspector.appendChild(headRow);
+
+      const gridRow = el("div", { class: "mg-insp-grid" });
+      for (const [k, v] of metrics) {
+        gridRow.appendChild(el("span", null, [`${k}: `, el("b", { text: String(v) })]));
+      }
+      graphInspector.appendChild(gridRow);
+
+      // Live Graph What-If Speedup Slider (0.2x - 1.0x, step 0.05x)
+      const slider = el("input", {
+        type: "range",
+        class: "mg-whatif-slider",
+        min: "0.2",
+        max: "1.0",
+        step: "0.05",
+        value: String(graphWhatIfScale),
+        "aria-label": "What-If speedup scale slider",
+      });
+      slider.value = String(graphWhatIfScale);
+      const scaleReadout = el("span", { class: "mg-insp-chip" });
+      const impactReadout = el("span");
+
+      function updateWhatIfReadout() {
+        const sc = Math.max(0.2, Math.min(1.0, finiteNum(slider.value, 0.5)));
+        graphWhatIfScale = sc;
+        const spd = 1 / sc;
+        scaleReadout.textContent = `耗时缩放 ${sc.toFixed(2)}× (${spd.toFixed(2)}× 加速)`;
+        if (effectiveCpMs <= 0.001) {
+          impactReadout.className = "mg-whatif-warn";
+          impactReadout.textContent = "⚠ 非关键路径节点：单独加速不缩短整步 (CP = 0.0 ms · Δstep = 0.0 ms)";
+        } else {
+          const savedMs = (1 - sc) * effectiveCpMs;
+          const relPct = (100 * savedMs) / stepMs;
+          impactReadout.className = "mg-whatif-gain";
+          impactReadout.textContent = `关键路径上界收益: Δstep ≈ -${savedMs.toFixed(1)} ms (-${relPct.toFixed(2)}% of ${fmtDurAdaptive(stepMs)})`;
+        }
+      }
+      slider.addEventListener("input", updateWhatIfReadout);
+      updateWhatIfReadout();
+
+      const wiRow = el("div", { class: "mg-whatif-bar" }, [
+        el("span", { style: "font-weight:600", text: "What-If 加速推演" }),
+        slider,
+        scaleReadout,
+        impactReadout,
+      ]);
+      graphInspector.appendChild(wiRow);
+    }
+
+    function renderDagSvg(mg, p, tk) {
+      const markerPrefix = `mgm${++MG_SVG_MARKER_SEQ}`;
+      const nodes = Array.isArray(mg.nodes) ? mg.nodes : [];
+      const edges = Array.isArray(mg.edges) ? mg.edges : [];
+      let phases = Array.isArray(mg.phases) && mg.phases.length ? mg.phases.slice() : [];
+      const knownPh = new Set(phases.map((ph) => ph.key));
+      for (const n of nodes) {
+        const pk = n.phase || "step";
+        if (!knownPh.has(pk)) {
+          knownPh.add(pk);
+          phases.push({ key: pk, label: MG_PHASE_LABELS[pk] || pk, dur_ms: 0, pct_of_step: 0, on_cp_ms: 0 });
+        }
+      }
+      if (!phases.length) {
+        phases = [{ key: "step", label: "Step", dur_ms: spanMs, pct_of_step: 100, on_cp_ms: 0 }];
+      }
+
+      const PAD_X = 16;
+      const PAD_TOP = 12;
+      const PHASE_HDR_H = 38;
+      const PHASE_PAD_X = 14;
+      const PHASE_GAP = 18;
+      const NODE_W = 196;
+      const NODE_H = 68;
+      const SUBCOL_GAP = 40;
+      const ROW_GAP = 16;
+      const BODY_TOP = PAD_TOP + PHASE_HDR_H + 12;
+
+      const phaseLayouts = [];
+      const nodePos = {};
+      let curX = PAD_X;
+      let maxColH = NODE_H;
+
+      for (let pi = 0; pi < phases.length; pi++) {
+        const ph = phases[pi];
+        const phNodes = nodes
+          .filter((n) => (n.phase || "step") === ph.key)
+          .sort((a, b) =>
+            (finiteNum(a.col_order, 0) - finiteNum(b.col_order, 0)) ||
+            (finiteNum(b.cp_ms, 0) - finiteNum(a.cp_ms, 0)) ||
+            (finiteNum(b.per_rank_ms, 0) - finiteNum(a.per_rank_ms, 0)) ||
+            String(a.id).localeCompare(String(b.id))
+          );
+
+        // Group into deterministic sub-columns by col_order (bounded to <= 3 sub-cols per phase)
+        const subCols = [];
+        if (phNodes.length) {
+          const buckets = new Map();
+          for (const n of phNodes) {
+            const key = Math.round(finiteNum(n.col_order, 0) * 1000);
+            if (!buckets.has(key)) buckets.set(key, []);
+            buckets.get(key).push(n);
+          }
+          const maxBucketLen = Math.max(...Array.from(buckets.values()).map((a) => a.length));
+          if (buckets.size <= 3 && maxBucketLen <= 5) {
+            for (const list of buckets.values()) subCols.push(list);
+          } else {
+            const nSub = Math.max(1, Math.min(3, Math.ceil(phNodes.length / 4)));
+            for (let s = 0; s < nSub; s++) subCols.push([]);
+            for (let i = 0; i < phNodes.length; i++) {
+              const sIdx = Math.min(nSub - 1, Math.floor((i * nSub) / phNodes.length));
+              subCols[sIdx].push(phNodes[i]);
+            }
+          }
+        } else {
+          subCols.push([]);
+        }
+
+        const nSub = Math.max(1, subCols.length);
+        const colW = PHASE_PAD_X * 2 + nSub * NODE_W + Math.max(0, nSub - 1) * SUBCOL_GAP;
+        let maxRows = 1;
+        for (let si = 0; si < subCols.length; si++) {
+          const list = subCols[si];
+          maxRows = Math.max(maxRows, list.length);
+          const sx = curX + PHASE_PAD_X + si * (NODE_W + SUBCOL_GAP);
+          for (let ri = 0; ri < list.length; ri++) {
+            const n = list[ri];
+            const sy = BODY_TOP + ri * (NODE_H + ROW_GAP);
+            nodePos[n.id] = {
+              node: n,
+              x: sx,
+              y: sy,
+              w: NODE_W,
+              h: NODE_H,
+              cx: sx + NODE_W / 2,
+              cy: sy + NODE_H / 2,
+              phaseIdx: pi,
+              subColIdx: si,
+              rowIdx: ri,
+            };
+          }
+        }
+        const colBodyH = maxRows * NODE_H + Math.max(0, maxRows - 1) * ROW_GAP;
+        if (colBodyH > maxColH) maxColH = colBodyH;
+        phaseLayouts.push({ phase: ph, x: curX, w: colW, nodeCount: phNodes.length });
+        curX += colW + PHASE_GAP;
+      }
+
+      const bodyBot = BODY_TOP + maxColH;
+
+      // Classify edges into forward, same-col, and back edges
+      const validEdges = [];
+      let backCount = 0;
+      for (let i = 0; i < edges.length; i++) {
+        const e = edges[i];
+        const sp = nodePos[e.src];
+        const dp = nodePos[e.dst];
+        if (!sp || !dp || e.src === e.dst) continue;
+        const isBack = Boolean(e.is_back_edge) || dp.x < sp.x || (dp.x === sp.x && dp.y < sp.y);
+        const backIdx = isBack ? backCount++ : -1;
+        validEdges.push({ edge: e, sp, dp, isBack, backIdx, idx: i });
+      }
+
+      const svgW = Math.max(760, curX - PHASE_GAP + PAD_X);
+      const svgH = Math.max(250, bodyBot + (backCount > 0 ? 36 + backCount * 16 : 22));
+
+      const svg = svgEl("svg", {
+        class: "mg-dag-svg",
+        viewBox: `0 0 ${svgW} ${svgH}`,
+        width: svgW,
+        height: svgH,
+        role: "img",
+        "aria-label": "MGraph Folded Execution Flow DAG",
+      });
+
+      // Marker defs
+      const defs = svgEl("defs");
+      function addMarker(id, fill) {
+        const mk = svgEl("marker", {
+          id,
+          viewBox: "0 0 10 10",
+          refX: "8.5",
+          refY: "5",
+          markerWidth: "6",
+          markerHeight: "6",
+          orient: "auto-start-reverse",
+        }, [svgEl("path", { d: "M 0 1.2 L 9 5 L 0 8.8 z", fill })]);
+        defs.appendChild(mk);
+      }
+      addMarker(`${markerPrefix}-neu`, p.treeLine);
+      addMarker(`${markerPrefix}-cp`, p.nvGreen);
+      addMarker(`${markerPrefix}-coll`, p.commBody);
+      addMarker(`${markerPrefix}-wait`, p.commWait);
+      addMarker(`${markerPrefix}-sync`, p.barrierCol);
+      addMarker(`${markerPrefix}-back`, p.ink3);
+      svg.appendChild(defs);
+
+      // Background
+      svg.appendChild(svgEl("rect", { x: 0, y: 0, width: svgW, height: svgH, fill: p.bg }));
+
+      // Phase columns & headers
+      const gPhases = svgEl("g", { class: "mg-dag-phases" });
+      for (let i = 0; i < phaseLayouts.length; i++) {
+        const pl = phaseLayouts[i];
+        const ph = pl.phase;
+        gPhases.appendChild(svgEl("rect", {
+          x: pl.x,
+          y: PAD_TOP,
+          width: pl.w,
+          height: bodyBot - PAD_TOP + 10,
+          rx: 2,
+          fill: i % 2 === 0 ? p.laneBgA : p.laneBgB,
+          stroke: p.border,
+          "stroke-width": 1,
+        }));
+        gPhases.appendChild(svgEl("rect", {
+          x: pl.x,
+          y: PAD_TOP,
+          width: pl.w,
+          height: PHASE_HDR_H,
+          rx: 2,
+          fill: p.gutterBg,
+        }));
+        gPhases.appendChild(svgEl("line", {
+          x1: pl.x,
+          y1: PAD_TOP + PHASE_HDR_H,
+          x2: pl.x + pl.w,
+          y2: PAD_TOP + PHASE_HDR_H,
+          stroke: p.border,
+          "stroke-width": 1,
+        }));
+        const durTxt = finiteNum(ph.dur_ms, 0) > 0 ? `${fmtDurAdaptive(ph.dur_ms)} · ${fmtNum(ph.pct_of_step, 1)}%` : `${pl.nodeCount} nodes`;
+        gPhases.appendChild(svgEl("text", {
+          x: pl.x + 10,
+          y: PAD_TOP + 16,
+          fill: p.ink,
+          "font-family": tk.sans,
+          "font-size": "11.5",
+          "font-weight": "700",
+          text: String(ph.label || MG_PHASE_LABELS[ph.key] || ph.key).toUpperCase(),
+        }));
+        gPhases.appendChild(svgEl("text", {
+          x: pl.x + 10,
+          y: PAD_TOP + 30,
+          fill: p.ink2,
+          "font-family": tk.mono,
+          "font-size": "10",
+          text: durTxt,
+        }));
+        if (i < phaseLayouts.length - 1) {
+          const sepX = pl.x + pl.w + PHASE_GAP / 2;
+          gPhases.appendChild(svgEl("line", {
+            x1: sepX,
+            y1: PAD_TOP + 4,
+            x2: sepX,
+            y2: bodyBot + 8,
+            stroke: p.grid,
+            "stroke-width": 1,
+            "stroke-dasharray": "3,4",
+          }));
+        }
+      }
+      svg.appendChild(gPhases);
+
+      // Track elements for hover highlighting
+      const nodeElems = new Map();
+      const edgeElems = [];
+
+      function clearHoverHighlight() {
+        svg.classList.remove("mg-dag-hover-active");
+        for (const elN of nodeElems.values()) elN.classList.remove("mg-dag-hi");
+        for (const itE of edgeElems) itE.g.classList.remove("mg-dag-hi");
+      }
+
+      function highlightNode(nodeId) {
+        svg.classList.add("mg-dag-hover-active");
+        for (const [id, elN] of nodeElems.entries()) {
+          elN.classList.toggle("mg-dag-hi", id === nodeId);
+        }
+        for (const itE of edgeElems) {
+          const hit = itE.src === nodeId || itE.dst === nodeId;
+          itE.g.classList.toggle("mg-dag-hi", hit);
+          if (hit) {
+            const otherId = itE.src === nodeId ? itE.dst : itE.src;
+            const otherEl = nodeElems.get(otherId);
+            if (otherEl) otherEl.classList.add("mg-dag-hi");
+          }
+        }
+      }
+
+      function highlightEdge(edgeRec) {
+        svg.classList.add("mg-dag-hover-active");
+        for (const [id, elN] of nodeElems.entries()) {
+          elN.classList.toggle("mg-dag-hi", id === edgeRec.src || id === edgeRec.dst);
+        }
+        for (const itE of edgeElems) {
+          itE.g.classList.toggle("mg-dag-hi", itE === edgeRec);
+        }
+      }
+
+      // Edges layer (below nodes so cards remain crisp; pills placed in top pill layer)
+      const gEdges = svgEl("g", { class: "mg-dag-edges" });
+      const gEdgePills = svgEl("g", { class: "mg-dag-pills" });
+      const placedPills = [];
+
+      // Port staggering per src/dst so fan-out edges fan gently
+      const outCounts = {}, inCounts = {};
+      for (const ve of validEdges) {
+        if (!ve.isBack && ve.dp.x > ve.sp.x) {
+          outCounts[ve.edge.src] = (outCounts[ve.edge.src] || 0) + 1;
+          inCounts[ve.edge.dst] = (inCounts[ve.edge.dst] || 0) + 1;
+        }
+      }
+      const outSeen = {}, inSeen = {};
+
+      for (const ve of validEdges) {
+        const { edge: e, sp, dp, isBack, backIdx } = ve;
+        const isColl = e.kind === "collective";
+        const isSync = e.kind === "sync_dma";
+        const waitMs = finiteNum(e.wait_ms, 0);
+        const bodyMs = finiteNum(e.body_ms, 0);
+        const isSelected = Boolean(graphSelected && graphSelected.kind === "edge" && graphSelected.data === e);
+        const dimmed = graphOnlyCp && !e.on_cp && !isSelected;
+
+        let stroke = e.on_cp ? p.nvGreen : p.treeLine;
+        let strokeW = e.on_cp ? 1.75 : 1.2;
+        let dash = null;
+        let marker = e.on_cp ? `url(#${markerPrefix}-cp)` : `url(#${markerPrefix}-neu)`;
+        let baseOp = dimmed ? 0.22 : (e.on_cp ? 0.92 : 0.65);
+
+        if (isColl) {
+          const waitDom = waitMs > bodyMs && waitMs > 0;
+          stroke = waitDom ? p.commWait : p.commBody;
+          strokeW = 2.2;
+          marker = `url(#${markerPrefix}-${waitDom ? "wait" : "coll"})`;
+          baseOp = dimmed ? 0.22 : 0.95;
+        } else if (isSync) {
+          stroke = p.barrierCol;
+          strokeW = 1.8;
+          dash = "5,3";
+          marker = `url(#${markerPrefix}-sync)`;
+          baseOp = dimmed ? 0.22 : 0.88;
+        }
+        if (isBack) {
+          dash = "4,3";
+          if (!isColl && !isSync) {
+            stroke = p.ink3;
+            strokeW = 1.15;
+            marker = `url(#${markerPrefix}-back)`;
+          }
+          baseOp = dimmed ? 0.16 : 0.55;
+        }
+        if (isSelected) {
+          stroke = p.nvGreen;
+          strokeW = Math.max(2.6, strokeW + 0.6);
+          marker = `url(#${markerPrefix}-cp)`;
+          baseOp = 1;
+        }
+
+        let dPath = "";
+        let midX = (sp.cx + dp.cx) / 2;
+        let midY = (sp.cy + dp.cy) / 2;
+
+        if (isBack) {
+          const trackY = bodyBot + 20 + backIdx * 16;
+          const x1 = sp.cx + 8;
+          const y1 = sp.y + sp.h;
+          const x2 = dp.cx - 8;
+          const y2 = dp.y + dp.h;
+          dPath = `M ${x1} ${y1} C ${x1} ${trackY}, ${x2} ${trackY}, ${x2} ${y2}`;
+          midX = (x1 + x2) / 2;
+          midY = trackY - 4;
+        } else if (dp.x === sp.x) {
+          // Same sub-column downward edge
+          if (dp.rowIdx - sp.rowIdx === 1) {
+            const x1 = sp.cx, y1 = sp.y + sp.h, x2 = dp.cx, y2 = dp.y;
+            dPath = `M ${x1} ${y1} L ${x2} ${y2}`;
+            midX = x1;
+            midY = (y1 + y2) / 2;
+          } else {
+            const x1 = sp.x + sp.w, y1 = sp.cy, x2 = dp.x + dp.w, y2 = dp.cy;
+            const bow = Math.min(34, 16 + (dp.rowIdx - sp.rowIdx) * 5);
+            dPath = `M ${x1} ${y1} C ${x1 + bow} ${y1}, ${x2 + bow} ${y2}, ${x2} ${y2}`;
+            midX = x1 + bow * 0.78;
+            midY = (y1 + y2) / 2;
+          }
+        } else {
+          const oi = outSeen[e.src] = (outSeen[e.src] || 0);
+          outSeen[e.src]++;
+          const ii = inSeen[e.dst] = (inSeen[e.dst] || 0);
+          inSeen[e.dst]++;
+          const oTot = outCounts[e.src] || 1;
+          const iTot = inCounts[e.dst] || 1;
+          const oOff = oTot > 1 ? ((oi / (oTot - 1)) - 0.5) * 20 : 0;
+          const iOff = iTot > 1 ? ((ii / (iTot - 1)) - 0.5) * 20 : 0;
+          const x1 = sp.x + sp.w;
+          const y1 = sp.cy + oOff;
+          const x2 = dp.x;
+          const y2 = dp.cy + iOff;
+          const dx = Math.max(28, (x2 - x1) * 0.44);
+          dPath = `M ${x1} ${y1} C ${x1 + dx} ${y1}, ${x2 - dx} ${y2}, ${x2} ${y2}`;
+          midX = (x1 + x2) / 2;
+          midY = (y1 + y2) / 2;
+        }
+
+        const gE = svgEl("g", {
+          class: "mg-dag-edge" + ((isColl || isSync) ? " mg-dag-edge-clickable" : ""),
+          opacity: String(baseOp),
+        });
+        const visPath = svgEl("path", {
+          d: dPath,
+          fill: "none",
+          stroke,
+          "stroke-width": strokeW,
+          "stroke-dasharray": dash,
+          "marker-end": marker,
+        });
+        const hitPath = svgEl("path", {
+          d: dPath,
+          fill: "none",
+          stroke: "transparent",
+          "stroke-width": "12",
+          style: "cursor:pointer",
+        });
+        gE.append(visPath, hitPath);
+        gEdges.appendChild(gE);
+
+        const edgeRec = { g: gE, src: e.src, dst: e.dst, edge: e };
+        edgeElems.push(edgeRec);
+
+        const edgeTipHtml = () => {
+          const hdr = isColl
+            ? `<b>Collective · ${esc(e.pg || shortPgLabel(e.pg))}</b>`
+            : (isSync ? `<b>Sync / DMA Edge</b>` : `<b>Stream Order Edge</b>`);
+          let lines = `${hdr}<br>${esc(sp.node.label)} → ${esc(dp.node.label)}`;
+          if (isColl) {
+            lines += `<br>Wait w_p: <b>${fmtDurAdaptive(waitMs)}</b> · Body c_p: <b>${fmtDurAdaptive(bodyMs)}</b> · Exposed: <b>${fmtDurAdaptive(e.exposed_ms)}</b>`;
+            if (e.straggler_rank != null) lines += `<br>Straggler: <b>Rank ${esc(e.straggler_rank)}</b>`;
+          } else if (isSync && finiteNum(e.blocked_ms, 0) > 0) {
+            lines += `<br>Blocked: <b>${fmtDurAdaptive(e.blocked_ms)}</b>`;
+          }
+          lines += `<br>Count: ${Math.round(finiteNum(e.count, 0)).toLocaleString()} · ${e.on_cp ? "<b style='color:#76b900'>On Critical Path P</b>" : "Off-CP"}${isBack ? " · back-edge" : ""}`;
+          return lines;
+        };
+
+        const bindEdgeInteractive = (targetEl) => {
+          bindTip(targetEl, edgeTipHtml);
+          targetEl.addEventListener("mouseenter", () => highlightEdge(edgeRec));
+          targetEl.addEventListener("mouseleave", clearHoverHighlight);
+          targetEl.addEventListener("click", (ev) => {
+            if (ev && ev.stopPropagation) ev.stopPropagation();
+            graphSelected = { kind: "edge", data: e };
+            renderGraphView();
+          });
+        };
+        bindEdgeInteractive(gE);
+
+        // Compact inline pill for collective & sync_dma edges
+        if (isColl || isSync) {
+          let pillTxt = String(e.label || "").trim();
+          if (!pillTxt) {
+            pillTxt = isColl
+              ? `${shortPgLabel(e.pg)} · w ${Math.round(waitMs)} / c ${Math.round(bodyMs)} ms`
+              : (finiteNum(e.blocked_ms, 0) > 0 ? `Sync/DMA · ${finiteNum(e.blocked_ms, 0).toFixed(1)} ms` : "Sync/DMA");
+          }
+          pillTxt = truncateSvgText(pillTxt, 28);
+          const pw = Math.max(66, Math.round(pillTxt.length * 5.8 + 12));
+          const ph = 17;
+          let py = midY;
+          for (let tries = 0; tries < 5; tries++) {
+            const collide = placedPills.some((pp) => Math.abs(pp.x - midX) < (pp.w + pw) * 0.48 && Math.abs(pp.y - py) < ph + 3);
+            if (!collide) break;
+            py += (tries % 2 === 0 ? 1 : -1) * (ph + 4) * Math.ceil((tries + 1) / 2);
+          }
+          py = Math.max(BODY_TOP - 8, Math.min(svgH - 12, py));
+          placedPills.push({ x: midX, y: py, w: pw });
+
+          const gPill = svgEl("g", {
+            class: "mg-dag-edge mg-dag-edge-clickable",
+            opacity: String(baseOp),
+          });
+          gPill.appendChild(svgEl("rect", {
+            x: midX - pw / 2,
+            y: py - ph / 2,
+            width: pw,
+            height: ph,
+            rx: 2,
+            fill: p.pillBg,
+            stroke: isSelected ? p.nvGreen : stroke,
+            "stroke-width": isSelected ? 1.6 : 1,
+          }));
+          gPill.appendChild(svgEl("text", {
+            x: midX,
+            y: py + 3.5,
+            "text-anchor": "middle",
+            fill: isColl ? (waitMs > bodyMs ? p.commWait : p.commBody) : p.barrierCol,
+            "font-family": tk.mono,
+            "font-size": "9.5",
+            "font-weight": "600",
+            text: pillTxt,
+          }));
+          gEdgePills.appendChild(gPill);
+          edgeElems.push({ g: gPill, src: e.src, dst: e.dst, edge: e });
+          bindEdgeInteractive(gPill);
+        }
+      }
+      svg.appendChild(gEdges);
+
+      // Nodes layer
+      const gNodes = svgEl("g", { class: "mg-dag-nodes" });
+      for (const n of nodes) {
+        const pos = nodePos[n.id];
+        if (!pos) continue;
+        const l1k = l1KeyFromLegacy(n.l1 || n.kind);
+        const accentCol = l1Color(l1k, nsDark);
+        const isSelected = Boolean(graphSelected && graphSelected.kind === "node" && graphSelected.data && graphSelected.data.id === n.id);
+        const dimmed = graphOnlyCp && !n.is_on_cp && !isSelected;
+
+        const gN = svgEl("g", {
+          class: "mg-dag-node",
+          "data-node-id": String(n.id),
+          opacity: dimmed ? "0.22" : "1",
+        });
+
+        // Outer selection halo
+        if (isSelected) {
+          gN.appendChild(svgEl("rect", {
+            x: pos.x - 2.5,
+            y: pos.y - 2.5,
+            width: pos.w + 5,
+            height: pos.h + 5,
+            rx: 3,
+            fill: "none",
+            stroke: p.nvGreen,
+            "stroke-width": 1.5,
+            opacity: "0.75",
+          }));
+        }
+
+        // Sharp 2px architectural node card
+        gN.appendChild(svgEl("rect", {
+          x: pos.x,
+          y: pos.y,
+          width: pos.w,
+          height: pos.h,
+          rx: 2,
+          ry: 2,
+          fill: nsDark ? "#131519" : "#ffffff",
+          stroke: isSelected ? p.nvGreen : (n.is_on_cp ? p.nvGreen : p.border),
+          "stroke-width": isSelected ? 2 : (n.is_on_cp ? 1.5 : 1),
+        }));
+
+        // 3px left L1 color accent bar
+        gN.appendChild(svgEl("rect", {
+          x: pos.x,
+          y: pos.y,
+          width: 3.5,
+          height: pos.h,
+          rx: 1,
+          fill: accentCol,
+        }));
+
+        // Subtle crimson badge if is_root_cause
+        let titleMaxChars = 24;
+        if (n.is_root_cause) {
+          titleMaxChars = 17;
+          const rcW = 36;
+          gN.appendChild(svgEl("rect", {
+            x: pos.x + pos.w - rcW - 6,
+            y: pos.y + 6,
+            width: rcW,
+            height: 14,
+            rx: 2,
+            fill: hexToRgba(p.commBody, nsDark ? 0.24 : 0.14),
+            stroke: p.commBody,
+            "stroke-width": 0.9,
+          }));
+          gN.appendChild(svgEl("text", {
+            x: pos.x + pos.w - rcW / 2 - 6,
+            y: pos.y + 16,
+            "text-anchor": "middle",
+            fill: p.commBody,
+            "font-family": tk.mono,
+            "font-size": "8.5",
+            "font-weight": "700",
+            text: "ROOT",
+          }));
+        } else if (n.kind === "comm" || n.kind === "dma" || n.kind === "sync") {
+          titleMaxChars = 18;
+          const tagTxt = n.kind === "comm" ? shortPgLabel(n.pg || "COMM") : n.kind.toUpperCase();
+          const tagW = Math.max(30, Math.min(48, tagTxt.length * 6 + 8));
+          gN.appendChild(svgEl("rect", {
+            x: pos.x + pos.w - tagW - 6,
+            y: pos.y + 6,
+            width: tagW,
+            height: 14,
+            rx: 2,
+            fill: p.pillBg,
+            stroke: p.pillBd,
+            "stroke-width": 0.8,
+          }));
+          gN.appendChild(svgEl("text", {
+            x: pos.x + pos.w - tagW / 2 - 6,
+            y: pos.y + 16,
+            "text-anchor": "middle",
+            fill: p.ink2,
+            "font-family": tk.mono,
+            "font-size": "8.5",
+            "font-weight": "600",
+            text: truncateSvgText(tagTxt, 7),
+          }));
+        }
+
+        // Title
+        gN.appendChild(svgEl("text", {
+          x: pos.x + 10,
+          y: pos.y + 18,
+          fill: p.ink,
+          "font-family": tk.sans,
+          "font-size": "11.5",
+          "font-weight": "600",
+          text: truncateSvgText(n.label || n.id, titleMaxChars),
+        }));
+
+        // Secondary mono subtitle (L1 + calls/rk)
+        const callsRk = Math.round(finiteNum(n.calls_per_rank, 0));
+        const subLine = `${(L1_PALETTE[l1k] && L1_PALETTE[l1k].en) || l1k}${callsRk > 0 ? ` · ${callsRk.toLocaleString()}/rk` : ""}`;
+        gN.appendChild(svgEl("text", {
+          x: pos.x + 10,
+          y: pos.y + 34,
+          fill: p.ink3,
+          "font-family": tk.mono,
+          "font-size": "9.5",
+          text: truncateSvgText(subLine, 26),
+        }));
+
+        // Bottom metric strip: ms/rk | CP% | skew badge
+        const msTxt = `${fmtDurAdaptive(n.per_rank_ms)}/rk`;
+        gN.appendChild(svgEl("text", {
+          x: pos.x + 10,
+          y: pos.y + 55,
+          fill: p.ink,
+          "font-family": tk.mono,
+          "font-size": "10.5",
+          "font-weight": "600",
+          text: msTxt,
+        }));
+
+        const cpShare = finiteNum(n.cp_share_pct, 0);
+        const cpTxt = n.is_on_cp ? `CP ${cpShare.toFixed(1)}%` : "off-CP";
+        gN.appendChild(svgEl("text", {
+          x: pos.x + 96,
+          y: pos.y + 55,
+          fill: n.is_on_cp ? p.nvGreen : p.ink3,
+          "font-family": tk.mono,
+          "font-size": "10",
+          "font-weight": n.is_on_cp ? "700" : "500",
+          text: cpTxt,
+        }));
+
+        const sk = finiteNum(n.skew, 1);
+        const skewHot = sk > 1.15;
+        gN.appendChild(svgEl("text", {
+          x: pos.x + pos.w - 8,
+          y: pos.y + 55,
+          "text-anchor": "end",
+          fill: skewHot ? p.barrierCol : p.ink3,
+          "font-family": tk.mono,
+          "font-size": "9.5",
+          "font-weight": skewHot ? "700" : "500",
+          text: `${sk.toFixed(2)}×`,
+        }));
+
+        bindTip(gN, () => {
+          let html = `<b>${esc(n.label || n.id)}</b> · ${esc(MG_PHASE_LABELS[n.phase] || n.phase || "")}`;
+          html += `<br>Per-Rank: <b>${fmtDurAdaptive(n.per_rank_ms)}</b> (${fmtNum(n.pct_of_step, 1)}% step)`;
+          html += `<br>Critical Path: <b>${fmtDurAdaptive(n.cp_ms)}</b> (${fmtNum(n.cp_share_pct, 1)}% of |P|)`;
+          html += `<br>Calls/rk: ${callsRk.toLocaleString()} · Skew: <b>${sk.toFixed(2)}×</b>`;
+          if (n.pg) html += `<br>PG: ${esc(n.pg)}`;
+          if (n.is_root_cause) html += `<br><b style="color:#d95353">Alg.3 Root Cause (+${fmtDurAdaptive(n.root_evidence_ms)})</b>`;
+          if (n.top_raw_name) html += `<br>Top Op: <code>${esc(String(n.top_raw_name).slice(0, 80))}</code>`;
+          html += `<br><span style="opacity:.75">点击节点检视 · What-If 推演 · 跳转泳道</span>`;
+          return html;
+        });
+
+        gN.addEventListener("mouseenter", () => highlightNode(n.id));
+        gN.addEventListener("mouseleave", clearHoverHighlight);
+        gN.addEventListener("click", (ev) => {
+          if (ev && ev.stopPropagation) ev.stopPropagation();
+          graphSelected = { kind: "node", data: n };
+          renderGraphView();
+        });
+
+        gNodes.appendChild(gN);
+        nodeElems.set(n.id, gN);
+      }
+      svg.appendChild(gNodes);
+      svg.appendChild(gEdgePills);
+
+      return svg;
+    }
+
+    function renderCausalChainSvg(mg, p, tk) {
+      const markerPrefix = `mgc${++MG_SVG_MARKER_SEQ}`;
+      const cc = mg.causal_chain || {};
+      const ccNodes = Array.isArray(cc.nodes) ? cc.nodes : [];
+      const ccEdges = Array.isArray(cc.edges) ? cc.edges : [];
+
+      if (!ccNodes.length) {
+        return el("div", { class: "hint", style: "padding:20px 14px", text: "当前 trace 无可用关键路径或 Alg.3 因果链节点。" });
+      }
+
+      const PER_ROW = 4;
+      const PAD_X = 20;
+      const PAD_Y = 18;
+      const CARD_W = 220;
+      const CARD_H = 88;
+      const COL_GAP = 86;
+      const ROW_GAP = 54;
+
+      const nCols = Math.min(PER_ROW, ccNodes.length);
+      const nRows = Math.ceil(ccNodes.length / PER_ROW);
+      const svgW = Math.max(760, PAD_X * 2 + nCols * CARD_W + Math.max(0, nCols - 1) * COL_GAP);
+      const svgH = Math.max(180, PAD_Y * 2 + nRows * CARD_H + Math.max(0, nRows - 1) * ROW_GAP);
+
+      const svg = svgEl("svg", {
+        class: "mg-dag-svg",
+        viewBox: `0 0 ${svgW} ${svgH}`,
+        width: svgW,
+        height: svgH,
+        role: "img",
+        "aria-label": "MGraph Critical Path & Alg.3 Causal Chain",
+      });
+
+      const defs = svgEl("defs");
+      function addMarker(id, fill) {
+        defs.appendChild(svgEl("marker", {
+          id,
+          viewBox: "0 0 10 10",
+          refX: "8.5",
+          refY: "5",
+          markerWidth: "6",
+          markerHeight: "6",
+          orient: "auto-start-reverse",
+        }, [svgEl("path", { d: "M 0 1.2 L 9 5 L 0 8.8 z", fill })]));
+      }
+      addMarker(`${markerPrefix}-cp`, p.nvGreen);
+      addMarker(`${markerPrefix}-coll`, p.commWait);
+      addMarker(`${markerPrefix}-sync`, p.commBody);
+      svg.appendChild(defs);
+      svg.appendChild(svgEl("rect", { x: 0, y: 0, width: svgW, height: svgH, fill: p.bg }));
+
+      const posMap = {};
+      for (let i = 0; i < ccNodes.length; i++) {
+        const row = Math.floor(i / PER_ROW);
+        const col = i % PER_ROW;
+        const x = PAD_X + col * (CARD_W + COL_GAP);
+        const y = PAD_Y + row * (CARD_H + ROW_GAP);
+        posMap[ccNodes[i].id] = {
+          node: ccNodes[i],
+          x, y, w: CARD_W, h: CARD_H,
+          cx: x + CARD_W / 2, cy: y + CARD_H / 2,
+          row, col,
+        };
+      }
+
+      // Build edge list (fallback to sequential if ccEdges empty)
+      const edgeList = ccEdges.length ? ccEdges : ccNodes.slice(0, -1).map((n, i) => ({
+        src: n.id,
+        dst: ccNodes[i + 1].id,
+        kind: ccNodes[i + 1].role === "straggler_barrier" ? "collective" : "stream_order",
+        wait_ms: 0,
+        label: ccNodes[i + 1].role === "straggler_barrier" ? "collective wait w_p" : "stream_order",
+      }));
+
+      // Render arrows
+      const gArrows = svgEl("g");
+      for (const e of edgeList) {
+        const sp = posMap[e.src], dp = posMap[e.dst];
+        if (!sp || !dp || e.src === e.dst) continue;
+        const isColl = e.kind === "collective";
+        const isSync = e.kind === "sync";
+        const stroke = isColl ? p.commWait : (isSync ? p.commBody : p.nvGreen);
+        const mk = `url(#${markerPrefix}-${isColl ? "coll" : (isSync ? "sync" : "cp")})`;
+        const dash = isSync ? "5,3" : null;
+
+        let dPath = "";
+        let lx = (sp.cx + dp.cx) / 2;
+        let ly = (sp.cy + dp.cy) / 2;
+        if (sp.row === dp.row && dp.col > sp.col) {
+          const x1 = sp.x + sp.w, y1 = sp.cy, x2 = dp.x, y2 = dp.cy;
+          dPath = `M ${x1} ${y1} L ${x2} ${y2}`;
+          lx = (x1 + x2) / 2;
+          ly = y1 - 12;
+        } else {
+          // Cross-row connector routed cleanly through gap
+          const x1 = sp.cx, y1 = sp.y + sp.h;
+          const x2 = dp.cx, y2 = dp.y;
+          const midY = sp.y + sp.h + ROW_GAP / 2;
+          dPath = `M ${x1} ${y1} L ${x1} ${midY} L ${x2} ${midY} L ${x2} ${y2}`;
+          lx = (x1 + x2) / 2;
+          ly = midY - 4;
+        }
+
+        gArrows.appendChild(svgEl("path", {
+          d: dPath,
+          fill: "none",
+          stroke,
+          "stroke-width": isColl ? 2.2 : 1.8,
+          "stroke-dasharray": dash,
+          "marker-end": mk,
+        }));
+
+        const lbl = truncateSvgText(
+          e.label || (isColl ? (finiteNum(e.wait_ms, 0) > 0 ? `w_p ${fmtDurAdaptive(e.wait_ms)}` : "collective wait w_p") : e.kind),
+          22
+        );
+        const pw = Math.max(58, Math.round(lbl.length * 5.6 + 10));
+        gArrows.appendChild(svgEl("rect", {
+          x: lx - pw / 2,
+          y: ly - 8,
+          width: pw,
+          height: 16,
+          rx: 2,
+          fill: p.pillBg,
+          stroke,
+          "stroke-width": 0.9,
+        }));
+        gArrows.appendChild(svgEl("text", {
+          x: lx,
+          y: ly + 3.2,
+          "text-anchor": "middle",
+          fill: stroke,
+          "font-family": tk.mono,
+          "font-size": "9",
+          "font-weight": "600",
+          text: lbl,
+        }));
+      }
+      svg.appendChild(gArrows);
+
+      // Render causal-chain cards
+      const gCards = svgEl("g");
+      for (const cn of ccNodes) {
+        const pos = posMap[cn.id];
+        if (!pos) continue;
+        const isRc = cn.role === "root_cause";
+        const isBar = cn.role === "straggler_barrier";
+        const isSelected = Boolean(graphSelected && graphSelected.kind === "cc_node" && graphSelected.data && graphSelected.data.id === cn.id);
+
+        const roleCol = isRc ? p.commBody : (isBar ? p.barrierCol : p.nvGreen);
+        const roleTag = isRc ? "ROOT CAUSE" : (isBar ? "STRAGGLER BARRIER" : "CRITICAL PATH");
+        const l1Col = isRc ? p.commBody : (isBar ? p.barrierCol : l1Color(cn.l1 || cn.kind, nsDark));
+
+        const gC = svgEl("g", { class: "mg-dag-node", "data-cc-id": String(cn.id) });
+        if (isSelected) {
+          gC.appendChild(svgEl("rect", {
+            x: pos.x - 2.5,
+            y: pos.y - 2.5,
+            width: pos.w + 5,
+            height: pos.h + 5,
+            rx: 3,
+            fill: "none",
+            stroke: p.nvGreen,
+            "stroke-width": 1.6,
+            opacity: "0.85",
+          }));
+        }
+        gC.appendChild(svgEl("rect", {
+          x: pos.x,
+          y: pos.y,
+          width: pos.w,
+          height: pos.h,
+          rx: 2,
+          fill: nsDark ? "#131519" : "#ffffff",
+          stroke: isSelected ? p.nvGreen : roleCol,
+          "stroke-width": isSelected ? 2.1 : 1.5,
+        }));
+        gC.appendChild(svgEl("rect", {
+          x: pos.x,
+          y: pos.y,
+          width: 4,
+          height: pos.h,
+          rx: 1,
+          fill: l1Col,
+        }));
+
+        // Role badge
+        const badgeW = isBar ? 116 : (isRc ? 74 : 88);
+        gC.appendChild(svgEl("rect", {
+          x: pos.x + 10,
+          y: pos.y + 7,
+          width: badgeW,
+          height: 15,
+          rx: 2,
+          fill: hexToRgba(roleCol, nsDark ? 0.22 : 0.13),
+          stroke: roleCol,
+          "stroke-width": 0.9,
+        }));
+        gC.appendChild(svgEl("text", {
+          x: pos.x + 10 + badgeW / 2,
+          y: pos.y + 17.5,
+          "text-anchor": "middle",
+          fill: roleCol,
+          "font-family": tk.mono,
+          "font-size": "8.5",
+          "font-weight": "700",
+          text: roleTag,
+        }));
+
+        // Rank chip on top right
+        if (cn.rank != null) {
+          gC.appendChild(svgEl("text", {
+            x: pos.x + pos.w - 8,
+            y: pos.y + 18,
+            "text-anchor": "end",
+            fill: p.ink2,
+            "font-family": tk.mono,
+            "font-size": "9.5",
+            "font-weight": "600",
+            text: `Rank ${cn.rank}`,
+          }));
+        }
+
+        // Op label
+        gC.appendChild(svgEl("text", {
+          x: pos.x + 10,
+          y: pos.y + 40,
+          fill: p.ink,
+          "font-family": tk.sans,
+          "font-size": "11.5",
+          "font-weight": "600",
+          text: truncateSvgText(cn.label || cn.op || cn.id, 26),
+        }));
+
+        // Timing row
+        const tLine = `t=${fmtNum(cn.start_ms, 1)}ms · dur=${fmtDurAdaptive(cn.dur_ms)}`;
+        gC.appendChild(svgEl("text", {
+          x: pos.x + 10,
+          y: pos.y + 57,
+          fill: p.ink2,
+          "font-family": tk.mono,
+          "font-size": "9.5",
+          text: truncateSvgText(tLine, 29),
+        }));
+
+        // Bottom delta / evidence row
+        let botTxt = "";
+        if (isRc) {
+          const dd = finiteNum(cn.delta_d_ms, 0), dg = finiteNum(cn.delta_g_ms, 0);
+          botTxt = `Δd ${fmtSigned(dd, "ms", 1)} · Δg ${fmtSigned(dg, "ms", 1)}`;
+        } else if (finiteNum(cn.evidence_ms, 0) > 0) {
+          botTxt = isBar ? `wait w_p = ${fmtDurAdaptive(cn.evidence_ms)}` : `CP impact ${fmtDurAdaptive(cn.evidence_ms)}`;
+        } else {
+          botTxt = `L1: ${String(cn.l1 || cn.kind || "compute")}`;
+        }
+        gC.appendChild(svgEl("text", {
+          x: pos.x + 10,
+          y: pos.y + 76,
+          fill: roleCol,
+          "font-family": tk.mono,
+          "font-size": "10",
+          "font-weight": "700",
+          text: truncateSvgText(botTxt, 28),
+        }));
+
+        bindTip(gC, () => {
+          let html = `<b>${esc(roleTag)} · ${esc(cn.label || cn.op || cn.id)}</b>`;
+          if (cn.rank != null) html += `<br>Rank ${esc(cn.rank)} @ ${fmtNum(cn.start_ms, 2)} ms · dur ${fmtDurAdaptive(cn.dur_ms)}`;
+          if (isRc) html += `<br>+Δd = <b>${fmtSigned(cn.delta_d_ms, " ms", 2)}</b> · +Δg = <b>${fmtSigned(cn.delta_g_ms, " ms", 2)}</b> · evidence = <b>${fmtDurAdaptive(cn.evidence_ms)}</b>`;
+          else if (finiteNum(cn.evidence_ms, 0) > 0) html += `<br>Evidence / Wait: <b>${fmtDurAdaptive(cn.evidence_ms)}</b>`;
+          if (cn.op && cn.op !== cn.label) html += `<br>Op: <code>${esc(String(cn.op).slice(0, 80))}</code>`;
+          html += `<br><span style="opacity:.75">点击卡片检视 · What-If 推演 · 跳转泳道</span>`;
+          return html;
+        });
+
+        gC.addEventListener("click", (ev) => {
+          if (ev && ev.stopPropagation) ev.stopPropagation();
+          graphSelected = { kind: "cc_node", data: cn };
+          renderGraphView();
+        });
+        gCards.appendChild(gC);
+      }
+      svg.appendChild(gCards);
+      return svg;
+    }
+
+    function renderGraphView() {
+      if (disposed || mode !== "graph") return;
+      const mg = getMgView();
+      const p = nsightPalette(nsDark);
+      const tk = readCssTokens();
+      const st = mg.stats || {};
+
+      graphSurface.className = "mg-graph-wrap" + (nsDark ? "" : " mg-nsight-light");
+      btnSubDag.classList.toggle("active", graphSubView === "dag");
+      btnSubCausal.classList.toggle("active", graphSubView === "causal");
+      cpOnlyLbl.style.display = graphSubView === "dag" ? "" : "none";
+
+      const rawOps = finiteNum(st.raw_op_nodes, 0);
+      const foldedN = finiteNum(st.folded_nodes, (mg.nodes || []).length);
+      const cpMs = finiteNum(st.critical_path_ms, 0);
+      const rawTxt = rawOps > 0 ? `${Math.round(rawOps).toLocaleString()} raw ops → ` : "";
+      const fbTag = mg._synthesized ? " (fallback)" : "";
+      graphSummarySpan.innerHTML = "";
+      if (rawTxt) graphSummarySpan.appendChild(document.createTextNode(rawTxt));
+      graphSummarySpan.appendChild(el("b", { text: `${foldedN} semantic nodes` }));
+      graphSummarySpan.appendChild(document.createTextNode(" · |P| = "));
+      graphSummarySpan.appendChild(el("b", { text: fmtDurAdaptive(cpMs) }));
+      if (fbTag) graphSummarySpan.appendChild(document.createTextNode(fbTag));
+
+      const cc = mg.causal_chain || {};
+      if (graphSubView === "causal" && cc.note) {
+        graphNoteBar.hidden = false;
+        graphNoteBar.textContent = `${cc.mode === "alg3_root_cause" ? "[Alg.3 Root-Cause Chain] " : "[Critical Path Backbone] "}${cc.note}`;
+      } else if (mg._synthesized && graphSubView === "dag") {
+        graphNoteBar.hidden = false;
+        graphNoteBar.textContent = "提示：当前缓存尚未包含 mgraph_view.v1 精确图数据，已基于 module/comm/hotspot 自动合成客户端折叠 DAG；重新 ingest 后自动升级为真实 IR 依赖边。";
+      } else {
+        graphNoteBar.hidden = true;
+      }
+
+      graphSvgHost.innerHTML = "";
+      const content = graphSubView === "dag" ? renderDagSvg(mg, p, tk) : renderCausalChainSvg(mg, p, tk);
+      graphSvgHost.appendChild(content);
+
+      // Architectural legend strip
+      graphLegend.innerHTML = "";
+      const legItems = graphSubView === "dag"
+        ? [
+            { col: p.nvGreen, label: "Critical Path P", kind: "box" },
+            { col: p.commBody, label: "Collective / Root Cause", kind: "line" },
+            { col: p.barrierCol, label: "Sync / DMA / Wait", kind: "dashed" },
+            { col: p.treeLine, label: "Stream Order", kind: "line" },
+            { col: p.ink3, label: "Back-edge (acyclic lane)", kind: "dashed" },
+          ]
+        : [
+            { col: p.commBody, label: "ROOT CAUSE (+Δd/+Δg)", kind: "box" },
+            { col: p.barrierCol, label: "STRAGGLER BARRIER (w_p)", kind: "box" },
+            { col: p.nvGreen, label: "CRITICAL PATH (P)", kind: "box" },
+          ];
+      for (const it of legItems) {
+        const mark = it.kind === "box"
+          ? el("i", { class: "mg-l1-sw", style: `background:transparent;border:1.5px solid ${it.col}` })
+          : el("i", { class: "mg-graph-leg-ln" + (it.kind === "dashed" ? " dashed" : ""), style: it.kind === "dashed" ? `color:${it.col}` : `background:${it.col}` });
+        graphLegend.appendChild(el("span", { class: "mg-graph-leg-it" }, [mark, it.label]));
+      }
+
+      renderGraphInspector();
+    }
+
+    btnSubDag.addEventListener("click", () => {
+      graphSubView = "dag";
+      if (graphSelected && graphSelected.kind === "cc_node") graphSelected = null;
+      renderGraphView();
+    });
+    btnSubCausal.addEventListener("click", () => {
+      graphSubView = "causal";
+      if (graphSelected && graphSelected.kind !== "cc_node") graphSelected = null;
+      renderGraphView();
+    });
+    cpOnlyChk.addEventListener("change", () => {
+      graphOnlyCp = Boolean(cpOnlyChk.checked);
+      renderGraphView();
+    });
+
+    function syncModeVisibility() {
+      const isGraph = mode === "graph";
+      btnSingle.classList.toggle("active", mode === "single");
+      btnMulti.classList.toggle("active", mode === "multi");
+      btnGraph.classList.toggle("active", isGraph);
+      rankWrap.style.display = (mode === "single" && ranks.length > 1) ? "" : "none";
+      barLbl.style.display = isGraph ? "none" : "";
+      livePill.style.display = isGraph ? "none" : "";
+      winReadout.style.display = isGraph ? "none" : "";
+      btnZIn.style.display = isGraph ? "none" : "";
+      btnZOut.style.display = isGraph ? "none" : "";
+      btnReset.style.display = isGraph ? "none" : "";
+      pBar.hidden = isGraph;
+      canvasWrap.hidden = isGraph;
+      l1Bar.hidden = isGraph;
+      caliperBar.hidden = isGraph ? true : (!caliper && !(dragStart != null && dragCur != null && dragMode === "caliper"));
+      inspectorStrip.hidden = isGraph;
+      graphWrap.hidden = !isGraph;
+      headHint.innerHTML = isGraph
+        ? "<kbd>悬停</kbd>高亮上下游依赖 · <kbd>点击节点/边</kbd>检视指标与 What-If 推演 · <kbd>跳转泳道</kbd>定位精确窗口"
+        : "<kbd>拖拽</kbd>标尺测距 · <kbd>Alt+拖</kbd>直接放大 · <kbd>Shift+拖</kbd>/<kbd>←→</kbd>平移 · <kbd>点击块</kbd>检视明细 · <kbd>滚轮</kbd>/<kbd>±</kbd>缩放 · <kbd>Esc</kbd>清除";
+      hideTip();
+      if (isGraph) {
+        renderGraphView();
+      } else {
+        renderCaliperBar();
+        renderInspector();
+        draw();
+      }
+    }
 
     function setLivePill(cls, text) {
       liveStateClass = cls;
@@ -2251,7 +4238,7 @@
     }
 
     function draw() {
-      if (disposed) return;
+      if (disposed || mode === "graph") return;
       const ctx = canvas.getContext && canvas.getContext("2d");
       if (!ctx) return;
       const tk = readCssTokens();
@@ -3224,6 +5211,13 @@
 
     const onWindowKeyDown = (ev) => {
       if (disposed || !canvas.isConnected) { dispose(); return; }
+      if (mode === "graph") {
+        if (ev.key === "Escape" && graphSelected) {
+          graphSelected = null;
+          renderGraphView();
+        }
+        return;
+      }
       if (ev.ctrlKey || ev.metaKey || ev.altKey) return;
       const ae = document.activeElement;
       if (ae && (ae.tagName === "INPUT" || ae.tagName === "TEXTAREA" || ae.tagName === "SELECT" || ae.isContentEditable)) return;
@@ -3348,19 +5342,15 @@
 
     btnSingle.addEventListener("click", () => {
       mode = "single";
-      btnSingle.classList.add("active");
-      btnMulti.classList.remove("active");
-      rankWrap.style.display = ranks.length > 1 ? "" : "none";
-      renderCaliperBar();
-      draw();
+      syncModeVisibility();
     });
     btnMulti.addEventListener("click", () => {
       mode = "multi";
-      btnMulti.classList.add("active");
-      btnSingle.classList.remove("active");
-      rankWrap.style.display = "none";
-      renderCaliperBar();
-      draw();
+      syncModeVisibility();
+    });
+    btnGraph.addEventListener("click", () => {
+      mode = "graph";
+      syncModeVisibility();
     });
     btnNsDark.addEventListener("click", () => {
       nsDark = true;
@@ -3368,9 +5358,13 @@
       btnNsLight.classList.remove("active");
       canvasWrap.classList.remove("mg-nsight-light");
       syncL1Chips();
-      renderCaliperBar();
-      renderInspector();
-      draw();
+      if (mode === "graph") {
+        renderGraphView();
+      } else {
+        renderCaliperBar();
+        renderInspector();
+        draw();
+      }
     });
     btnNsLight.addEventListener("click", () => {
       nsDark = false;
@@ -3378,9 +5372,13 @@
       btnNsDark.classList.remove("active");
       canvasWrap.classList.add("mg-nsight-light");
       syncL1Chips();
-      renderCaliperBar();
-      renderInspector();
-      draw();
+      if (mode === "graph") {
+        renderGraphView();
+      } else {
+        renderCaliperBar();
+        renderInspector();
+        draw();
+      }
     });
     rankSel.addEventListener("change", () => { curRank = rankSel.value; renderCaliperBar(); draw(); scheduleLiveFetch(); });
     barChk.addEventListener("change", () => { showBarriers = barChk.checked; draw(); });
@@ -3402,7 +5400,8 @@
     let mq = null;
     const onMqChange = () => {
       if (disposed || !canvas.isConnected) { dispose(); return; }
-      draw();
+      if (mode === "graph") renderGraphView();
+      else draw();
     };
     const onWindowBlur = () => {
       finishDrag();
@@ -3455,7 +5454,8 @@
     if (typeof MutationObserver === "function" && document.documentElement) {
       mo = new MutationObserver(() => {
         if (disposed || !canvas.isConnected) { dispose(); return; }
-        draw();
+        if (mode === "graph") renderGraphView();
+        else draw();
       });
       mo.observe(document.documentElement, { attributes: true, attributeFilter: ["data-theme"] });
     }
@@ -3471,11 +5471,10 @@
     card._swimApi = {
       jumpTo(loMs, hiMs, jumpOpts) {
         const jo = jumpOpts || {};
-        if (jo.mode && (jo.mode === "single" || (jo.mode === "multi" && ranks.length > 1))) {
+        if (jo.mode && (jo.mode === "single" || jo.mode === "graph" || (jo.mode === "multi" && ranks.length > 1))) {
           mode = jo.mode;
-          btnSingle.classList.toggle("active", mode === "single");
-          btnMulti.classList.toggle("active", mode === "multi");
-          rankWrap.style.display = (mode === "single" && ranks.length > 1) ? "" : "none";
+        } else if (mode === "graph") {
+          mode = "single";
         }
         if (jo.rank != null && ranks.includes(String(jo.rank))) {
           curRank = String(jo.rank);
@@ -3495,10 +5494,9 @@
           } else {
             caliper = null;
           }
-          renderCaliperBar();
         }
-        draw();
-        scheduleLiveFetch();
+        syncModeVisibility();
+        if (mode !== "graph") scheduleLiveFetch();
         if (typeof card.scrollIntoView === "function") {
           try { card.scrollIntoView({ behavior: "smooth", block: "nearest" }); } catch (_) {}
         }
@@ -3507,7 +5505,12 @@
         lockedCat = catKey || null;
         hoverCat = null;
         syncL1Chips();
-        draw();
+        if (mode === "graph") {
+          mode = "single";
+          syncModeVisibility();
+        } else {
+          draw();
+        }
         if (typeof card.scrollIntoView === "function") {
           try { card.scrollIntoView({ behavior: "smooth", block: "nearest" }); } catch (_) {}
         }
@@ -3521,14 +5524,16 @@
     };
 
     syncPhaseHighlight();
-    renderInspector();
+    syncModeVisibility();
     if (typeof requestAnimationFrame === "function") {
       rafId = requestAnimationFrame(() => {
         rafId = null;
-        draw();
-        if (hasInitialWindow) scheduleLiveFetch();
+        if (mode !== "graph") {
+          draw();
+          if (hasInitialWindow) scheduleLiveFetch();
+        }
       });
-    } else {
+    } else if (mode !== "graph") {
       draw();
       if (hasInitialWindow) scheduleLiveFetch();
     }
@@ -5949,7 +7954,7 @@
     }
 
     // Build Nsight Swimlane first so Insights Strip & Workspace can bind jump/spotlight controls
-    const swimCard = renderOverlapSwimlaneCard(obs, src, registerCleanup, options);
+    const swimCard = renderOverlapSwimlaneCard(obs, src, registerCleanup, Object.assign({}, options, { diag }));
     const swimApi = (swimCard && swimCard._swimApi) || null;
 
     // 1. Top Actionable Bottleneck Insights Strip (above Swimlane)

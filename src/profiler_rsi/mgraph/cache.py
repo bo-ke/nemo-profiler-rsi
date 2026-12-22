@@ -532,14 +532,20 @@ def build_cache_payload(
         inst,
         window_s=window_s,
         top_k=top_k,
-        include_path_ids=False,
+        include_path_ids=True,
         include_timeline=True,
+        include_mgraph_view=(not run_diagnose),
         num_bins=num_bins,
     )
-    # Trim oversized outlier lists if any
+    # Extract ordered CP node IDs for mgraph_view enrichment, then strip from cached summary
     cp = obs.get("critical_path")
-    if isinstance(cp, dict) and isinstance(cp.get("outliers_on_path"), list):
-        cp["outliers_on_path"] = cp["outliers_on_path"][:30]
+    cp_path_list: list[str] = []
+    if isinstance(cp, dict):
+        raw_pids = cp.pop("path_node_ids", None)
+        if isinstance(raw_pids, list):
+            cp_path_list = raw_pids
+        if isinstance(cp.get("outliers_on_path"), list):
+            cp["outliers_on_path"] = cp["outliers_on_path"][:30]
 
     sw = obs.get("overlap_swimlane")
     if isinstance(sw, dict) and "has_live_index" in sw:
@@ -551,6 +557,12 @@ def build_cache_payload(
         diag = dict(raw_diag)
         if isinstance(diag.get("root_causes"), list):
             diag["root_causes"] = diag["root_causes"][:40]
+        obs["mgraph_view"] = passes.build_mgraph_view(
+            inst,
+            obs,
+            diag=diag,
+            cp_path_ids=cp_path_list,
+        )
 
     ranks = (obs.get("summary") or {}).get("ranks") or []
     rank_count = len(ranks)

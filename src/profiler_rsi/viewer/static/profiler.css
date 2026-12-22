@@ -463,3 +463,72 @@ button.mg-phase-pill.clickable:hover { border-color: var(--nv-green, #76b900); c
   .mg-brow-whatif { grid-template-columns: 1fr; gap: 4px; }
   .mg-brow-whatif .mg-bval { text-align: left; }
 }
+
+/* ── MGraph Folded Execution DAG & Alg.3 Causal Chain View ───── */
+.mg-graph-wrap { position: relative; width: 100%; background: #0c0d0f;
+  border: 1px solid #232731; border-top: 2px solid var(--nv-green, #76b900);
+  border-radius: 6px; overflow: hidden;
+  box-shadow: 0 2px 10px rgba(0,0,0,.16); }
+.mg-graph-wrap.mg-nsight-light { background: #ffffff; border-color: #d5d4cc;
+  border-top: 2px solid var(--nv-green-dark, #5b9400);
+  box-shadow: 0 1px 4px rgba(24,24,27,.06); }
+.mg-graph-bar { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px;
+  padding: 7px 11px; background: #131519; border-bottom: 1px solid #232731;
+  color: #eceef2; font: 11.5px/1.4 var(--mono); }
+.mg-graph-wrap.mg-nsight-light .mg-graph-bar { background: #f7f7f4; border-bottom-color: #d5d4cc; color: #18181b; }
+.mg-graph-subtabs { display: inline-flex; gap: 2px; padding: 2px;
+  background: #0c0d0f; border: 1px solid #232731; border-radius: 5px; }
+.mg-graph-wrap.mg-nsight-light .mg-graph-subtabs { background: #eae9e2; border-color: #d5d4cc; }
+.mg-graph-subtabs button { border: 0; background: transparent; padding: 3px 9px;
+  border-radius: 3px; font: 500 11.5px/1.35 var(--sans); color: #9aa2b1; cursor: pointer; }
+.mg-graph-wrap.mg-nsight-light .mg-graph-subtabs button { color: #52525b; }
+.mg-graph-subtabs button:hover { color: #eceef2; }
+.mg-graph-wrap.mg-nsight-light .mg-graph-subtabs button:hover { color: #18181b; }
+.mg-graph-subtabs button.active { background: #191c22; color: var(--nv-green, #76b900);
+  font-weight: 600; box-shadow: inset 0 0 0 1px rgba(118,185,0,.35); }
+.mg-graph-wrap.mg-nsight-light .mg-graph-subtabs button.active { background: #ffffff;
+  color: var(--nv-green-dark, #5b9400); box-shadow: inset 0 0 0 1px rgba(91,148,0,.35); }
+.mg-graph-cpchk { display: inline-flex; align-items: center; gap: 5px; cursor: pointer;
+  color: #cbd2de; font: 11.5px/1.3 var(--sans); user-select: none; }
+.mg-graph-wrap.mg-nsight-light .mg-graph-cpchk { color: #3f3f46; }
+.mg-graph-cpchk input { accent-color: var(--nv-green, #76b900); margin: 0; cursor: pointer; }
+.mg-graph-summary { font: 11px/1.4 var(--mono); color: #9aa2b1; white-space: nowrap; }
+.mg-graph-wrap.mg-nsight-light .mg-graph-summary { color: #52525b; }
+.mg-graph-summary b { color: var(--nv-green, #76b900); font-weight: 600; }
+.mg-graph-wrap.mg-nsight-light .mg-graph-summary b { color: var(--nv-green-dark, #5b9400); }
+.mg-graph-svg-host { width: 100%; overflow-x: auto; overflow-y: hidden;
+  background: #0c0d0f; padding: 4px 0; }
+.mg-graph-wrap.mg-nsight-light .mg-graph-svg-host { background: #ffffff; }
+.mg-dag-svg { display: block; min-width: 100%; height: auto; user-select: none; }
+.mg-dag-node { cursor: pointer; transition: opacity .12s ease; }
+.mg-dag-edge { transition: opacity .12s ease; }
+.mg-dag-edge-clickable { cursor: pointer; }
+.mg-dag-svg.mg-dag-hover-active .mg-dag-node:not(.mg-dag-hi) { opacity: .28 !important; }
+.mg-dag-svg.mg-dag-hover-active .mg-dag-edge:not(.mg-dag-hi) { opacity: .12 !important; }
+.mg-dag-svg.mg-dag-hover-active .mg-dag-node.mg-dag-hi,
+.mg-dag-svg.mg-dag-hover-active .mg-dag-edge.mg-dag-hi { opacity: 1 !important; }
+.mg-graph-leg { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 14px;
+  padding: 6px 11px; background: #101216; border-top: 1px solid #232731;
+  font: 10.5px/1.4 var(--mono); color: #9aa2b1; }
+.mg-graph-wrap.mg-nsight-light .mg-graph-leg { background: #f7f7f4; border-top-color: #e4e3dc; color: #52525b; }
+.mg-graph-leg-it { display: inline-flex; align-items: center; gap: 5px; }
+.mg-graph-leg-ln { display: inline-block; width: 16px; height: 2px; border-radius: 1px; }
+.mg-graph-leg-ln.dashed { background: none !important; border-top: 2px dashed currentColor; height: 0; }
+.mg-graph-insp { margin-top: 8px; }
+.mg-whatif-bar { margin-top: 7px; padding-top: 7px; border-top: 1px dashed #232731;
+  display: flex; flex-wrap: wrap; align-items: center; gap: 8px 14px;
+  font: 11.5px/1.45 var(--mono); }
+.mg-inspector.light .mg-whatif-bar { border-top-color: #d5d4cc; }
+.mg-whatif-slider { width: 148px; accent-color: var(--nv-green, #76b900); cursor: pointer; }
+.mg-whatif-gain { color: var(--nv-green, #76b900); font-weight: 700; font-variant-numeric: tabular-nums; }
+.mg-inspector.light .mg-whatif-gain { color: var(--nv-green-dark, #5b9400); }
+.mg-whatif-warn { color: #d9902b; font-weight: 600; }
+.mg-inspector.light .mg-whatif-warn { color: #b45309; }
+.mg-graph-quick-btn { padding: 1px 7px; border-radius: 3px; font: 600 10.5px/1.5 var(--mono);
+  border: 1px solid #2e3442; background: #191c22; color: #cbd2de; cursor: pointer; }
+.mg-graph-quick-btn:hover { border-color: var(--nv-green, #76b900); color: var(--nv-green, #76b900); }
+.mg-inspector.light .mg-graph-quick-btn { border-color: #d5d4cc; background: #ffffff; color: #3f3f46; }
+.mg-inspector.light .mg-graph-quick-btn:hover { border-color: var(--nv-green-dark, #5b9400); color: var(--nv-green-dark, #5b9400); }
+.mg-cc-note { padding: 6px 12px; font: 11px/1.45 var(--mono); color: #9aa2b1;
+  border-bottom: 1px solid #1f232c; background: #101216; }
+.mg-graph-wrap.mg-nsight-light .mg-cc-note { color: #52525b; border-bottom-color: #e4e3dc; background: #fafaf7; }
