@@ -945,19 +945,19 @@
     if (nsDark) {
       return {
         dark: true,
-        bg: "#0c0d0f",
-        gutterBg: "#131519",
-        gutterAlt: "#101216",
-        rulerBg: "#111317",
-        laneBgA: "#0e1014",
-        laneBgB: "#12151a",
-        mmBg: "#0a0b0d",
-        mmPlotBg: "#111318",
-        grid: "#1f232c",
-        gridSub: "#171a21",
-        border: "#232731",
-        gutterDiv: "#2c313d",
-        treeLine: "#363c4a",
+        bg: "#161920",
+        gutterBg: "#1c2028",
+        gutterAlt: "#191d24",
+        rulerBg: "#1a1e26",
+        laneBgA: "#161920",
+        laneBgB: "#1a1e26",
+        mmBg: "#13161c",
+        mmPlotBg: "#181c24",
+        grid: "#262c38",
+        gridSub: "#1e232d",
+        border: "#2d3442",
+        gutterDiv: "#353d4d",
+        treeLine: "#434c5e",
         ink: "#eceef2",
         ink2: "#9aa2b1",
         ink3: "#676f7e",
@@ -1847,7 +1847,7 @@
       ? String(initialView.rank)
       : (sw.defaultRank || ranks[0]);
     let showBarriers = true;
-    let nsDark = options.nsightDark ? true : (options.nsightLight ? false : isDarkSurface(tokens()));
+    let nsDark = options.nsightDark ? true : (options.nsightLight ? false : isDarkSurface(readCssTokens()));
     let nsDarkManual = Boolean(options.nsightDark || options.nsightLight);
     let viewLo = fw.lo_ms;
     let viewHi = fw.hi_ms;
@@ -5400,7 +5400,7 @@
     const onMqChange = () => {
       if (disposed || !canvas.isConnected) { dispose(); return; }
       if (!nsDarkManual) {
-        applySurfaceTheme(isDarkSurface(tokens()));
+        applySurfaceTheme(isDarkSurface(readCssTokens()));
         return;
       }
       if (mode === "graph") renderGraphView();
@@ -5458,7 +5458,7 @@
       mo = new MutationObserver(() => {
         if (disposed || !canvas.isConnected) { dispose(); return; }
         if (!nsDarkManual) {
-          applySurfaceTheme(isDarkSurface(tokens()));
+          applySurfaceTheme(isDarkSurface(readCssTokens()));
           return;
         }
         if (mode === "graph") renderGraphView();
