@@ -216,8 +216,10 @@ table.matrix thead th.row { z-index: 2; }
 .mg-swim-ctrl { display: flex; flex-wrap: wrap; align-items: center; gap: 7px 10px; margin-bottom: 8px; }
 .mg-nsight-tag { display: inline-flex; align-items: center; gap: 5px; padding: 1px 7px;
   border-radius: 4px; font: 700 10px/1.6 var(--mono); letter-spacing: .06em;
-  background: #131519; color: var(--nv-green, #76b900); border: 1px solid rgba(118,185,0,.42);
+  background: rgba(91,148,0,.10); color: var(--nv-green-dark, #5b9400); border: 1px solid rgba(91,148,0,.32);
   text-transform: uppercase; vertical-align: middle; margin-right: 6px; }
+:root[data-theme="dark"] .mg-nsight-tag {
+  background: #131519; color: var(--nv-green, #76b900); border-color: rgba(118,185,0,.42); }
 .mg-nsight-tag i { display: inline-block; width: 6px; height: 6px; border-radius: 50%;
   background: var(--nv-green, #76b900); box-shadow: 0 0 6px rgba(118,185,0,.7); }
 .mg-live-pill { display: inline-flex; align-items: center; gap: 5px; padding: 2px 8px;

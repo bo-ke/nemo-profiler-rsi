@@ -1847,7 +1847,8 @@
       ? String(initialView.rank)
       : (sw.defaultRank || ranks[0]);
     let showBarriers = true;
-    let nsDark = options.nsightLight ? false : true; // Default: unmistakable NVIDIA Nsight Dark Slate
+    let nsDark = options.nsightDark ? true : (options.nsightLight ? false : isDarkSurface(tokens()));
+    let nsDarkManual = Boolean(options.nsightDark || options.nsightLight);
     let viewLo = fw.lo_ms;
     let viewHi = fw.hi_ms;
     let hasInitialWindow = false;
@@ -1903,10 +1904,10 @@
     rankSel.value = curRank;
     const rankWrap = el("label", { style: (mode === "single" && ranks.length > 1) ? "" : "display:none" }, ["GPU", rankSel]);
 
-    // Nsight Dark / Light canvas surface toggle pill
-    const btnNsDark = el("button", { class: nsDark ? "active" : "", text: "Nsight Dark", title: "NVIDIA Nsight 深色高对比画布" });
-    const btnNsLight = el("button", { class: !nsDark ? "active" : "", text: "Light", title: "浅色高对比画布" });
-    const themeTabs = el("div", { class: "mg-seg-tabs" }, [btnNsDark, btnNsLight]);
+    // Light / Dark canvas surface toggle pill (follows page theme by default)
+    const btnNsLight = el("button", { class: !nsDark ? "active" : "", text: "Light", title: "浅色高对比画布（与 Cauldron 浅色主题一致）" });
+    const btnNsDark = el("button", { class: nsDark ? "active" : "", text: "Dark", title: "深色高对比画布" });
+    const themeTabs = el("div", { class: "mg-seg-tabs" }, [btnNsLight, btnNsDark]);
 
     const barChk = el("input", { type: "checkbox", checked: "" });
     const barLbl = el("label", null, [barChk, "Rendezvous / Sync"]);
@@ -5352,11 +5353,15 @@
       mode = "graph";
       syncModeVisibility();
     });
-    btnNsDark.addEventListener("click", () => {
-      nsDark = true;
-      btnNsDark.classList.add("active");
-      btnNsLight.classList.remove("active");
-      canvasWrap.classList.remove("mg-nsight-light");
+    function applySurfaceTheme(nextDark) {
+      nsDark = Boolean(nextDark);
+      btnNsDark.classList.toggle("active", nsDark);
+      btnNsLight.classList.toggle("active", !nsDark);
+      canvasWrap.classList.toggle("mg-nsight-light", !nsDark);
+      graphSurface.classList.toggle("mg-nsight-light", !nsDark);
+      caliperBar.classList.toggle("light", !nsDark);
+      inspectorStrip.classList.toggle("light", !nsDark);
+      graphInspector.classList.toggle("light", !nsDark);
       syncL1Chips();
       if (mode === "graph") {
         renderGraphView();
@@ -5365,20 +5370,14 @@
         renderInspector();
         draw();
       }
+    }
+    btnNsDark.addEventListener("click", () => {
+      nsDarkManual = true;
+      applySurfaceTheme(true);
     });
     btnNsLight.addEventListener("click", () => {
-      nsDark = false;
-      btnNsLight.classList.add("active");
-      btnNsDark.classList.remove("active");
-      canvasWrap.classList.add("mg-nsight-light");
-      syncL1Chips();
-      if (mode === "graph") {
-        renderGraphView();
-      } else {
-        renderCaliperBar();
-        renderInspector();
-        draw();
-      }
+      nsDarkManual = true;
+      applySurfaceTheme(false);
     });
     rankSel.addEventListener("change", () => { curRank = rankSel.value; renderCaliperBar(); draw(); scheduleLiveFetch(); });
     barChk.addEventListener("change", () => { showBarriers = barChk.checked; draw(); });
@@ -5400,6 +5399,10 @@
     let mq = null;
     const onMqChange = () => {
       if (disposed || !canvas.isConnected) { dispose(); return; }
+      if (!nsDarkManual) {
+        applySurfaceTheme(isDarkSurface(tokens()));
+        return;
+      }
       if (mode === "graph") renderGraphView();
       else draw();
     };
@@ -5454,6 +5457,10 @@
     if (typeof MutationObserver === "function" && document.documentElement) {
       mo = new MutationObserver(() => {
         if (disposed || !canvas.isConnected) { dispose(); return; }
+        if (!nsDarkManual) {
+          applySurfaceTheme(isDarkSurface(tokens()));
+          return;
+        }
         if (mode === "graph") renderGraphView();
         else draw();
       });
