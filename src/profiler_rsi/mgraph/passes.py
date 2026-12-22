@@ -5037,6 +5037,11 @@ def build_mgraph_view(
                 "starts": [],
                 "per_rank_us": defaultdict(float),
                 "raw_name_us": defaultdict(float),
+                "raw_name_cnt": defaultdict(int),
+                "op_node_count": 0,
+                "streams": set(),
+                "layers": set(),
+                "mbs": set(),
                 "peak": None,  # (dur_us, start_us, end_us, rank)
                 "wait_us": 0.0,
                 "body_us": 0.0,
@@ -5053,13 +5058,31 @@ def build_mgraph_view(
         b["total_us"] += dur
         if nid in cp_ids:
             b["cp_us"] += dur
-        b["calls"] += int(n.meta.get("kernel_count") or 1)
+        k_cnt = int(n.meta.get("kernel_count") or len(n.kernel_ids) or 1)
+        b["calls"] += k_cnt
+        b["op_node_count"] += 1
         b["starts"].append(s_us)
         b["per_rank_us"][n.rank] += dur
+        st_val = n.meta.get("stream_id")
+        if st_val is None and n.stream:
+            st_str = str(n.stream)
+            if st_str.startswith("stream_") and st_str[7:].isdigit():
+                st_val = int(st_str[7:])
+            elif st_str.isdigit():
+                st_val = int(st_str)
+            elif st_str not in ("compute", "comm"):
+                st_val = st_str
+        if st_val is not None:
+            b["streams"].add(str(st_val))
+        if n.layer is not None and int(n.layer) >= 0:
+            b["layers"].add(int(n.layer))
+        if n.microbatch is not None and int(n.microbatch) >= 0:
+            b["mbs"].add(int(n.microbatch))
 
         raw_nm = str(n.meta.get("top_kernel") or n.op or n.kind or "")[:120]
         if raw_nm:
             b["raw_name_us"][raw_nm] += dur
+            b["raw_name_cnt"][raw_nm] += k_cnt
 
         pk = b["peak"]
         if pk is None or dur > pk[0]:
@@ -5160,6 +5183,11 @@ def build_mgraph_view(
             "starts": [ev_abs_us],
             "per_rank_us": {r: sync_blocked_ms * 1e3 for r in ranks},
             "raw_name_us": {sync_raw_name: sync_blocked_ms * 1e3},
+            "raw_name_cnt": {sync_raw_name: sync_calls * n_ranks},
+            "op_node_count": sync_calls * n_ranks,
+            "streams": set(),
+            "layers": set(),
+            "mbs": set(),
             "peak": (ev_dur_ms * 1e3, ev_abs_us, ev_abs_us + ev_dur_ms * 1e3, ev_rank),
             "wait_us": 0.0,
             "body_us": 0.0,
@@ -5207,6 +5235,12 @@ def build_mgraph_view(
                 tb["total_us"] += sb_old["total_us"]
                 tb["cp_us"] += sb_old["cp_us"]
                 tb["calls"] += sb_old["calls"]
+                tb["op_node_count"] += sb_old["op_node_count"]
+                tb["streams"].update(sb_old["streams"])
+                tb["layers"].update(sb_old["layers"])
+                tb["mbs"].update(sb_old["mbs"])
+                for rn_k, rn_c in sb_old["raw_name_cnt"].items():
+                    tb["raw_name_cnt"][rn_k] += rn_c
                 for rk, val in sb_old["per_rank_us"].items():
                     tb["per_rank_us"][rk] += val
             del buckets[fid]
@@ -5347,6 +5381,31 @@ def build_mgraph_view(
                     "worst_window_ms": worst_win or peak_win,
                 }
 
+            top_kernels_ir: list[dict[str, Any]] = []
+            tot_b_us = float(b["total_us"] or 0.0)
+            for k_nm, k_us in sorted(b["raw_name_us"].items(), key=lambda kv: (-kv[1], kv[0]))[:4]:
+                k_cnt_val = max(1, int(b["raw_name_cnt"].get(k_nm, 1)))
+                k_calls_rk: int | float = (
+                    k_cnt_val // n_ranks if (k_cnt_val % n_ranks == 0) else round(k_cnt_val / n_ranks, 1)
+                )
+                top_kernels_ir.append(
+                    {
+                        "name": k_nm[:64],
+                        "ms_rk": round((k_us / n_ranks) / 1e3, 2),
+                        "pct": round(100.0 * k_us / tot_b_us, 1) if tot_b_us > 0.0 else 0.0,
+                        "calls_rk": k_calls_rk,
+                        "mean_us": round(k_us / k_cnt_val, 1),
+                    }
+                )
+            ir_meta = {
+                "op_nodes": int(b["op_node_count"]),
+                "kernels": raw_calls,
+                "streams": sorted(b["streams"])[:6],
+                "ranks": len(r_vals),
+                "layers": len(b["layers"]),
+                "mbs": len(b["mbs"]),
+            }
+
             node_dict = {
                 "id": b["id"],
                 "phase": ph,
@@ -5368,6 +5427,8 @@ def build_mgraph_view(
                 "op_regex": op_regex,
                 "top_raw_name": top_raw[:120],
                 "pg": b["pg"],
+                "ir_meta": ir_meta,
+                "kernels": top_kernels_ir,
             }
             nodes_out.append(node_dict)
             node_by_id[b["id"]] = node_dict
@@ -5620,11 +5681,18 @@ def build_mgraph_view(
         clock_alignment_mode=clock_mode,
     )
 
+    edge_kind_counts: dict[str, int] = defaultdict(int)
+    for e in inst.edges:
+        ek_val = e.kind.value if hasattr(e.kind, "value") else str(e.kind or "stream_order")
+        edge_kind_counts[str(ek_val)] += 1
+
     view: dict[str, Any] = {
         "schema": _MGRAPH_VIEW_SCHEMA,
         "stats": {
             "raw_op_nodes": len(inst.nodes),
             "raw_edges": len(inst.edges),
+            "raw_kernels": len(inst.kernels),
+            "edge_kinds": dict(edge_kind_counts),
             "folded_nodes": len(nodes_out),
             "folded_edges": len(edges_out),
             "n_ranks": n_ranks,
@@ -5642,6 +5710,12 @@ def build_mgraph_view(
     if len(json.dumps(view, ensure_ascii=False, separators=(",", ":"))) > 29_500:
         for nd in view["nodes"]:
             nd["top_raw_name"] = str(nd.get("top_raw_name") or "")[:64]
+            if isinstance(nd.get("kernels"), list) and len(nd["kernels"]) > 3:
+                nd["kernels"] = nd["kernels"][:3]
+        if len(json.dumps(view, ensure_ascii=False, separators=(",", ":"))) > 29_500:
+            for nd in view["nodes"]:
+                if isinstance(nd.get("kernels"), list) and len(nd["kernels"]) > 2:
+                    nd["kernels"] = nd["kernels"][:2]
         if len(json.dumps(view, ensure_ascii=False, separators=(",", ":"))) > 29_500:
             view["edges"] = [e for e in view["edges"] if e["kind"] != "stream_order" or e["on_cp"]][:36]
             view["stats"]["folded_edges"] = len(view["edges"])
@@ -5651,6 +5725,10 @@ def build_mgraph_view(
             view["causal_chain"]["edges"] = [
                 e for e in view["causal_chain"]["edges"] if e["src"] in kept_cc and e["dst"] in kept_cc
             ][:14]
+        if len(json.dumps(view, ensure_ascii=False, separators=(",", ":"))) > 29_500:
+            for nd in view["nodes"]:
+                if isinstance(nd.get("kernels"), list) and len(nd["kernels"]) > 1:
+                    nd["kernels"] = nd["kernels"][:1]
 
     return view
 

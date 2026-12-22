@@ -2406,6 +2406,28 @@
       btnProbe.addEventListener("click", () => {
         copyToClipboard(buildGraphSelectionProbe(sel), btnProbe, onToast, "已复制节点/边 RSI Probe 命令");
       });
+      const irJsonPre = el("pre", { class: "mg-ir-json", hidden: "" });
+      irJsonPre.hidden = true;
+      const btnIrJson = el("button", { class: "mg-copy-btn", text: "IR JSON", title: "展开/收起当前对象的底层 MGraph IR 结构 JSON" });
+      btnIrJson.addEventListener("click", () => {
+        const nextHidden = !irJsonPre.hidden;
+        irJsonPre.hidden = nextHidden;
+        btnIrJson.classList.toggle("active", !nextHidden);
+        if (!nextHidden && !irJsonPre.textContent) {
+          const edgesAll = mg.edges || [];
+          const snap = sel.kind === "node"
+            ? {
+                ir_layer: "OperationIR (folded OpNode) -> KernelIR",
+                node: d,
+                in_edges: edgesAll.filter((e) => e.dst === d.id),
+                out_edges: edgesAll.filter((e) => e.src === d.id),
+              }
+            : (sel.kind === "edge"
+              ? { ir_layer: "OperationIR Edge", edge: d }
+              : { ir_layer: "OperationIR Raw OpNode Instance (Alg.3 / CP)", op_node: d });
+          irJsonPre.textContent = JSON.stringify(snap, null, 2);
+        }
+      });
       const btnClr = el("button", { class: "mg-caliper-clr", text: "×", title: "清除选中" });
       btnClr.addEventListener("click", () => {
         graphSelected = null;
@@ -2417,6 +2439,7 @@
         el("span", { class: "mg-insp-sym", title: titleTxt, text: titleTxt }),
         btnJump,
         btnProbe,
+        btnIrJson,
         btnClr,
       ]);
       graphInspector.appendChild(headRow);
@@ -2466,6 +2489,199 @@
         impactReadout,
       ]);
       graphInspector.appendChild(wiRow);
+
+      // Two-Layer MGraph IR Inspector: OperationIR adjacency walk + OperationIR(1):KernelIR(N) breakdown
+      const irPanel = el("div", { class: "mg-ir-panel" });
+      const nodeMap = new Map((mg.nodes || []).map((n) => [n.id, n]));
+      const allEdges = mg.edges || [];
+
+      const mkHopBtn = (targetNode, prefix, edgeTag, edgeKind) => {
+        const cls = "mg-ir-hop" + (edgeKind === "collective" ? " coll" : (edgeKind === "sync_dma" ? " sync" : ""));
+        const txt = `${prefix}${truncateSvgText(targetNode ? targetNode.label : "?", 18)}${edgeTag ? ` · ${edgeTag}` : ""}`;
+        const btn = el("button", { class: cls, text: txt, title: targetNode ? `沿 IR 边跳转至 ${targetNode.id} (${targetNode.label})` : txt });
+        if (targetNode) {
+          btn.addEventListener("click", () => {
+            graphSelected = { kind: "node", data: targetNode };
+            renderGraphView();
+          });
+        }
+        return btn;
+      };
+
+      const edgeShortTag = (e) => {
+        if (e.kind === "collective") {
+          const pg = shortPgLabel(e.pg);
+          return `${pg} w${fmtNum(e.wait_ms, 0)}/c${fmtNum(e.body_ms, 0)}ms`;
+        }
+        if (e.kind === "sync_dma") return `sync ${fmtNum(e.blocked_ms, 1)}ms`;
+        return e.on_cp ? `stream(P) ×${e.count || 1}` : `stream ×${e.count || 1}`;
+      };
+
+      if (sel.kind === "node") {
+        const inEdges = allEdges.filter((e) => e.dst === d.id);
+        const outEdges = allEdges.filter((e) => e.src === d.id);
+        const irm = d.ir_meta || {};
+
+        // 1. OperationIR coordinates & adjacency walk
+        const adjSec = el("div", { class: "mg-ir-sec" });
+        const coordChips = [
+          el("span", { class: "mg-ir-title", text: "OperationIR 邻接与坐标" }),
+          el("span", { class: "mg-insp-chip", text: `id=${d.id}` }),
+        ];
+        if (irm.op_nodes != null) coordChips.push(el("span", { class: "mg-insp-chip", text: `OpNodes=${Number(irm.op_nodes).toLocaleString()}` }));
+        if (irm.kernels != null) coordChips.push(el("span", { class: "mg-insp-chip", text: `Kernels=${Number(irm.kernels).toLocaleString()}` }));
+        if (Array.isArray(irm.streams) && irm.streams.length) {
+          coordChips.push(el("span", { class: "mg-insp-chip", text: `Streams=[${irm.streams.join(",")}]` }));
+        }
+        if (irm.layers > 0) coordChips.push(el("span", { class: "mg-insp-chip", text: `Layers=${irm.layers}` }));
+        if (irm.mbs > 0) coordChips.push(el("span", { class: "mg-insp-chip", text: `MBs=${irm.mbs}` }));
+        adjSec.appendChild(el("div", { class: "mg-ir-head" }, coordChips));
+
+        const flowRow = el("div", { class: "mg-ir-flow" });
+        const inGrp = el("div", { class: "mg-ir-group" }, [
+          el("span", { class: "mg-ir-lbl", text: `上游 In (${inEdges.length})` }),
+        ]);
+        if (!inEdges.length) {
+          inGrp.appendChild(el("span", { class: "mg-ir-none", text: "起点（无前驱边）" }));
+        } else {
+          for (const e of inEdges.slice(0, 4)) {
+            inGrp.appendChild(mkHopBtn(nodeMap.get(e.src), "← ", edgeShortTag(e), e.kind));
+          }
+        }
+        const curPill = el("span", { class: "mg-ir-cur", text: truncateSvgText(d.label || d.id, 20) });
+        const outGrp = el("div", { class: "mg-ir-group" }, [
+          el("span", { class: "mg-ir-lbl", text: `下游 Out (${outEdges.length})` }),
+        ]);
+        if (!outEdges.length) {
+          outGrp.appendChild(el("span", { class: "mg-ir-none", text: "终点（无后继边）" }));
+        } else {
+          for (const e of outEdges.slice(0, 4)) {
+            outGrp.appendChild(mkHopBtn(nodeMap.get(e.dst), "", `${edgeShortTag(e)} →`, e.kind));
+          }
+        }
+        flowRow.append(inGrp, curPill, outGrp);
+        adjSec.appendChild(flowRow);
+        irPanel.appendChild(adjSec);
+
+        // 2. OperationIR (1) : KernelIR (N) constituent breakdown
+        let kList = Array.isArray(d.kernels) && d.kernels.length ? d.kernels : null;
+        let kApprox = false;
+        if (!kList) {
+          const hsList = (obs.kernel_hotspots && obs.kernel_hotspots.hotspots) || [];
+          const l1k = l1KeyFromLegacy(d.l1 || d.kind);
+          const matched = hsList.filter((h) => {
+            if (d.top_raw_name && h.name === d.top_raw_name) return true;
+            return l1KeyFromLegacy(h.category) === l1k;
+          }).slice(0, 4);
+          if (matched.length) {
+            kApprox = true;
+            const totM = matched.reduce((a, h) => a + finiteNum(h.per_rank_ms, 0), 0) || 1;
+            kList = matched.map((h) => ({
+              name: h.name,
+              ms_rk: finiteNum(h.per_rank_ms, 0),
+              pct: (100 * finiteNum(h.per_rank_ms, 0)) / totM,
+              calls_rk: Math.round(finiteNum(h.count, 0) / Math.max(1, finiteNum(h.active_ranks, ranks.length))),
+              mean_us: finiteNum(h.mean_us, 0),
+            }));
+          }
+        }
+        if (kList && kList.length) {
+          const kSec = el("div", { class: "mg-ir-sec" });
+          kSec.appendChild(
+            el("div", { class: "mg-ir-head" }, [
+              el("span", { class: "mg-ir-title", text: `KernelIR 下挂核构成 (1 OpNode : ${kList.length}${irm.kernels ? ` / ${Number(irm.kernels).toLocaleString()} calls` : ""} Kernels)` }),
+              ...(kApprox ? [el("span", { class: "mg-ir-none", text: "旧缓存近似归因（重新 ingest 后按阶段精确拆解）" })] : []),
+            ])
+          );
+          const l1Col = l1Color(d.l1 || d.kind, nsDark);
+          const kt = el("table", { class: "mg-ir-tbl" });
+          kt.appendChild(
+            el("thead", null, [
+              el("tr", null, [
+                el("th", { text: "KernelIR 核符号" }),
+                el("th", { class: "num", text: "节点内占比" }),
+                el("th", { class: "num", text: "ms/rk" }),
+                el("th", { class: "num", text: "Calls/rk" }),
+                el("th", { class: "num", text: "Avg µs" }),
+              ]),
+            ])
+          );
+          const kb = el("tbody");
+          for (const k of kList) {
+            const pctVal = Math.max(0, Math.min(100, finiteNum(k.pct, 0)));
+            const barWrap = el("span", { class: "mg-ir-bar-wrap" }, [
+              el("span", { class: "mg-ir-bar-fill", style: `width:${pctVal.toFixed(1)}%;background:${l1Col}` }),
+            ]);
+            kb.appendChild(
+              el("tr", null, [
+                el("td", { class: "mg-ir-knm", title: k.name, text: truncateSvgText(k.name, 48) }),
+                el("td", { class: "num" }, [barWrap, ` ${pctVal.toFixed(1)}%`]),
+                el("td", { class: "num", text: fmtNum(k.ms_rk, 2) }),
+                el("td", { class: "num", text: String(k.calls_rk != null ? k.calls_rk : "—") }),
+                el("td", { class: "num", text: fmtNum(k.mean_us, 1) }),
+              ])
+            );
+          }
+          kt.appendChild(kb);
+          kSec.appendChild(kt);
+          irPanel.appendChild(kSec);
+        }
+      } else if (sel.kind === "edge") {
+        const adjSec = el("div", { class: "mg-ir-sec" });
+        adjSec.appendChild(
+          el("div", { class: "mg-ir-head" }, [
+            el("span", { class: "mg-ir-title", text: "OperationIR 依赖边端点" }),
+            el("span", { class: "mg-insp-chip", text: `kind=${d.kind}` }),
+            ...(d.is_back_edge ? [el("span", { class: "mg-insp-chip", text: "back_edge (loop)" })] : []),
+          ])
+        );
+        const flowRow = el("div", { class: "mg-ir-flow" }, [
+          mkHopBtn(nodeMap.get(d.src), "源节点: ", "", d.kind),
+          el("span", { class: "mg-ir-cur", text: `── ${edgeShortTag(d)} ──▶` }),
+          mkHopBtn(nodeMap.get(d.dst), "目标节点: ", "", d.kind),
+        ]);
+        adjSec.appendChild(flowRow);
+        irPanel.appendChild(adjSec);
+      } else if (sel.kind === "cc_node") {
+        const cc = mg.causal_chain || {};
+        const ccMap = new Map((cc.nodes || []).map((n) => [n.id, n]));
+        const ccEdges = cc.edges || [];
+        const ccIn = ccEdges.filter((e) => e.dst === d.id);
+        const ccOut = ccEdges.filter((e) => e.src === d.id);
+        const adjSec = el("div", { class: "mg-ir-sec" });
+        adjSec.appendChild(
+          el("div", { class: "mg-ir-head" }, [
+            el("span", { class: "mg-ir-title", text: "OperationIR 原始 OpNode 因果链" }),
+            el("span", { class: "mg-insp-chip", text: `raw_node_id=${d.raw_node_id || d.id}` }),
+          ])
+        );
+        const mkCcHop = (targetCc, prefix) => {
+          const btn = el("button", {
+            class: "mg-ir-hop" + (targetCc && targetCc.role === "root_cause" ? " coll" : ""),
+            text: `${prefix}R${targetCc ? targetCc.rank : "?"} ${truncateSvgText(targetCc ? targetCc.label : "?", 20)}`,
+          });
+          if (targetCc) {
+            btn.addEventListener("click", () => {
+              graphSelected = { kind: "cc_node", data: targetCc };
+              renderGraphView();
+            });
+          }
+          return btn;
+        };
+        const flowRow = el("div", { class: "mg-ir-flow" });
+        const inGrp = el("div", { class: "mg-ir-group" }, [el("span", { class: "mg-ir-lbl", text: `前驱 (${ccIn.length})` })]);
+        if (!ccIn.length) inGrp.appendChild(el("span", { class: "mg-ir-none", text: "链起点" }));
+        else ccIn.forEach((e) => inGrp.appendChild(mkCcHop(ccMap.get(e.src), "← ")));
+        const outGrp = el("div", { class: "mg-ir-group" }, [el("span", { class: "mg-ir-lbl", text: `后继 (${ccOut.length})` })]);
+        if (!ccOut.length) outGrp.appendChild(el("span", { class: "mg-ir-none", text: "链终点" }));
+        else ccOut.forEach((e) => outGrp.appendChild(mkCcHop(ccMap.get(e.dst), "→ ")));
+        flowRow.append(inGrp, el("span", { class: "mg-ir-cur", text: `R${d.rank} · ${truncateSvgText(d.label || d.op, 18)}` }), outGrp);
+        adjSec.appendChild(flowRow);
+        irPanel.appendChild(adjSec);
+      }
+
+      if (irPanel.children.length) graphInspector.appendChild(irPanel);
+      graphInspector.appendChild(irJsonPre);
     }
 
     function renderDagSvg(mg, p, tk) {
@@ -3418,13 +3634,18 @@
       cpOnlyLbl.style.display = graphSubView === "dag" ? "" : "none";
 
       const rawOps = finiteNum(st.raw_op_nodes, 0);
+      const rawKernels = finiteNum(st.raw_kernels, finiteNum(obs.summary && obs.summary.kernel_events, 0));
       const foldedN = finiteNum(st.folded_nodes, (mg.nodes || []).length);
+      const foldedE = finiteNum(st.folded_edges, (mg.edges || []).length);
       const cpMs = finiteNum(st.critical_path_ms, 0);
-      const rawTxt = rawOps > 0 ? `${Math.round(rawOps).toLocaleString()} raw ops → ` : "";
       const fbTag = mg._synthesized ? " (fallback)" : "";
       graphSummarySpan.innerHTML = "";
-      if (rawTxt) graphSummarySpan.appendChild(document.createTextNode(rawTxt));
-      graphSummarySpan.appendChild(el("b", { text: `${foldedN} semantic nodes` }));
+      graphSummarySpan.appendChild(document.createTextNode("OperationIR: "));
+      if (rawOps > 0) graphSummarySpan.appendChild(document.createTextNode(`${Math.round(rawOps).toLocaleString()} OpNodes → `));
+      graphSummarySpan.appendChild(el("b", { text: `${foldedN} 节点 / ${foldedE} 边` }));
+      if (rawKernels > 0) {
+        graphSummarySpan.appendChild(document.createTextNode(` ← KernelIR: ${Math.round(rawKernels).toLocaleString()}`));
+      }
       graphSummarySpan.appendChild(document.createTextNode(" · |P| = "));
       graphSummarySpan.appendChild(el("b", { text: fmtDurAdaptive(cpMs) }));
       if (fbTag) graphSummarySpan.appendChild(document.createTextNode(fbTag));
