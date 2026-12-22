@@ -501,12 +501,16 @@ button.mg-phase-pill.clickable:hover { border-color: var(--nv-green, #76b900); c
 .mg-graph-svg-host { width: 100%; overflow-x: auto; overflow-y: hidden;
   background: #0c0d0f; padding: 4px 0; }
 .mg-graph-wrap.mg-nsight-light .mg-graph-svg-host { background: #ffffff; }
-.mg-dag-svg { display: block; min-width: 100%; height: auto; user-select: none; }
+.mg-dag-svg { display: block; width: 100%; max-width: 100%; height: auto; user-select: none; }
 .mg-dag-node { cursor: pointer; transition: opacity .12s ease; }
 .mg-dag-edge { transition: opacity .12s ease; }
+.mg-dag-edge-stream { pointer-events: none; }
+.mg-dag-svg.mg-dag-show-all-edges .mg-dag-edge-stream { pointer-events: auto; }
 .mg-dag-edge-clickable { cursor: pointer; }
-.mg-dag-svg.mg-dag-hover-active .mg-dag-node:not(.mg-dag-hi) { opacity: .28 !important; }
-.mg-dag-svg.mg-dag-hover-active .mg-dag-edge:not(.mg-dag-hi) { opacity: .12 !important; }
+.mg-dag-fold-pill:hover rect { stroke: var(--nv-green, #76b900); }
+.mg-dag-svg.mg-dag-hover-active .mg-dag-node:not(.mg-dag-hi) { opacity: .22 !important; }
+.mg-dag-svg.mg-dag-hover-active .mg-dag-edge.mg-dag-edge-key:not(.mg-dag-hi) { opacity: .14 !important; }
+.mg-dag-svg.mg-dag-hover-active .mg-dag-edge.mg-dag-edge-stream:not(.mg-dag-hi) { opacity: 0 !important; }
 .mg-dag-svg.mg-dag-hover-active .mg-dag-node.mg-dag-hi,
 .mg-dag-svg.mg-dag-hover-active .mg-dag-edge.mg-dag-hi { opacity: 1 !important; }
 .mg-graph-leg { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 14px;
