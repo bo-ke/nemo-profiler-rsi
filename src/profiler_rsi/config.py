@@ -1,13 +1,13 @@
 """RsiProfilingConfig: the single config source for profiler_rsi.
 
-Subclasses Megatron-Bridge's ProfilingConfig so the training loop reads it as the
+Subclasses Megatron-LM's ProfilingConfig so the training loop reads it as the
 base type (use_nsys_profiler / use_pytorch_profiler / profile_step_* / profile_ranks
 / nvtx_ranges / record_memory_history all work unchanged). The extra fields here are
 read only by the launch-layer shim and optional Phase-3 capture helpers, never by
 the core training loop unless opted in.
 
-Imports Megatron-Bridge, so this module is only imported at instantiate() time
-(pretrain.py:616, well after torch) — NOT from the pre-torch shim.
+Imports Megatron-LM, so this module is only imported at instantiate() time
+(well after torch) — NOT from the pre-torch shim.
 """
 
 from __future__ import annotations
@@ -15,7 +15,10 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import Any
 
-from megatron.bridge.training.config import ProfilingConfig
+try:
+    from megatron.training.config import ProfilingConfig
+except ImportError:  # pragma: no cover - legacy Megatron-Bridge fallback
+    from megatron.bridge.training.config import ProfilingConfig
 
 from profiler_rsi.paths import DEFAULT_OUT_DIR
 
@@ -61,17 +64,15 @@ class RsiProfilingConfig(ProfilingConfig):
     mgraph_tracker_out_dir: str = ""
     """Optional explicit output dir for tracker JSONL; defaults to resolved ``nsys_out_dir[/nsys_run_tag]``."""
 
-    def finalize(self) -> None:
-        # Keep base validation (mutual-exclusion + step-window asserts). Redirect the
-        # memory-snapshot path under the workspace if left at the bridge default.
+    def validate(self) -> None:
         from profiler_rsi.paths import resolve_out_dir
 
         assert self.mgraph_tracker_interval >= 1, (
             f"mgraph_tracker_interval must be >= 1, got {self.mgraph_tracker_interval}"
         )
-        if self.memory_snapshot_path.startswith("/nemo_run"):
+        if self.memory_snapshot_path.startswith("/nemo_run") or self.memory_snapshot_path == "snapshot.pickle":
             self.memory_snapshot_path = f"{resolve_out_dir(self.nsys_out_dir)}/snapshot.pickle"
-        super().finalize()
+        super().validate()
 
     def resolved_run_dir(self, *, create: bool = False) -> str:
         """Return the resolved workspace output directory for this profiling config."""
