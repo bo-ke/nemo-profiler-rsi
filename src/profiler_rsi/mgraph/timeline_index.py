@@ -163,36 +163,39 @@ def _build_overlap_states(
         else:
             raw.append((prev_t, hi_us, st))
 
-    # Drop tiny noise slivers if exceeding max_spans without creating gaps
+    # Fixed time-bin dominant-state downsampling when exceeding max_spans:
+    # avoids snowballing idle absorption and preserves idle/overlap/exposed fractions across all LODs.
     cur = raw
-    cur_gap = max(min_gap_us, 10.0)
-    span_total = max(hi_us - lo_us, 1000.0)
-    while len(cur) > max_spans and cur_gap < span_total:
-        cur_gap *= 2.0
-        nxt: list[tuple[float, float, int]] = []
-        for s, e, st in cur:
-            if nxt and nxt[-1][2] == st and s <= nxt[-1][1] + cur_gap:
-                nxt[-1] = (nxt[-1][0], max(nxt[-1][1], e), st)
-            elif nxt and (e - s) < cur_gap * 0.25 and (nxt[-1][1] - nxt[-1][0]) > (e - s) * 1.5:
-                nxt[-1] = (nxt[-1][0], max(nxt[-1][1], e), nxt[-1][2])
+    if len(cur) > max_spans and max_spans >= 1:
+        n_bins = int(max_spans)
+        span_us = hi_us - lo_us
+        bin_us = span_us / n_bins
+        merged_bins: list[tuple[float, float, int]] = []
+        r_idx = 0
+        n_raw = len(cur)
+        for k in range(n_bins):
+            b0 = lo_us + k * bin_us
+            b1 = hi_us if k == n_bins - 1 else (lo_us + (k + 1) * bin_us)
+            while r_idx < n_raw and cur[r_idx][1] <= b0:
+                r_idx += 1
+            by_st: dict[int, float] = defaultdict(float)
+            j = r_idx
+            while j < n_raw and cur[j][0] < b1:
+                ov = min(cur[j][1], b1) - max(cur[j][0], b0)
+                if ov > 0.0:
+                    by_st[cur[j][2]] += ov
+                if cur[j][1] <= b1:
+                    r_idx = j + 1
+                j += 1
+            if not by_st:
+                dom_st = 0
             else:
-                nxt.append((s, e, st))
-        cur = nxt
-
-    if len(cur) > max_spans:
-        n_c = len(cur)
-        kept = []
-        for k in range(max_spans):
-            a = (k * n_c) // max_spans
-            b = ((k + 1) * n_c) // max_spans
-            if b > a:
-                # Contiguous dominant-state span over bucket [a, b)
-                by_st: dict[int, float] = defaultdict(float)
-                for idx in range(a, b):
-                    by_st[cur[idx][2]] += cur[idx][1] - cur[idx][0]
-                dom_st = max(by_st.items(), key=lambda kv: kv[1])[0]
-                kept.append((cur[a][0], cur[b - 1][1], dom_st))
-        cur = kept
+                dom_st = max(by_st.items(), key=lambda kv: (kv[1], kv[0]))[0]
+            if merged_bins and merged_bins[-1][2] == dom_st:
+                merged_bins[-1] = (merged_bins[-1][0], b1, dom_st)
+            else:
+                merged_bins.append((b0, b1, dom_st))
+        cur = merged_bins
 
     return [[round(s / 1e3, 3), round(e / 1e3, 3), int(st)] for s, e, st in cur]
 
@@ -1232,13 +1235,15 @@ def _coalesce_dma_blocks(
                 out.append(x)
         return out
 
-    cur = _merge_dma(norm, gap_us)
-    eff_span_us = (float(span_ms) * 1e3) if (span_ms is not None and span_ms > 0) else max(1000.0, cur[-1][1] - cur[0][0])
+    eff_span_us = (float(span_ms) * 1e3) if (span_ms is not None and span_ms > 0) else max(1000.0, norm[-1][1] - norm[0][0])
     px_us = eff_span_us / max(max_items, 1)
-    g = max(gap_us, 20.0)
-    limit_g = max(g * 2.0, px_us * 2.5)
-    while len(cur) > max_items and g <= limit_g:
-        g *= 2.0
+    # Never weld distinct DMA bursts across wide idle gaps into fake solid bars.
+    max_gap_us = min(px_us * 0.5, 2000.0)
+    init_gap_us = min(max(0.0, float(gap_us)), max_gap_us)
+    cur = _merge_dma(norm, init_gap_us)
+    g = max(init_gap_us, 20.0)
+    while len(cur) > max_items and g < max_gap_us:
+        g = min(max_gap_us, g * 2.0)
         cur = _merge_dma(cur, g)
 
     truncated = False
@@ -1254,7 +1259,7 @@ def _coalesce_dma_blocks(
                 tot_busy = sum(cur[i][1] - cur[i][0] for i in range(a, b))
                 best = max(range(a, b), key=lambda i: cur[i][1] - cur[i][0])
                 rep = cur[best]
-                if tot_busy / max(1e-6, b_end - b_start) >= 0.45:
+                if (b_end - b_start) <= max(px_us * 2.0, 2000.0) and tot_busy / max(1e-6, b_end - b_start) >= 0.45:
                     kept.append([b_start, b_end, rep[2], rep[3], rep[4], rep[5]])
                 else:
                     kept.append(rep)
@@ -1319,23 +1324,25 @@ def _coalesce_comm_blocks(
                 out.append(x)
         return out
 
-    cur = norm
-    if gap_us > 50.0:
-        cur = _merge_comm(cur, gap_us, match_op=True, preserve_wait=True)
-
-    eff_span_us = (float(span_ms) * 1e3) if (span_ms is not None and span_ms > 0) else max(1000.0, cur[-1][1] - cur[0][0])
+    eff_span_us = (float(span_ms) * 1e3) if (span_ms is not None and span_ms > 0) else max(1000.0, norm[-1][1] - norm[0][0])
     px_us = eff_span_us / max(max_items, 1)
+    # Never weld distinct collectives across wide idle gaps into fake solid bars.
+    max_gap_us = min(px_us * 0.5, 2000.0)
+    init_gap_us = min(max(0.0, float(gap_us)), max_gap_us)
+
+    cur = norm
+    if init_gap_us > 50.0:
+        cur = _merge_comm(cur, init_gap_us, match_op=True, preserve_wait=True)
+
     if len(cur) > max_items:
-        g = max(gap_us, 25.0)
-        limit_g = max(g * 2.0, px_us * 2.0)
-        while len(cur) > max_items and g <= limit_g:
-            g *= 2.0
+        g = max(init_gap_us, 25.0)
+        while len(cur) > max_items and g < max_gap_us:
+            g = min(max_gap_us, g * 2.0)
             cur = _merge_comm(cur, g, match_op=True, preserve_wait=False)
     if len(cur) > max_items:
-        g = max(gap_us, 25.0)
-        limit_g = max(g * 2.0, px_us * 2.5)
-        while len(cur) > max_items and g <= limit_g:
-            g *= 2.0
+        g = max(init_gap_us, 25.0)
+        while len(cur) > max_items and g < max_gap_us:
+            g = min(max_gap_us, g * 2.0)
             cur = _merge_comm(cur, g, match_op=False, preserve_wait=False)
 
     truncated = False
@@ -1532,13 +1539,29 @@ def query_timeline_window(
             "SELECT 1 FROM sqlite_master WHERE type='table' AND name='nvtx'"
         ).fetchone() is not None
         if has_nvtx_tbl:
-            n_rows = cur.execute(
+            # Fetch all depth-0 outer phase spans (small set) separately from depth-1 modules.
+            d0_rows = cur.execute(
                 "SELECT rank, start_us, end_us, label, phase, depth FROM nvtx "
-                "WHERE rank >= ? AND rank <= ? AND end_us > ? AND start_us < ? "
-                "ORDER BY depth ASC, start_us ASC LIMIT 6000",
+                "WHERE depth = 0 AND rank >= ? AND rank <= ? AND end_us > ? AND start_us < ? "
+                "ORDER BY start_us ASC",
                 (min_r, max_r, lo_us, hi_us),
             ).fetchall()
-            for r, ns, ne, nlbl, nph, ndepth in n_rows:
+            for r, ns, ne, nlbl, nph, ndepth in d0_rows:
+                if r in want_set:
+                    per_rank_nvtx_raw[int(r)].append((float(ns), float(ne), str(nlbl), str(nph), int(ndepth)))
+
+            # For depth-1 module spans, filter sub-pixel noise and prioritize longest visible spans
+            # across the entire [lo_us, hi_us] window instead of truncating at t~2s via LIMIT 6000.
+            min_nvtx_vis_us = (hi_us - lo_us) / 500.0
+            d1_limit = max(2000, min(12000, 1000 * len(want_ranks)))
+            d1_rows = cur.execute(
+                "SELECT rank, start_us, end_us, label, phase, depth FROM nvtx "
+                "WHERE depth > 0 AND rank >= ? AND rank <= ? AND end_us > ? AND start_us < ? "
+                "AND (end_us - start_us) >= ? "
+                "ORDER BY (end_us - start_us) DESC LIMIT ?",
+                (min_r, max_r, lo_us, hi_us, min_nvtx_vis_us, d1_limit),
+            ).fetchall()
+            for r, ns, ne, nlbl, nph, ndepth in d1_rows:
                 if r in want_set:
                     per_rank_nvtx_raw[int(r)].append((float(ns), float(ne), str(nlbl), str(nph), int(ndepth)))
         else:

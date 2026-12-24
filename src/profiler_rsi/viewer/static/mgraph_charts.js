@@ -2017,7 +2017,7 @@
         syncPhaseHighlight();
         renderCaliperBar();
         draw();
-        scheduleLiveFetch();
+        scheduleLiveFetch(0);
       });
       pBar.appendChild(fBtn);
       phaseBtns.push({ key: "focus", btn: fBtn });
@@ -2036,7 +2036,7 @@
         syncPhaseHighlight();
         renderCaliperBar();
         draw();
-        scheduleLiveFetch();
+        scheduleLiveFetch(0);
       });
       pBar.appendChild(btn1s);
       phaseBtns.push({ key: "win1s", btn: btn1s });
@@ -2052,7 +2052,7 @@
       syncPhaseHighlight();
       renderCaliperBar();
       draw();
-      scheduleLiveFetch();
+      scheduleLiveFetch(0);
     });
     pBar.appendChild(allBtn);
     phaseBtns.push({ key: "all", btn: allBtn });
@@ -2077,7 +2077,7 @@
         syncPhaseHighlight();
         renderCaliperBar();
         draw();
-        scheduleLiveFetch();
+        scheduleLiveFetch(0);
       });
       pBar.appendChild(b);
       phaseBtns.push({ key, btn: b });
@@ -4125,6 +4125,13 @@
       return sl.lo_ms <= lo + eps && sl.hi_ms >= hi - eps;
     }
 
+    function sliceOverlapRatio(sl, lo, hi) {
+      if (!sl || !sl.per_rank) return 0;
+      const span = Math.max(1e-6, hi - lo);
+      const ov = Math.min(sl.hi_ms, hi) - Math.max(sl.lo_ms, lo);
+      return ov > 0 ? ov / span : 0;
+    }
+
     function getActiveSlice() {
       const curSpan = viewHi - viewLo;
       if (liveSlice && sliceCovers(liveSlice, viewLo, viewHi)) {
@@ -4135,6 +4142,20 @@
       }
       if (sliceCovers(sw.focus, viewLo, viewHi)) {
         return { slice: sw.focus, source: "focus" };
+      }
+      // Stale-while-fetch: keep rendering the previous high-res slice when it still overlaps
+      // >=30% of the viewport within 6x resolution, avoiding coarse overview solid-block flashes.
+      if (liveSlice && sliceOverlapRatio(liveSlice, viewLo, viewHi) >= 0.30) {
+        const liveSpan = Math.max(1, liveSlice.hi_ms - liveSlice.lo_ms);
+        if (liveSpan <= curSpan * 6.0 || liveSlice.lod_ms <= curSpan / 180) {
+          return { slice: liveSlice, source: "live-stale" };
+        }
+      }
+      if (sw.focus && sliceOverlapRatio(sw.focus, viewLo, viewHi) >= 0.30) {
+        const focSpan = Math.max(1, sw.focus.hi_ms - sw.focus.lo_ms);
+        if (focSpan <= curSpan * 6.0) {
+          return { slice: sw.focus, source: "focus-stale" };
+        }
       }
       return { slice: sw.overview, source: "overview" };
     }
@@ -4177,7 +4198,7 @@
       return lbl || ph;
     }
 
-    function scheduleLiveFetch() {
+    function scheduleLiveFetch(delayMs) {
       if (!canLiveFetch || disposed) return;
       const curSpan = viewHi - viewLo;
       if (sliceCovers(sw.focus, viewLo, viewHi) && (sw.focus.hi_ms - sw.focus.lo_ms) <= curSpan * 3.5) {
@@ -4189,13 +4210,15 @@
         return;
       }
       if (liveTimer) clearTimeout(liveTimer);
+      const waitMs = delayMs == null ? 180 : Math.max(0, Number(delayMs));
       liveTimer = setTimeout(async () => {
         liveTimer = null;
         if (disposed || !canvas.isConnected) return;
         if (liveAbort) { try { liveAbort.abort(); } catch (_) {} }
         liveAbort = typeof AbortController === "function" ? new AbortController() : null;
         const signal = liveAbort ? liveAbort.signal : undefined;
-        const margin = curSpan * 0.25;
+        const liveSpanNow = viewHi - viewLo;
+        const margin = liveSpanNow * 0.25;
         const reqLo = Math.max(0, viewLo - margin);
         const reqHi = Math.min(spanMs, viewHi + margin);
         const pw = Math.max(400, Math.round(lastCssW - lastPadL - PAD_R));
@@ -4236,7 +4259,7 @@
           if (err && err.name === "AbortError") return;
           setLivePill("", "○ 概览回退");
         }
-      }, 180);
+      }, waitMs);
     }
 
     const PAD_R = 14;
@@ -4403,10 +4426,15 @@
     function drawMinimap(p, tk, cssW, padL, pw, dpr) {
       const mctx = minimapCanvas.getContext && minimapCanvas.getContext("2d");
       if (!mctx) return;
-      minimapCanvas.width = Math.round(cssW * dpr);
-      minimapCanvas.height = Math.round(MM_H * dpr);
+      const targetW = Math.round(cssW * dpr);
+      const targetH = Math.round(MM_H * dpr);
+      if (minimapCanvas.width !== targetW || minimapCanvas.height !== targetH) {
+        minimapCanvas.width = targetW;
+        minimapCanvas.height = targetH;
+      }
       minimapCanvas.style.height = MM_H + "px";
       mctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+      mctx.clearRect(0, 0, cssW, MM_H);
 
       mctx.fillStyle = p.mmBg;
       mctx.fillRect(0, 0, cssW, MM_H);
@@ -4845,11 +4873,16 @@
       // 1. Top 48px Nsight Minimap
       drawMinimap(p, tk, cssW, padL, pw, dpr);
 
-      // 2. Main Canvas setup
-      canvas.width = Math.round(cssW * dpr);
-      canvas.height = Math.round(totalH * dpr);
+      // 2. Main Canvas setup (only resize backing store when pixel dims actually change)
+      const targetW = Math.round(cssW * dpr);
+      const targetH = Math.round(totalH * dpr);
+      if (canvas.width !== targetW || canvas.height !== targetH) {
+        canvas.width = targetW;
+        canvas.height = targetH;
+      }
       canvas.style.height = totalH + "px";
       ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+      ctx.clearRect(0, 0, cssW, totalH);
 
       const vSpan = Math.max(1e-6, viewHi - viewLo);
       const tx = (ms) => padL + ((ms - viewLo) / vSpan) * pw;
@@ -5965,7 +5998,7 @@
       nsDarkManual = true;
       applySurfaceTheme(false);
     });
-    rankSel.addEventListener("change", () => { curRank = rankSel.value; renderCaliperBar(); draw(); scheduleLiveFetch(); });
+    rankSel.addEventListener("change", () => { curRank = rankSel.value; renderCaliperBar(); draw(); scheduleLiveFetch(0); });
     barChk.addEventListener("change", () => { showBarriers = barChk.checked; draw(); });
     btnZIn.addEventListener("click", () => zoomAround(0.6, 0.5));
     btnZOut.addEventListener("click", () => zoomAround(1.7, 0.5));
@@ -5976,7 +6009,7 @@
       syncPhaseHighlight();
       renderCaliperBar();
       draw();
-      scheduleLiveFetch();
+      scheduleLiveFetch(0);
     });
 
     // Global listeners & observers with guaranteed cleanup
@@ -6089,7 +6122,7 @@
           }
         }
         syncModeVisibility();
-        if (mode !== "graph") scheduleLiveFetch();
+        if (mode !== "graph") scheduleLiveFetch(0);
         if (typeof card.scrollIntoView === "function") {
           try { card.scrollIntoView({ behavior: "smooth", block: "nearest" }); } catch (_) {}
         }
@@ -6123,12 +6156,12 @@
         rafId = null;
         if (mode !== "graph") {
           draw();
-          if (hasInitialWindow) scheduleLiveFetch();
+          if (hasInitialWindow) scheduleLiveFetch(0);
         }
       });
     } else if (mode !== "graph") {
       draw();
-      if (hasInitialWindow) scheduleLiveFetch();
+      if (hasInitialWindow) scheduleLiveFetch(0);
     }
 
     return card;
