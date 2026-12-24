@@ -1202,6 +1202,17 @@
     if (!raw) return "NCCL";
     const s = raw.replace(/\[[^\]]*\]/g, "").trim();
     const u = s.toUpperCase();
+    if (u === "GTP_REMAT" || u.startsWith("GTP_WEIGHT_REMAT")) return "GTP";
+    if (
+      u === "EXPT_GTP_REMAT" ||
+      u === "EXPERT_GTP_REMAT" ||
+      u.startsWith("EXPERT_GTP_WEIGHT_REMAT") ||
+      u.startsWith("EXPT_GTP_WEIGHT_REMAT") ||
+      u.startsWith("EGTP")
+    ) {
+      return "EGTP";
+    }
+    if (u.startsWith("DATA_PARALLEL_GROUP_WITH_") && u.includes("GTP")) return "DP+GTP";
     if (u.includes("EXPERT_DATA") || u === "EDP") return "EDP";
     if (u.includes("EXPERT") || u === "EP") return "EP";
     if (u.includes("CONTEXT") || u === "CP") return "CP";
@@ -1209,6 +1220,16 @@
     if (u.includes("PIPELINE") || u === "PP") return "PP";
     if (u.includes("DATA") || u === "DP") return "DP";
     return s.length > 14 ? s.slice(0, 12) + "…" : s;
+  }
+
+  function matchesSpotlightPg(spot, pg) {
+    if (!spot || !String(spot).startsWith("comm_pg:")) return false;
+    const want = String(spot).slice(8).trim();
+    const raw = String(pg || "").trim();
+    if (!want || !raw) return false;
+    if (raw === want) return true;
+    const norm = (v) => v.replace(/\[[^\]]*\]/g, "").trim().toLowerCase();
+    return norm(raw) === norm(want);
   }
 
   function truncateSvgText(text, maxChars) {
@@ -1925,7 +1946,7 @@
 
     function spotToLane(sp) {
       if (!sp) return "";
-      if (sp === "comm_wait" || sp === "comm_body" || sp === "comm") return "comm";
+      if (sp === "comm_wait" || sp === "comm_body" || sp === "comm" || String(sp).startsWith("comm_pg:")) return "comm";
       if (sp === "dma") return "dma";
       if (sp === "overlap") return "";
       return "compute";
@@ -2119,8 +2140,23 @@
       return hoverCat != null ? hoverCat : lockedCat;
     }
 
+    const pgSpotDot = el("i", { class: "mg-l1-sw" });
+    const pgSpotTxt = el("span", { text: "" });
+    const pgSpotChip = el("button", {
+      class: "mg-l1-chip active",
+      hidden: "",
+      title: "点击清除 Process Group 高亮 (Esc)",
+    }, [pgSpotDot, pgSpotTxt]);
+    pgSpotChip.addEventListener("click", () => {
+      lockedCat = null;
+      hoverCat = null;
+      syncL1Chips();
+      draw();
+    });
+
     function syncL1Chips() {
       const act = activeSpotlight();
+      const isPgAct = act != null && String(act).startsWith("comm_pg:");
       for (const ch of l1Chips) {
         const col = nsDark ? ch.item.colorDark : ch.item.colorLight;
         if (ch.sw) {
@@ -2135,6 +2171,15 @@
         const isDimmed = act != null && !ch.item.isAll && ch.item.key !== act;
         ch.btn.classList.toggle("active", isActive);
         ch.btn.classList.toggle("dimmed", isDimmed);
+      }
+      if (isPgAct) {
+        const pgRaw = String(act).slice(8);
+        pgSpotDot.style.background = nsDark ? "#d95353" : "#c23333";
+        pgSpotTxt.textContent = `PG: ${shortPgLabel(pgRaw)} ×`;
+        pgSpotChip.title = `当前高亮 ${pgRaw}（点击或按 Esc 清除）`;
+        pgSpotChip.hidden = false;
+      } else {
+        pgSpotChip.hidden = true;
       }
     }
 
@@ -2167,6 +2212,7 @@
       l1Bar.appendChild(chip);
       l1Chips.push({ item, btn: chip, sw: swDot });
     }
+    l1Bar.appendChild(pgSpotChip);
     syncL1Chips();
     card.appendChild(l1Bar);
 
@@ -5123,6 +5169,7 @@
 
       function drawCommBlocks(list, rankKey, y, h, showLabels) {
         if (!list) return;
+        const isPgSpot = spot != null && String(spot).startsWith("comm_pg:");
         for (let i = 0; i < list.length; i++) {
           const it = list[i];
           const s = Number(it[0]), e = Number(it[1]);
@@ -5132,6 +5179,7 @@
           const pg = String(it[4] || "");
           const isStrag = Boolean(it[5]);
           const isSel = isSamePinned("comm", rankKey, s, e);
+          const pgMatch = isPgSpot && matchesSpotlightPg(spot, pg);
 
           // 1. Barrier Wait (w_p): [s, rv] crisp diagonal amber hatch
           if (rv > s + 0.002) {
@@ -5140,7 +5188,7 @@
             const ww = Math.max(1.0, wx2 - wx1);
             const wMs = rv - s;
             const wLbl = showLabels ? `WAIT ${fmtDurAdaptive(wMs)}` : "";
-            const dimmed = spot != null && spot !== "comm_wait" && spot !== "comm";
+            const dimmed = spot != null && (isPgSpot ? !pgMatch : (spot !== "comm_wait" && spot !== "comm"));
             drawNsightBlock(ctx, wx1, y, ww, h, hatchWait, wLbl, p.commWait, p.commWait, p, tk, {
               dimmed,
               selected: isSel,
@@ -5152,9 +5200,9 @@
             const bx1 = Math.max(padL, tx(rv));
             const bx2 = Math.min(padL + pw, tx(e));
             const bw = Math.max(1.0, bx2 - bx1);
-            const pgShort = pg.replace(/_GROUP.*$/i, "").replace(/\[.*\]$/, "").slice(0, 12);
+            const pgShort = pg ? shortPgLabel(pg) : "";
             const bLbl = showLabels ? (pgShort ? `${pgShort} ${op}` : op) : "";
-            const dimmed = spot != null && spot !== "comm_body" && spot !== "comm";
+            const dimmed = spot != null && (isPgSpot ? !pgMatch : (spot !== "comm_body" && spot !== "comm"));
             drawNsightBlock(ctx, bx1, y, bw, h, p.commBody, bLbl, "#ffffff", null, p, tk, {
               dimmed,
               selected: isSel,
@@ -5570,13 +5618,18 @@
         if (hit) {
           const s = Number(hit[0]), e = Number(hit[1]);
           const rv = hit[2] != null ? Math.max(s, Math.min(e, Number(hit[2]))) : s;
-          const sym = resolveSymbol(slice, hit[6], `${hit[4] || "NCCL"} ${hit[3] || "Comm"}`);
+          const pgStr = String(hit[4] || "");
+          const pgTag = pgStr ? shortPgLabel(pgStr) : "";
+          const badge = pgTag
+            ? (hit[5] ? `NCCL · ${pgTag} · STRAGGLER` : `NCCL · ${pgTag}`)
+            : (hit[5] ? "NCCL · STRAGGLER" : "NCCL");
+          const sym = resolveSymbol(slice, hit[6], `${pgStr || "NCCL"} ${hit[3] || "Comm"}`);
           return {
             kind: "comm", rank: rk, s, e,
-            badge: hit[5] ? "NCCL · STRAGGLER" : "NCCL",
+            badge,
             badgeBg: p.commBody, badgeFg: "#ffffff",
             symbol: sym,
-            pg: String(hit[4] || ""),
+            pg: pgStr,
             waitMs: Math.max(0, rv - s),
             bodyMs: Math.max(0, e - rv),
             straggler: hit[5] ? rk : null,
@@ -5681,7 +5734,10 @@
           const rv = cmHit[2] != null ? Math.max(s, Math.min(e, Number(cmHit[2]))) : s;
           const wMs = Math.max(0, rv - s), bMs = Math.max(0, e - rv);
           const part = tMs < rv ? "WAIT (w_p)" : "BODY (c_p)";
-          html += `<br>NCCL ${part}: <b>${esc(cmHit[3] || "Comm")}</b> · ${esc(cmHit[4] || "")}<br>wait=${fmtDurAdaptive(wMs)} · body=${fmtDurAdaptive(bMs)}${cmHit[5] ? " · <b>straggler</b>" : ""}`;
+          const pgStr = String(cmHit[4] || "");
+          const pgTag = pgStr ? shortPgLabel(pgStr) : "";
+          const badge = pgTag ? `NCCL · ${pgTag}` : "NCCL";
+          html += `<br><b>${esc(badge)}</b> ${part}: <b>${esc(cmHit[3] || "Comm")}</b>${pgStr ? ` · ${esc(pgStr)}` : ""}<br>wait=${fmtDurAdaptive(wMs)} · body=${fmtDurAdaptive(bMs)}${cmHit[5] ? " · <b>straggler</b>" : ""}`;
         }
         if (hHit) html += `<br>DMA HtoD: <b>${esc(resolveSymbol(slice, hHit[3], hHit[2] || "H2D").slice(0, 56))}</b> (Δ${fmtDurAdaptive(Number(hHit[1]) - Number(hHit[0]))})`;
         if (dHit) html += `<br>DMA DtoH: <b>${esc(resolveSymbol(slice, dHit[3], dHit[2] || "D2H").slice(0, 56))}</b> (Δ${fmtDurAdaptive(Number(dHit[1]) - Number(dHit[0]))})`;
@@ -6128,7 +6184,7 @@
         }
       },
       spotlight(catKey) {
-        lockedCat = catKey || null;
+        lockedCat = (catKey && lockedCat === catKey) ? null : (catKey || null);
         hoverCat = null;
         syncL1Chips();
         if (mode === "graph") {
@@ -6140,6 +6196,9 @@
         if (typeof card.scrollIntoView === "function") {
           try { card.scrollIntoView({ behavior: "smooth", block: "nearest" }); } catch (_) {}
         }
+      },
+      getSpotlight() {
+        return lockedCat;
       },
       spanMs,
       focusWindow: fw,
@@ -7493,7 +7552,7 @@
             const pad = Math.max(25, dur * 1.8);
             swimApi.jumpTo(bStart - pad, bEnd + pad, {
               mode: "multi",
-              spotlight: Number(worstB.wait_ms || 0) > 0.5 ? "comm_wait" : "comm_body",
+              spotlight: worstB.pg ? ("comm_pg:" + worstB.pg) : (Number(worstB.wait_ms || 0) > 0.5 ? "comm_wait" : "comm_body"),
               caliperLo: bStart,
               caliperHi: bEnd,
             });
@@ -8009,20 +8068,25 @@
                   } else {
                     swimApi.spotlight("dma");
                   }
-                } else if (r.worstBarrier) {
-                  const b = r.worstBarrier;
-                  const bStart = b.start_ms != null ? Number(b.start_ms) : Math.max(0, Number(b.t_ms) - Number(b.wait_ms || 0));
-                  const bEnd = b.end_ms != null ? Number(b.end_ms) : (Number(b.t_ms) + Number(b.dur_ms || 1));
-                  const dur = Math.max(2, bEnd - bStart);
-                  const pad = Math.max(25, dur * 1.8);
-                  swimApi.jumpTo(bStart - pad, bEnd + pad, {
-                    mode: "multi",
-                    spotlight: Number(b.wait_ms || 0) > 0.5 ? "comm_wait" : "comm_body",
-                    caliperLo: bStart,
-                    caliperHi: bEnd,
-                  });
                 } else {
-                  swimApi.spotlight("comm_body");
+                  const pgSpot = "comm_pg:" + r.name;
+                  if (swimApi.getSpotlight && swimApi.getSpotlight() === pgSpot) {
+                    swimApi.spotlight(null);
+                  } else if (r.worstBarrier) {
+                    const b = r.worstBarrier;
+                    const bStart = b.start_ms != null ? Number(b.start_ms) : Math.max(0, Number(b.t_ms) - Number(b.wait_ms || 0));
+                    const bEnd = b.end_ms != null ? Number(b.end_ms) : (Number(b.t_ms) + Number(b.dur_ms || 1));
+                    const dur = Math.max(2, bEnd - bStart);
+                    const pad = Math.max(25, dur * 1.8);
+                    swimApi.jumpTo(bStart - pad, bEnd + pad, {
+                      mode: "multi",
+                      spotlight: pgSpot,
+                      caliperLo: bStart,
+                      caliperHi: bEnd,
+                    });
+                  } else {
+                    swimApi.spotlight(pgSpot);
+                  }
                 }
               });
             }
