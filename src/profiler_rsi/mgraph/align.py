@@ -189,7 +189,40 @@ def _classify_nccl_collective(name: str) -> str:
         return "Broadcast"
     if "alltoall" in low or "all_to_all" in low or "deep_ep" in low:
         return "AllToAll"
+    if "multimem" in low or "nvls" in low or "symm_mem" in low:
+        return "NVLS_Multimem"
     return "OtherComm"
+
+
+_GTP_PG_DOMAIN_MAP: dict[str, str] = {
+    "gtp_weight_remat_group": "gtp_remat",
+    "gtp_weight_remat": "gtp_remat",
+    "gtp_remat": "gtp_remat",
+    "expert_gtp_weight_remat_group": "expt_gtp_remat",
+    "expt_gtp_weight_remat_group": "expt_gtp_remat",
+    "expert_gtp_weight_remat": "expt_gtp_remat",
+    "expt_gtp_weight_remat": "expt_gtp_remat",
+    "expert_gtp_remat": "expt_gtp_remat",
+    "expt_gtp_remat": "expt_gtp_remat",
+    "egtp_weight_remat": "expt_gtp_remat",
+    "egtp_remat": "expt_gtp_remat",
+}
+
+
+def _normalize_pg_domain(pg_desc: str, pg_name: str = "") -> str:
+    """Canonicalize Megatron-LM GTP weight-remat PG descriptions via exact match.
+
+    Compound Megatron groups (e.g. ``DATA_PARALLEL_GROUP_WITH_GTP_REMAT``,
+    ``DATA_PARALLEL_GROUP_WITH_CP_WITH_GTP_REMAT``,
+    ``EXPERT_DATA_PARALLEL_GROUP_WITH_GTP_REMAT``,
+    ``EXPERT_TENSOR_MODEL_PIPELINE_PARALLEL_GROUP_WITH_EGTP``) are preserved
+    verbatim so they never collide with ``gtp_remat`` or ``expt_gtp_remat``.
+    """
+    raw = (pg_desc or pg_name or "").strip()
+    if not raw:
+        return ""
+    key = raw.lower().replace("-", "_")
+    return _GTP_PG_DOMAIN_MAP.get(key, raw)
 
 
 def _build_operation_ir_from_kernels(
@@ -650,7 +683,7 @@ def _parse_chrome_trace_raw(
                         pg_ranks = None
                     pg_name = str(args.get("Process Group Name") or "").strip()
                     pg_desc = str(args.get("Process Group Description") or "").strip()
-                    pg_domain = pg_desc if pg_desc else pg_name
+                    pg_domain = _normalize_pg_domain(pg_desc, pg_name)
                     if pg_ranks is not None:
                         entry = {
                             "pg_ranks": pg_ranks,

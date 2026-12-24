@@ -167,6 +167,9 @@ def classify_kernel_detailed(name: str, cat: str = "") -> tuple[str, str, bool, 
             "reducescatter",
             "reduce_scatter",
             "nvshmem",
+            "multimem",
+            "symm_mem",
+            "nvls",
         )
     ):
         return "Comm", "comm", True, False, None
@@ -392,20 +395,21 @@ def short_kernel_label(name: str, category: str = "", op_name: str = "") -> str:
         if "combine" in low:
             return "MoE_Combine"
         return "MoE_A2A"
-    if "nccl" in low or cat_low == "comm":
+    is_nvls = "multimem" in low or "symm_mem" in low or "nvls" in low
+    if "nccl" in low or is_nvls or cat_low == "comm":
         if "sendrecv" in low:
             return "ncclSendRecv"
         if "allreduce" in low or "all_reduce" in low:
-            return "ncclAllReduce"
+            return "nvlsAllReduce" if is_nvls else "ncclAllReduce"
         if "allgather" in low or "all_gather" in low:
-            return "ncclAllGather"
+            return "nvlsAllGather" if is_nvls else "ncclAllGather"
         if "reducescatter" in low or "reduce_scatter" in low:
-            return "ncclReduceScatter"
+            return "nvlsReduceScatter" if is_nvls else "ncclReduceScatter"
         if "alltoall" in low or "all_to_all" in low:
             return "ncclAllToAll"
         if "broadcast" in low:
             return "ncclBroadcast"
-        return "ncclComm"
+        return "nvlsMultimem" if is_nvls else "ncclComm"
 
     # Attention / QSA / Flash
     if "gqa" in low or "qsa" in low:

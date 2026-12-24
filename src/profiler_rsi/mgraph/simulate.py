@@ -318,11 +318,18 @@ def equalize_group(kind_or_kinds: str | Iterable[str], *, scope: str = "ep") -> 
     return _transform
 
 
-def hide_comm_or_memcpy(kind_or_kinds: str | Iterable[str], *, overlap_ratio: float = 1.0) -> TransformFn:
+def hide_comm_or_memcpy(
+    kind_or_kinds: str | Iterable[str],
+    *,
+    overlap_ratio: float = 1.0,
+    comm_scopes: str | Iterable[str] | None = None,
+) -> TransformFn:
     """Model hiding exposed communication or D2H/H2D memcpy behind concurrent compute streams.
 
     ``overlap_ratio=1.0`` models completely hiding the exposed portion of matching nodes
     (e.g. moving synchronous H2D/D2H master offload onto overlapped copy streams).
+    When ``comm_scopes`` is set (e.g. ``"gtp_remat"`` or ``("gtp_remat", "expt_gtp_remat")``),
+    only nodes whose ``comm_scope`` matches one of those scopes are hidden.
     """
     if (
         isinstance(overlap_ratio, bool)
@@ -333,6 +340,11 @@ def hide_comm_or_memcpy(kind_or_kinds: str | Iterable[str], *, overlap_ratio: fl
         raise ValueError(f"overlap_ratio must be finite and in [0, 1], got {overlap_ratio!r}")
     ratio = float(overlap_ratio)
     targets = _as_kind_set(kind_or_kinds)
+    scope_filter: set[str] | None = None
+    if comm_scopes is not None:
+        scope_filter = _as_kind_set(comm_scopes)
+        if not scope_filter:
+            raise ValueError(f"comm_scopes must be non-empty when provided, got {comm_scopes!r}")
 
     def _transform(inst: ExecutionInstance) -> ExecutionInstance:
         out = inst.clone()
@@ -345,6 +357,8 @@ def hide_comm_or_memcpy(kind_or_kinds: str | Iterable[str], *, overlap_ratio: fl
             if not n.is_valid:
                 continue
             if n.kind not in targets and n.op not in targets:
+                continue
+            if scope_filter is not None and (n.comm_scope not in scope_filter):
                 continue
             if n.comm_semantics.is_standalone_collective() and n.comm_body_us is not None:
                 n.comm_body_us = n.comm_body_us * (1.0 - ratio)
