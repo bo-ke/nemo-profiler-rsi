@@ -1,4 +1,4 @@
-"""Focused regression tests for MGraph View (mgraph_view.v1) & Agent-RSI graph_skeleton."""
+"""Focused regression tests for Execution Graph View (execution_graph_view.v1) & Agent-RSI graph_skeleton."""
 
 from __future__ import annotations
 
@@ -7,7 +7,7 @@ import json
 import unittest
 
 from profiler_rsi import agent_rsi
-from profiler_rsi.mgraph import (
+from profiler_rsi.execution_graph import (
     CommSemantics,
     Edge,
     EdgeKind,
@@ -16,7 +16,7 @@ from profiler_rsi.mgraph import (
     OpNode,
     TopologySpec,
     build_cache_payload,
-    build_mgraph_view,
+    build_execution_graph_view,
     diagnose,
     observe,
 )
@@ -236,15 +236,15 @@ def _make_single_rank_inst() -> ExecutionInstance:
     return inst
 
 
-class MGraphViewTest(unittest.TestCase):
+class ExecutionGraphViewTest(unittest.TestCase):
     def test_multirank_schema_cp_non_divided_per_rank_and_acyclicity(self) -> None:
         inst = _make_multirank_straggler_inst(n_ranks=4, inject_straggler=True)
-        obs = observe(inst, include_mgraph_view=False)
+        obs = observe(inst, include_execution_graph_view=False)
         diag = diagnose(inst, tau_ms=0.1, theta_ms=1.0)
-        view = build_mgraph_view(inst, obs, diag)
+        view = build_execution_graph_view(inst, obs, diag)
 
         # Schema & JSON size guard (< 30 KB)
-        self.assertEqual(view["schema"], "mgraph_view.v1")
+        self.assertEqual(view["schema"], "execution_graph_view.v1")
         raw_bytes = len(json.dumps(view, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
         self.assertLess(raw_bytes, 30_000)
 
@@ -291,19 +291,19 @@ class MGraphViewTest(unittest.TestCase):
         self.assertGreaterEqual(len(coll_edges), 1)
         self.assertTrue(any((e["wait_ms"] or 0.0) > 5.0 and e["straggler_rank"] == 1 for e in coll_edges))
 
-        # Alg. 3 root cause mode populated & root node flagged
+        # Root-Cause root cause mode populated & root node flagged
         self.assertTrue(attn["is_root_cause"])
         self.assertGreater(attn["root_evidence_ms"], 5.0)
         cc = view["causal_chain"]
         self.assertTrue(cc["available"])
-        self.assertEqual(cc["mode"], "alg3_root_cause")
+        self.assertEqual(cc["mode"], "root_cause_propagation")
         self.assertGreaterEqual(len(cc["nodes"]), 2)
         self.assertGreaterEqual(len(cc["edges"]), 1)
         self.assertTrue(any(n["role"] == "root_cause" and n["rank"] == 1 for n in cc["nodes"]))
 
     def test_single_rank_falls_back_to_critical_path_backbone_and_sync_dma(self) -> None:
         inst = _make_single_rank_inst()
-        obs = observe(inst, include_mgraph_view=False)
+        obs = observe(inst, include_execution_graph_view=False)
         # Inject synthetic device_sync_serialization to verify sync_dma edge wiring
         obs["device_sync_serialization"] = {
             "applicable": True,
@@ -312,9 +312,9 @@ class MGraphViewTest(unittest.TestCase):
             "top_sync_events": [{"start_ms": 6.0, "dur_ms": 3.5, "rank": 0}],
             "side_stream_breakdown": [{"category": "HtoD"}],
         }
-        view = build_mgraph_view(inst, obs, diag=None)
+        view = build_execution_graph_view(inst, obs, diag=None)
 
-        self.assertEqual(view["schema"], "mgraph_view.v1")
+        self.assertEqual(view["schema"], "execution_graph_view.v1")
         _assert_forward_edges_acyclic(view)
 
         # Sync barrier node + sync_dma edge created
@@ -365,9 +365,9 @@ class MGraphViewTest(unittest.TestCase):
                     inst.edges.append(Edge(src=prev_by_rank[r], dst=nid, kind=EdgeKind.STREAM_ORDER))
                 prev_by_rank[r] = nid
 
-        obs = observe(inst, include_mgraph_view=True)
-        view = obs["mgraph_view"]
-        self.assertEqual(view["schema"], "mgraph_view.v1")
+        obs = observe(inst, include_execution_graph_view=True)
+        view = obs["execution_graph_view"]
+        self.assertEqual(view["schema"], "execution_graph_view.v1")
         self.assertLessEqual(len(view["nodes"]), 32)
         self.assertLessEqual(len(view["edges"]), 56)
         _assert_forward_edges_acyclic(view)
@@ -384,10 +384,10 @@ class MGraphViewTest(unittest.TestCase):
             theta_ms=1.0,
             what_if_mode="off",
         )
-        # build_cache_payload must attach diag-enriched mgraph_view
-        mv = payload["observe"]["mgraph_view"]
-        self.assertEqual(mv["schema"], "mgraph_view.v1")
-        self.assertEqual(mv["causal_chain"]["mode"], "alg3_root_cause")
+        # build_cache_payload must attach diag-enriched execution_graph_view
+        mv = payload["observe"]["execution_graph_view"]
+        self.assertEqual(mv["schema"], "execution_graph_view.v1")
+        self.assertEqual(mv["causal_chain"]["mode"], "root_cause_propagation")
 
         brief = agent_rsi.build_brief("/tmp/synthetic_4rank_nsys", payload)
         gs = brief["graph_skeleton"]
@@ -413,10 +413,10 @@ class MGraphViewTest(unittest.TestCase):
         parsed_tight = json.loads(json_tight)
         self.assertEqual(parsed_tight["schema_version"], agent_rsi.BRIEF_SCHEMA)
 
-        # Markdown rendering includes MGraph Dependency Skeleton and respects --max-chars 8000
+        # Markdown rendering includes Execution Graph Dependency Skeleton and respects --max-chars 8000
         md = agent_rsi.format_brief_md(brief, max_chars=8000)
         self.assertLessEqual(len(md), 8000)
-        self.assertIn("## MGraph Dependency Skeleton", md)
+        self.assertIn("## Execution Graph Dependency Skeleton", md)
         self.assertIn("**CP Nodes**:", md)
         self.assertIn("**Top Causal Chain**:", md)
 

@@ -18,7 +18,7 @@ import re
 import sqlite3
 from typing import Any, Callable
 
-from profiler_rsi.mgraph.ir import ExecutionInstance
+from profiler_rsi.execution_graph.ir import ExecutionInstance
 from profiler_rsi import taxonomy
 
 TIMELINE_INDEX_SCHEMA = "timeline.v1"

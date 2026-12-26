@@ -1,4 +1,4 @@
-"""Read-only MGraph observation & root-cause diagnosis passes (Section 3.2 & 3.3).
+"""Read-only Execution Graph observation & root-cause diagnosis passes.
 
 All functions are pure read-only measurement passes over an ``ExecutionInstance``
 returning plain JSON-serializable ``dict`` payloads (matching ``profiler_rsi.analyze``).
@@ -16,8 +16,8 @@ import statistics
 from typing import Any
 
 from profiler_rsi import taxonomy
-from profiler_rsi.mgraph.ir import EdgeKind, ExecutionInstance, OpNode
-from profiler_rsi.mgraph import timeline_index as _tindex
+from profiler_rsi.execution_graph.ir import EdgeKind, ExecutionInstance, OpNode
+from profiler_rsi.execution_graph import timeline_index as _tindex
 
 
 # ---------- Interval union & index helpers ----------
@@ -293,7 +293,7 @@ def pipeline_bubbles(inst: ExecutionInstance) -> dict[str, Any]:
 # ---------- Pass 2: Critical path and outlier impact (Algorithm 2) ----------
 
 def critical_path(inst: ExecutionInstance, *, min_samples_for_outlier: int = 4) -> dict[str, Any]:
-    """Duration-weighted longest path P, kind shares phi_k, and Tukey outlier impact Omega_P (Alg. 2)."""
+    """Duration-weighted longest path P, kind shares phi_k, and Tukey outlier impact Omega_P."""
     valid_ids = {nid for nid, n in inst.nodes.items() if n.is_valid}
     if not valid_ids:
         return {
@@ -623,7 +623,7 @@ def comm_overlap(inst: ExecutionInstance) -> dict[str, Any]:
     }
 
 
-# ---------- Pass 4: Host-submission stalls on KernelIR (Section 3.2) ----------
+# ---------- Pass 4: Host-submission stalls on KernelIR ----------
 
 _GENERIC_CPU_WRAPPER_PREFIXES = ("profilerstep#",)
 
@@ -885,7 +885,7 @@ def host_submission_stalls(
     }
 
 
-# ---------- Pass 5: Workload-to-duration linear correlation (Section 3.2) ----------
+# ---------- Pass 5: Workload-to-duration linear correlation ----------
 
 def load_duration_correlation(inst: ExecutionInstance, *, kind: str | None = None) -> dict[str, Any]:
     """Fit d_hat(n) = alpha * n + beta over nodes with attached workload counters (Sec 3.2)."""
@@ -957,7 +957,7 @@ def diagnose(
     tau_ms: float = 0.1,
     theta_ms: float = 2.0,
 ) -> dict[str, Any]:
-    """Backtrack blocking subgraph B, compare vs self-inclusive peers, isolate root causes R (Alg. 3)."""
+    """Backtrack blocking subgraph B, compare vs self-inclusive peers, isolate root causes R."""
     tau_us = tau_ms * 1e3
     theta_us = theta_ms * 1e3
 
@@ -1046,7 +1046,7 @@ def diagnose(
         dd = (v.duration_us or 0.0) - d_peer
         dg = (v.start_gap_us or 0.0) - g_peer
         # For late-entering comm nodes (v in E), d_v is shorter than waiting peers so dd+dg cancels;
-        # Section 3.3 Fault B explicitly uses dg alone for late entrants.
+        # Fault B explicitly uses dg alone for late entrants.
         local_delay = dg if (v.comm_semantics.carries_comm() and v_id in latest_entrants) else (dd + dg)
         if local_delay > theta_us:
             anomalous[v_id] = {
@@ -4185,9 +4185,9 @@ def build_analysis_compat(obs: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-# ---------- Pass 13: Folded Execution DAG & Alg.3 Causal Chain View (mgraph_view.v1) ----------
+# ---------- Pass 13: Folded Execution DAG & Causal Chain View (execution_graph_view.v1) ----------
 
-_MGRAPH_VIEW_SCHEMA = "mgraph_view.v1"
+_EXECUTION_GRAPH_VIEW_SCHEMA = "execution_graph_view.v1"
 _PHASE_CANON_ORDER = ("forward", "backward", "grad_sync", "optimizer")
 _PHASE_LABELS = {
     "forward": "Forward",
@@ -4198,7 +4198,7 @@ _PHASE_LABELS = {
 }
 
 
-def _mgraph_clean_op_regex(raw_name: str, max_len: int = 44) -> str:
+def _execution_graph_clean_op_regex(raw_name: str, max_len: int = 44) -> str:
     """Return a clean, token-aligned regex stem matching ``raw_name`` (no mid-word chop)."""
     s = str(raw_name or "").strip()
     if not s:
@@ -4443,7 +4443,7 @@ def _build_causal_chain_view(
     max_nodes: int = 16,
     max_edges: int = 20,
 ) -> dict[str, Any]:
-    """Build View B: Alg. 3 Root-Cause Propagation Subgraph (or critical-path backbone fallback)."""
+    """Build View B: Root-Cause Propagation Subgraph (or critical-path backbone fallback)."""
     def _node_l1_and_kind(n: OpNode) -> tuple[str, str]:
         if n.comm_semantics.carries_comm() or n.kind == "Comm":
             return "comm", "comm"
@@ -4499,11 +4499,11 @@ def _build_causal_chain_view(
             "window_ms": _clamp_view_window(s_ms, s_ms + d_ms, step_span_ms, min_half_ms=20.0, max_half_ms=120.0),
         }
 
-    # --- Mode A: Alg. 3 Root-Cause Propagation Subgraph ---
+    # --- Mode A: Root-Cause Propagation Subgraph ---
     raw_rcs = diag.get("root_causes") if isinstance(diag, dict) and isinstance(diag.get("root_causes"), list) else []
-    allow_alg3 = n_ranks > 1 and clock_alignment_mode not in ("single_rank", "unaligned") and bool(raw_rcs)
+    allow_root_cause = n_ranks > 1 and clock_alignment_mode not in ("single_rank", "unaligned") and bool(raw_rcs)
 
-    if allow_alg3:
+    if allow_root_cause:
         rc_cands: list[tuple[int, float, dict[str, Any], OpNode]] = []
         for rc in raw_rcs:
             if not isinstance(rc, dict):
@@ -4767,16 +4767,16 @@ def _build_causal_chain_view(
                 cc_nodes.sort(key=lambda x: (x["start_ms"], x["id"]))
                 return {
                     "available": True,
-                    "mode": "alg3_root_cause",
+                    "mode": "root_cause_propagation",
                     "note": (
-                        f"Alg. 3 root-cause propagation: {len(seeds)} top root cause(s) traced across "
+                        f"Root-cause propagation: {len(seeds)} top root cause(s) traced across "
                         f"{len(cc_nodes)} nodes and {len(cc_edges_map)} edges."
                     ),
                     "nodes": cc_nodes[:max_nodes],
                     "edges": list(cc_edges_map.values())[:max_edges],
                 }
 
-    # --- Mode B: Critical Path Backbone Fallback (single-rank / unaligned / no Alg. 3 anomalies) ---
+    # --- Mode B: Critical Path Backbone Fallback (single-rank / unaligned / no root-cause anomalies) ---
     cp_valid = [(idx, valid_nodes[nid]) for idx, nid in enumerate(cp_path_list) if nid in valid_nodes]
     if not cp_valid:
         return {
@@ -4855,7 +4855,7 @@ def _build_causal_chain_view(
     reason = (
         "single-rank trace"
         if clock_alignment_mode == "single_rank"
-        else ("unaligned multi-rank clocks" if clock_alignment_mode == "unaligned" else "no Alg. 3 anomalies above threshold")
+        else ("unaligned multi-rank clocks" if clock_alignment_mode == "unaligned" else "no root-cause anomalies above threshold")
     )
     return {
         "available": True,
@@ -4866,21 +4866,21 @@ def _build_causal_chain_view(
     }
 
 
-def build_mgraph_view(
+def build_execution_graph_view(
     inst: ExecutionInstance,
     obs: dict[str, Any],
     diag: dict[str, Any] | None = None,
     *,
     cp_path_ids: list[str] | None = None,
 ) -> dict[str, Any]:
-    """Fold ``ExecutionInstance`` into a compact (<30 KB) ``mgraph_view.v1`` graph payload.
+    """Fold ``ExecutionInstance`` into a compact (<30 KB) ``execution_graph_view.v1`` graph payload.
 
     Exposes BOTH:
     - View A: Semantic layered execution DAG (``phases[]``, ``nodes[]`` <=32, ``edges[]`` <=56)
       with strictly acyclic forward edges (``is_back_edge`` flagged on backward arcs) and
       global critical-path time ``cp_ms`` (never divided by ``n_ranks``) vs per-rank ``per_rank_ms``.
-    - View B: ``causal_chain`` (Alg. 3 root-cause propagation subgraph, falling back to
-      ``critical_path_backbone`` when single-rank or no Alg. 3 anomalies exist).
+    - View B: ``causal_chain`` (Root-cause propagation subgraph, falling back to
+      ``critical_path_backbone`` when single-rank or no root-cause anomalies exist).
     """
     obs = obs if isinstance(obs, dict) else {}
     valid_nodes = {nid: n for nid, n in inst.nodes.items() if n.is_valid}
@@ -4918,7 +4918,7 @@ def build_mgraph_view(
 
     if not valid_nodes:
         return {
-            "schema": _MGRAPH_VIEW_SCHEMA,
+            "schema": _EXECUTION_GRAPH_VIEW_SCHEMA,
             "stats": {
                 "raw_op_nodes": len(inst.nodes),
                 "raw_edges": len(inst.edges),
@@ -5096,7 +5096,7 @@ def build_mgraph_view(
             if not b["pg"] and pg_val:
                 b["pg"] = pg_val
 
-    # Annotate Alg. 3 root causes onto folded buckets
+    # Annotate root causes onto folded buckets
     if isinstance(diag, dict) and isinstance(diag.get("root_causes"), list):
         for rc in diag["root_causes"]:
             if not isinstance(rc, dict):
@@ -5302,7 +5302,7 @@ def build_mgraph_view(
                 if b["raw_name_us"]
                 else b["label"]
             )
-            op_regex = _mgraph_clean_op_regex(top_raw)
+            op_regex = _execution_graph_clean_op_regex(top_raw)
 
             # Determine peak_window_ms & peak_rank (prefer root_cause peak or steady-state comm worst_barrier)
             peak_rank = 0
@@ -5667,7 +5667,7 @@ def build_mgraph_view(
             edges_out.append(ed)
             added += 1
 
-    # --- Step 8: Build View B (Alg. 3 Root-Cause Propagation Subgraph / CP backbone) ---
+    # --- Step 8: Build View B (Root-Cause Propagation Subgraph / CP backbone) ---
     causal_chain = _build_causal_chain_view(
         inst,
         valid_nodes,
@@ -5687,7 +5687,7 @@ def build_mgraph_view(
         edge_kind_counts[str(ek_val)] += 1
 
     view: dict[str, Any] = {
-        "schema": _MGRAPH_VIEW_SCHEMA,
+        "schema": _EXECUTION_GRAPH_VIEW_SCHEMA,
         "stats": {
             "raw_op_nodes": len(inst.nodes),
             "raw_edges": len(inst.edges),
@@ -5742,10 +5742,10 @@ def observe(
     top_k: int = 30,
     include_path_ids: bool = True,
     include_timeline: bool = True,
-    include_mgraph_view: bool = True,
+    include_execution_graph_view: bool = True,
     num_bins: int = 250,
 ) -> dict[str, Any]:
-    """Run all read-only MGraph observation passes and return a unified dict report.
+    """Run all read-only Execution Graph observation passes and return a unified dict report.
 
     When ``window_s`` was already applied at load time (e.g. ``load_nsys_sqlite``),
     per-pass window clipping is skipped to avoid double-shifting relative coordinates.
@@ -5769,7 +5769,7 @@ def observe(
         if "nsys" in str(src_kind):
             trace_kind = "nsys"
         elif "event_tracker" in str(src_kind):
-            trace_kind = "mgraph_tracker"
+            trace_kind = "execution_graph_tracker"
         else:
             trace_kind = "torch_chrome"
     summary: dict[str, Any] = {
@@ -5808,8 +5808,8 @@ def observe(
     if include_timeline:
         out["timeline_buckets"] = timeline_buckets(inst, num_bins=num_bins, window_s=eff_window_s)
         out["overlap_swimlane"] = overlap_swimlane(inst, window_s=eff_window_s)
-    if include_mgraph_view:
-        out["mgraph_view"] = build_mgraph_view(
+    if include_execution_graph_view:
+        out["execution_graph_view"] = build_execution_graph_view(
             inst,
             out,
             diag=None,

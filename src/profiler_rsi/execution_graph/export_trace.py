@@ -1,7 +1,7 @@
-"""Perfetto / Chrome Trace overlay exporter for MGraph diagnosis (pure stdlib).
+"""Perfetto / Chrome Trace overlay exporter for Execution Graph diagnosis (pure stdlib).
 
 Produces a lightweight, standard Chrome Trace JSON (``.json`` or ``.json.gz``) that
-injects 5 dedicated MGraph diagnostic tracks per rank (opens in Perfetto in <1s even for
+injects 5 dedicated Execution Graph diagnostic tracks per rank (opens in Perfetto in <1s even for
 8-rank traces):
   1. ``Critical Path (+Tukey Outliers)``
   2. ``Collective Split (Wait w_p vs Body c_p)``
@@ -24,8 +24,8 @@ from pathlib import Path
 import tempfile
 from typing import Any
 
-from profiler_rsi.mgraph.ir import ExecutionInstance
-from profiler_rsi.mgraph import passes
+from profiler_rsi.execution_graph.ir import ExecutionInstance
+from profiler_rsi.execution_graph import passes
 
 _TID_CP = 101
 _TID_COMM = 102
@@ -62,7 +62,7 @@ def _in_window(s_us: float, e_us: float, lo_us: float | None, hi_us: float | Non
 def _emit_rank_track_metadata(events: list[dict[str, Any]], ranks: list[int], *, include_roots: bool) -> None:
     for r in ranks:
         pid = _pid_for_rank(r)
-        events.append({"ph": "M", "pid": pid, "tid": 0, "name": "process_name", "args": {"name": f"MGraph Overlay [rank-{r}]"}})
+        events.append({"ph": "M", "pid": pid, "tid": 0, "name": "process_name", "args": {"name": f"Execution Graph Overlay [rank-{r}]"}})
         events.append({"ph": "M", "pid": pid, "tid": 0, "name": "process_sort_index", "args": {"sort_index": -100 + r}})
         tracks = [
             (_TID_CP, 1, "1. Critical Path (+Outliers)"),
@@ -216,7 +216,7 @@ def build_perfetto_overlay(
                 "tid": _TID_CP,
                 "ts": round(cs, 3),
                 "dur": round(ce - cs, 3),
-                "cat": "mgraph.critical_path",
+                "cat": "exec_graph.critical_path",
                 "name": f"{'[OUTLIER] ' if is_out else ''}{n.kind}: {n.op}",
                 "cname": "terrible" if is_out else "thread_state_running",
                 "args": {
@@ -253,7 +253,7 @@ def build_perfetto_overlay(
                         "tid": _TID_COMM,
                         "ts": round(cs, 3),
                         "dur": round(ce - cs, 3),
-                        "cat": "mgraph.comm_wait",
+                        "cat": "exec_graph.comm_wait",
                         "name": f"WAIT w_p [{pg}] {n.op}",
                         "cname": "yellow",
                         "args": {
@@ -276,7 +276,7 @@ def build_perfetto_overlay(
                         "tid": _TID_COMM,
                         "ts": round(cs, 3),
                         "dur": round(ce - cs, 3),
-                        "cat": "mgraph.comm_body",
+                        "cat": "exec_graph.comm_body",
                         "name": f"BODY c_p [{pg}] {n.op}",
                         "cname": "bad",
                         "args": {
@@ -310,7 +310,7 @@ def build_perfetto_overlay(
                 "tid": _TID_SYNC,
                 "ts": round(cs, 3),
                 "dur": round(ce - cs, 3),
-                "cat": "mgraph.sync_bubble",
+                "cat": "exec_graph.sync_bubble",
                 "name": f"SyncBubble: {b.get('cpu_op') or b.get('api') or 'sync'}",
                 "cname": "terrible",
                 "args": dict(b),
@@ -341,7 +341,7 @@ def build_perfetto_overlay(
                 "tid": _TID_SYNC,
                 "ts": round(cs, 3),
                 "dur": round(ce - cs, 3),
-                "cat": "mgraph.device_sync",
+                "cat": "exec_graph.device_sync",
                 "name": f"cudaDeviceSynchronize (blocked={ev.get('serialized_async_ms', 0)}ms)",
                 "cname": "rail_response",
                 "args": dict(ev),
@@ -372,7 +372,7 @@ def build_perfetto_overlay(
                 "tid": _TID_DMA,
                 "ts": round(cs, 3),
                 "dur": round(ce - cs, 3),
-                "cat": "mgraph.dma_hol",
+                "cat": "exec_graph.dma_hol",
                 "name": f"D2H HoL Blocked ({round(blocked_val, 3)}ms)",
                 "cname": "terrible",
                 "args": dict(h),
@@ -397,7 +397,7 @@ def build_perfetto_overlay(
                 "tid": _TID_DMA,
                 "ts": round(cs, 3),
                 "dur": round(ce - cs, 3),
-                "cat": "mgraph.dma_free_window",
+                "cat": "exec_graph.dma_free_window",
                 "name": f"DMA-Free Compute Window ({w.get('dur_ms', 0)}ms)",
                 "cname": "good",
                 "args": dict(w),
@@ -430,7 +430,7 @@ def build_perfetto_overlay(
                     "tid": _TID_ROOT,
                     "ts": round(cs, 3),
                     "dur": round(max(ce - cs, 10.0), 3),
-                    "cat": "mgraph.root_cause",
+                    "cat": "exec_graph.root_cause",
                     "name": f"ROOT [{rc.get('dominant_signal')}] {rc.get('op')} (+{rc.get('evidence_ms')}ms)",
                     "cname": "terrible",
                     "args": dict(rc),
@@ -450,7 +450,7 @@ def build_perfetto_overlay(
     trace_doc = {
         "displayTimeUnit": "ms",
         "metadata": {
-            "generator": "profiler_rsi mgraph export-trace",
+            "generator": "profiler_rsi execution-graph export-trace",
             "ranks": ranks,
             "window_s": meta_window,
             "merge_rank": merge_rank,

@@ -1,14 +1,14 @@
-"""Semantic alignment & multi-backend trace loaders for MGraph (Section 2.2).
+"""Semantic alignment & multi-backend trace loaders for Execution Graph.
 
 Supports three trace sources unified onto ``ExecutionInstance``:
 1. PyTorch Profiler Chrome trace (``.json`` / ``.json.gz``)
 2. Nsight Systems SQLite export (``.sqlite``)
-3. MGraph ``EventTracker`` JSONL (single-rank or multi-rank directory/files)
+3. Execution Graph ``EventTracker`` JSONL (single-rank or multi-rank directory/files)
 
 Implements:
-- Rate-corrected shared-clock calibration across ranks (Section 2.2.1):
+- Rate-corrected shared-clock calibration across ranks:
     ``t = (h_start_r - min h_start) + kappa_r * t_local``, ``kappa_r = (h_end_r - h_start_r) / t_end_r``
-- Deterministic submission-order KernelIR attribution via correlation IDs (Section 2.2.2)
+- Deterministic submission-order KernelIR attribution via correlation IDs
 - Collective rendezvous split ``rho_K = max s_p``, ``w_p = rho_K - s_p``, ``c_p = e_p - rho_K`` (Eq. 1),
   gracefully degrading on single-rank traces with explicit ``single_rank_no_rendezvous`` flag.
 """
@@ -28,7 +28,7 @@ import sqlite3
 from typing import Any, Iterable
 
 from profiler_rsi import taxonomy
-from profiler_rsi.mgraph.ir import (
+from profiler_rsi.execution_graph.ir import (
     CommSemantics,
     CompiledGraph,
     Edge,
@@ -48,7 +48,7 @@ def classify_kernel(name: str, cat: str = "") -> tuple[str, bool, bool, str | No
     return mcat, is_comm, is_memcpy, mdir
 
 
-# ---------- Cross-rank shared-clock alignment (Section 2.2.1) ----------
+# ---------- Cross-rank shared-clock alignment ----------
 
 def calibrate_shared_clock(
     anchors_by_rank: dict[int, dict[str, float]],
@@ -89,7 +89,7 @@ def calibrate_shared_clock(
 
 
 def apply_shared_clock(t_local_us: float, zero_shift_us: float, kappa: float) -> float:
-    """Map rank-local GPU elapsed timestamp to shared clock (Section 2.2.1)."""
+    """Map rank-local GPU elapsed timestamp to shared clock."""
     return zero_shift_us + kappa * t_local_us
 
 
@@ -135,7 +135,7 @@ def split_collective_rendezvous(inst: ExecutionInstance) -> None:
             n.comm_body_us = n.duration_us
 
 
-# ---------- Submission-order KernelIR attribution (Section 2.2.2) ----------
+# ---------- Submission-order KernelIR attribution ----------
 
 def attribute_kernels_by_submission_order(
     op_brackets: Iterable[tuple[str, int, int]],
@@ -144,7 +144,7 @@ def attribute_kernels_by_submission_order(
     """Deterministically bind KernelIR events to OperationIR nodes by correlation ID brackets.
 
     ``op_brackets`` yields ``(node_id, start_corr_id, end_corr_id)`` (inclusive).
-    Avoids multi-stream execution-time overlap misattribution (Section 5.2).
+    Avoids multi-stream execution-time overlap misattribution.
     """
     brackets = sorted(op_brackets, key=lambda x: (x[1], -(x[2] - x[1])))
     corr_kernels = sorted(
@@ -2137,9 +2137,9 @@ def _is_raw_chrome_file(p: Path) -> bool:
     nm = p.name
     if nm.startswith(".") or nm == "run_meta.json":
         return False
-    if nm.endswith(".mgraph.json") or nm.endswith(".rsi-analysis.json"):
+    if nm.endswith(".execution_graph.json") or nm.endswith(".rsi-analysis.json"):
         return False
-    if ".mgraph-overlay" in nm:
+    if ".execution-graph-overlay" in nm:
         return False
     return nm.endswith(".json") or nm.endswith(".json.gz")
 
@@ -2190,7 +2190,7 @@ def load_auto(
     raise ValueError(f"Unsupported trace file format: {p}")
 
 
-# ---------- Loader 3: MGraph EventTracker JSONL (single-rank or multi-rank) ----------
+# ---------- Loader 3: Execution Graph EventTracker JSONL (single-rank or multi-rank) ----------
 
 def load_event_tracker_jsonl(
     paths: str | Path | Iterable[str | Path],
@@ -2383,6 +2383,6 @@ def load_event_tracker_jsonl(
     split_collective_rendezvous(inst)
     inst.compute_ready_and_gaps()
     inst.metadata["source_kind"] = "event_tracker_jsonl"
-    inst.metadata["trace_kind"] = "mgraph_tracker"
+    inst.metadata["trace_kind"] = "execution_graph_tracker"
     inst.metadata["clock_calibration"] = {r: {"shift_us": sh, "kappa": kp} for r, (sh, kp) in cal.items()}
     return inst

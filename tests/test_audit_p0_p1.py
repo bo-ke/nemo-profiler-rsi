@@ -11,9 +11,9 @@ import tempfile
 import unittest
 
 from profiler_rsi import agent_rsi, compare
-from profiler_rsi.mgraph import cache as mgraph_cache
-from profiler_rsi.mgraph import passes as mgraph_passes
-from profiler_rsi.mgraph.ir import (
+from profiler_rsi.execution_graph import cache as eg_cache
+from profiler_rsi.execution_graph import passes as eg_passes
+from profiler_rsi.execution_graph.ir import (
     CommSemantics,
     Edge,
     EdgeKind,
@@ -360,9 +360,9 @@ class AuditP0P1RegressionTests(unittest.TestCase):
 
     def test_p0_1_p0_2_p0_5_p1_1_p1_4_passes_and_compat(self) -> None:
         inst = _make_multirank_audit_inst()
-        obs = mgraph_passes.observe(inst)
-        ac = mgraph_passes.build_analysis_compat(obs)
-        ac_fb = mgraph_cache._fallback_build_analysis_compat(obs)
+        obs = eg_passes.observe(inst)
+        ac = eg_passes.build_analysis_compat(obs)
+        ac_fb = eg_cache._fallback_build_analysis_compat(obs)
 
         # P0-1: compute_dma_overlap_ms preserved in analysis_compat + fallback & 100%-conserved Venn
         wo = obs["module_overlap"]["wall_overlap"]
@@ -445,8 +445,8 @@ class AuditP0P1RegressionTests(unittest.TestCase):
 
     def test_p0_1_p0_3_p1_5_compare_budget_and_conserved_waterfall(self) -> None:
         inst_a = _make_multirank_audit_inst()
-        obs_a = mgraph_passes.observe(inst_a)
-        ac_a = mgraph_passes.build_analysis_compat(obs_a)
+        obs_a = eg_passes.observe(inst_a)
+        ac_a = eg_passes.build_analysis_compat(obs_a)
         payload_a = {"schema_version": "rsi.v3", "observe": obs_a, "analysis_compat": ac_a, "source": {"trace_kind": "torch_chrome"}}
 
         # Construct candidate with lower compute + DMA
@@ -455,8 +455,8 @@ class AuditP0P1RegressionTests(unittest.TestCase):
             if k.name == "nvjet_tst_128x128_gemm":
                 k.duration_us *= 0.5
                 k.end_us = k.start_us + k.duration_us
-        obs_b = mgraph_passes.observe(inst_b)
-        ac_b = mgraph_passes.build_analysis_compat(obs_b)
+        obs_b = eg_passes.observe(inst_b)
+        ac_b = eg_passes.build_analysis_compat(obs_b)
         payload_b = {"schema_version": "rsi.v3", "observe": obs_b, "analysis_compat": ac_b, "source": {"trace_kind": "torch_chrome"}}
 
         with tempfile.TemporaryDirectory() as td:
@@ -525,12 +525,12 @@ class AuditP0P1RegressionTests(unittest.TestCase):
         self.assertEqual(pat, "_gqa_bwd_dkv_superblk_fast_kernel")
 
         inst = _make_multirank_audit_inst()
-        obs = mgraph_passes.observe(inst)
+        obs = eg_passes.observe(inst)
         # Inject an init/teardown host stall to verify low-confidence downgrade on >=50% idle
         obs["host_submission_stalls"]["top_cpu_stall_causes"] = [
             {"op": "ncclCommInitRankConfig", "cat": "cuda_runtime", "stall_ms": 1200.0, "stall_per_rank_ms": 600.0, "count": 2, "mean_ms": 600.0, "max_ms": 600.0}
         ]
-        ac = mgraph_passes.build_analysis_compat(obs)
+        ac = eg_passes.build_analysis_compat(obs)
         payload = {"schema_version": "rsi.v3", "observe": obs, "analysis_compat": ac, "source": {"trace_kind": "torch_chrome"}}
 
         with tempfile.TemporaryDirectory() as td:

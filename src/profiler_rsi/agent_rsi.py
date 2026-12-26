@@ -35,9 +35,9 @@ from typing import Any
 
 from profiler_rsi import cache as top_cache
 from profiler_rsi import taxonomy
-from profiler_rsi.mgraph import cache as mgraph_cache
-from profiler_rsi.mgraph import passes as mgraph_passes
-from profiler_rsi.mgraph import timeline_index as tindex
+from profiler_rsi.execution_graph import cache as eg_cache
+from profiler_rsi.execution_graph import passes as eg_passes
+from profiler_rsi.execution_graph import timeline_index as tindex
 
 EXIT_OK = 0
 EXIT_BAD_ARGS = 2
@@ -203,7 +203,7 @@ def _load_or_ingest_summary(
     info = top_cache.load_summary_nonblocking(p, cache_root=cache_dir)
     st = info["status"]
     if st in ("indexed", "legacy") and isinstance(info.get("payload"), dict):
-        if allow_ingest and info.get("stale") and p.exists() and not mgraph_cache.has_cache_name(p):
+        if allow_ingest and info.get("stale") and p.exists() and not eg_cache.has_cache_name(p):
             pass
         else:
             return info["payload"], info, EXIT_OK
@@ -234,7 +234,7 @@ def _load_or_ingest_summary(
         _err(f"[ingest {pct:3d}%] {stage}: {msg}")
 
     try:
-        res = mgraph_cache.ingest_trace(
+        res = eg_cache.ingest_trace(
             p,
             cache_root=cache_dir,
             build_timeline=True,
@@ -254,7 +254,7 @@ def _load_or_ingest_summary(
         "has_timeline_index": bool(tpath is not None and Path(tpath).is_file()),
         "stale": False,
         "stale_reason": None,
-        "cache_rev": mgraph_cache.CACHE_REV,
+        "cache_rev": eg_cache.CACHE_REV,
         "error": None,
     }
     return payload, new_info, EXIT_OK
@@ -262,7 +262,7 @@ def _load_or_ingest_summary(
 
 def _extract_wall_clock_budget(payload: dict[str, Any]) -> dict[str, Any]:
     """Compute 100%-conserved per-rank wall-clock budget from ``summary.json``."""
-    ac = mgraph_cache.ensure_analysis_compat(payload)
+    ac = eg_cache.ensure_analysis_compat(payload)
     obs = payload.get("observe") if isinstance(payload.get("observe"), dict) else {}
     summ = obs.get("summary") if isinstance(obs.get("summary"), dict) else {}
     mo = obs.get("module_overlap") if isinstance(obs.get("module_overlap"), dict) else {}
@@ -1047,7 +1047,7 @@ def _build_brief_caveats(
     obs = payload.get("observe") if isinstance(payload.get("observe"), dict) else {}
     summ = obs.get("summary") if isinstance(obs.get("summary"), dict) else {}
     flags = summ.get("flags") if isinstance(summ.get("flags"), dict) else {}
-    ac = mgraph_cache.ensure_analysis_compat(payload)
+    ac = eg_cache.ensure_analysis_compat(payload)
     ds = obs.get("device_sync_serialization") if isinstance(obs.get("device_sync_serialization"), dict) else {}
     wi_meta = payload.get("what_if_meta") if isinstance(payload.get("what_if_meta"), dict) else {}
 
@@ -1092,7 +1092,7 @@ def _build_brief_caveats(
     if not wi_meta.get("ran"):
         caveats.append(
             "What-If presets were not precomputed (opportunity savings are conservative analytical estimates; "
-            "verify with `profiler_rsi mgraph simulate`)."
+            "verify with `profiler_rsi execution-graph simulate`)."
         )
 
     step_ms = float(budget.get("step_ms") or 0.0)
@@ -1113,15 +1113,15 @@ def _build_brief_caveats(
 
 
 def _build_graph_skeleton(payload: dict[str, Any]) -> dict[str, Any]:
-    """Extract a compact (<1.5 KB) MGraph dependency skeleton for ``rsi.brief.v1``."""
+    """Extract a compact (<1.5 KB) Execution Graph dependency skeleton for ``rsi.brief.v1``."""
     obs = payload.get("observe") if isinstance(payload.get("observe"), dict) else {}
-    mv = obs.get("mgraph_view") if isinstance(obs.get("mgraph_view"), dict) else None
+    mv = obs.get("execution_graph_view") if isinstance(obs.get("execution_graph_view"), dict) else None
 
     crit_nodes: list[dict[str, Any]] = []
     crit_edges: list[dict[str, Any]] = []
     top_chain = ""
 
-    if mv and mv.get("schema") == "mgraph_view.v1":
+    if mv and mv.get("schema") == "execution_graph_view.v1":
         raw_nodes = [n for n in (mv.get("nodes") or []) if isinstance(n, dict)]
         cp_nodes = [n for n in raw_nodes if n.get("is_on_cp") or float(n.get("cp_ms") or 0.0) > 0.0]
         src_nodes = cp_nodes if cp_nodes else raw_nodes
@@ -1175,7 +1175,7 @@ def _build_graph_skeleton(payload: dict[str, Any]) -> dict[str, Any]:
             out_adj: dict[str, list[dict[str, Any]]] = defaultdict(list)
             for ce in cc_edges:
                 out_adj[str(ce.get("src") or "")].append(ce)
-            if cc.get("mode") == "alg3_root_cause":
+            if cc.get("mode") == "root_cause_propagation":
                 roots = [n for n in cc_nodes if n.get("role") == "root_cause"]
                 roots.sort(key=lambda n: float(n.get("evidence_ms") or 0.0), reverse=True)
                 start_n = roots[0] if roots else cc_nodes[0]
@@ -1210,7 +1210,7 @@ def _build_graph_skeleton(payload: dict[str, Any]) -> dict[str, Any]:
                 ]
                 top_chain = _truncate_str("CP: " + " -> ".join(parts), 160)
     else:
-        # Fallback for legacy cached summaries without obs.mgraph_view
+        # Fallback for legacy cached summaries without obs.execution_graph_view
         mo = obs.get("module_overlap") if isinstance(obs.get("module_overlap"), dict) else {}
         mods = [m for m in (mo.get("module_breakdown") or []) if isinstance(m, dict)]
         for i, m in enumerate(mods[:6]):
@@ -1268,7 +1268,7 @@ def build_brief(
     obs = payload.get("observe") if isinstance(payload.get("observe"), dict) else {}
     summ = obs.get("summary") if isinstance(obs.get("summary"), dict) else {}
     ranks = summ.get("ranks") if isinstance(summ.get("ranks"), list) else []
-    ac = mgraph_cache.ensure_analysis_compat(payload)
+    ac = eg_cache.ensure_analysis_compat(payload)
     n_ranks = max(1, int(ac.get("rank_count") or len(ranks) or 1))
     trace_kind = str(payload.get("trace_kind") or summ.get("trace_kind") or "unknown")
     clock_mode = _clock_alignment_mode(payload, n_ranks)
@@ -1480,7 +1480,7 @@ def format_brief_md(brief: dict[str, Any], *, max_chars: int = 8000) -> str:
     g_chain = str(gs.get("top_causal_chain") or "").strip()
     if g_nodes or g_edges or g_chain:
         lines.append("")
-        lines.append("## MGraph Dependency Skeleton")
+        lines.append("## Execution Graph Dependency Skeleton")
         if g_nodes:
             node_bits = [
                 f"`{n['id']}` ({n['per_rank_ms']:.1f}ms/rk, CP {n['cp_ms']:.1f}ms{' [RC]' if n.get('is_root_cause') else ''})"
@@ -2209,8 +2209,8 @@ def build_diff(
     """Compare baseline vs candidate ``summary.json`` payloads for the RSI keep/discard loop."""
     b_obs = base_payload.get("observe") if isinstance(base_payload.get("observe"), dict) else {}
     c_obs = cand_payload.get("observe") if isinstance(cand_payload.get("observe"), dict) else {}
-    b_ac = mgraph_cache.ensure_analysis_compat(base_payload)
-    c_ac = mgraph_cache.ensure_analysis_compat(cand_payload)
+    b_ac = eg_cache.ensure_analysis_compat(base_payload)
+    c_ac = eg_cache.ensure_analysis_compat(cand_payload)
 
     b_ranks = max(1, int(b_ac.get("rank_count") or len((b_obs.get("summary") or {}).get("ranks") or []) or 1))
     c_ranks = max(1, int(c_ac.get("rank_count") or len((c_obs.get("summary") or {}).get("ranks") or []) or 1))
@@ -2255,7 +2255,7 @@ def build_diff(
         "delta_comm_body_ms": _r3(float(c_bud["comm_body_ms"]) - float(b_bud["comm_body_ms"])),
     }
 
-    cmp = mgraph_passes.compare_observations(b_obs, c_obs)
+    cmp = eg_passes.compare_observations(b_obs, c_obs)
     all_deltas: list[dict[str, Any]] = []
 
     # 1. Kernel deltas
@@ -2573,7 +2573,7 @@ def main_query(argv: list[str] | None = None) -> int:
         _err(f"error: invalid --rank value: {exc}")
         return EXIT_BAD_ARGS
 
-    sqlite_path = mgraph_cache.find_timeline_index_path(p, cache_root=args.cache_dir)
+    sqlite_path = eg_cache.find_timeline_index_path(p, cache_root=args.cache_dir)
     if sqlite_path is None:
         raw_bytes = _estimate_raw_trace_bytes(p)
         should_ingest = bool(args.ingest) or (not args.no_ingest and raw_bytes <= _AUTO_INGEST_MAX_BYTES)
@@ -2582,8 +2582,8 @@ def main_query(argv: list[str] | None = None) -> int:
                 _err(f"[ingest {pct:3d}%] {stage}: {msg}")
 
             try:
-                res = mgraph_cache.ingest_trace(p, cache_root=args.cache_dir, build_timeline=True, progress_cb=_qprog)
-                sqlite_path = res.get("timeline_path") or mgraph_cache.find_timeline_index_path(p, cache_root=args.cache_dir)
+                res = eg_cache.ingest_trace(p, cache_root=args.cache_dir, build_timeline=True, progress_cb=_qprog)
+                sqlite_path = res.get("timeline_path") or eg_cache.find_timeline_index_path(p, cache_root=args.cache_dir)
             except Exception as exc:
                 _err(f"error: ingest failed for {args.target}: {type(exc).__name__}: {exc}")
                 return EXIT_BAD_ARGS

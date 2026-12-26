@@ -1,4 +1,4 @@
-"""CLI for ``profiler_rsi mgraph {analyze,diagnose,simulate,compare,report,export-trace}``."""
+"""CLI for ``profiler_rsi execution-graph {analyze,diagnose,simulate,compare,report,export-trace}``."""
 
 from __future__ import annotations
 
@@ -8,17 +8,17 @@ from pathlib import Path
 import sys
 from typing import Any
 
-from profiler_rsi.mgraph import align as malign
-from profiler_rsi.mgraph.align import (
+from profiler_rsi.execution_graph import align as malign
+from profiler_rsi.execution_graph.align import (
     load_chrome_trace,
     load_chrome_traces,
     load_event_tracker_jsonl,
     load_nsys_sqlite,
 )
-from profiler_rsi.mgraph import cache as mcache
-from profiler_rsi.mgraph import export_trace as mexport
-from profiler_rsi.mgraph.ir import ExecutionInstance
-from profiler_rsi.mgraph import passes, report_html, simulate
+from profiler_rsi.execution_graph import cache as mcache
+from profiler_rsi.execution_graph import export_trace as mexport
+from profiler_rsi.execution_graph.ir import ExecutionInstance
+from profiler_rsi.execution_graph import passes, report_html, simulate
 from profiler_rsi import tools
 
 
@@ -32,8 +32,8 @@ def load_auto(
     p = Path(target)
     if mcache.has_cache_name(p):
         raise ValueError(
-            f"{p} is an MGraph cache file, not a raw trace "
-            "(pass the raw trace path, or use `mgraph report` / `mgraph compare` on caches)"
+            f"{p} is an Execution Graph cache file, not a raw trace "
+            "(pass the raw trace path, or use `execution_graph report` / `execution_graph compare` on caches)"
         )
     # Delegate to align.load_auto if available (unified multi-rank nsys/chrome/jsonl loader)
     align_load_auto = getattr(malign, "load_auto", None)
@@ -89,14 +89,14 @@ def _print_analyze(report: dict[str, Any]) -> None:
     ov = report["comm_overlap"]
     hs = report["host_submission_stalls"]
     print(
-        f"[MGraph Observe] source={s['source_kind']} ranks={len(s['ranks'])} "
+        f"[Execution Graph Observe] source={s['source_kind']} ranks={len(s['ranks'])} "
         f"ops={s['op_nodes']} kernels={s['kernel_events']} step_span={s['step_span_ms']:.2f} ms"
     )
     if s["flags"]:
         print(f"  flags: {s['flags']}")
 
     print(
-        f"\n=== Critical Path (Alg. 2) ===\n"
+        f"\n=== Critical Path ===\n"
         f"  |P| = {cp['path_length_ms']:.2f} ms  gap+skew = {cp['gap_and_skew_ms']:.2f} ms  "
         f"Tukey outlier impact Omega_P = {cp['outlier_impact_ms']:.2f} ms ({cp['outlier_impact_pct']:.1f}%)"
     )
@@ -227,7 +227,7 @@ def _print_analyze(report: dict[str, Any]) -> None:
 
 def _print_diagnose(rep: dict[str, Any]) -> None:
     print(
-        f"[MGraph Diagnose] blocking={rep['blocking_count']} anomalous={rep['anomalous_count']} "
+        f"[Execution Graph Diagnose] blocking={rep['blocking_count']} anomalous={rep['anomalous_count']} "
         f"root_causes={rep['root_cause_count']} (tau={rep['tau_ms']}ms, theta={rep['theta_ms']}ms)"
     )
     if rep["machines"]:
@@ -339,7 +339,7 @@ def cmd_simulate(args: argparse.Namespace) -> int:
         print(json.dumps(rep, ensure_ascii=False, indent=2))
     else:
         print(
-            f"[MGraph Simulate] transforms={', '.join(labels)} metric={rep['metric']} "
+            f"[Execution Graph Simulate] transforms={', '.join(labels)} metric={rep['metric']} "
             f"(replay_drift={rep['self_consistency_drift_pct']:.4f}%)\n"
             f"  baseline = {rep['baseline_value']:.2f}  candidate = {rep['candidate_value']:.2f}  "
             f"saved = {rep['saved_ms']:.2f} ms  delta = {rep['delta_pct']:+.2f}%  "
@@ -358,7 +358,7 @@ def _print_compare(rep: dict[str, Any]) -> None:
     b = rep.get("baseline") or {}
     c = rep.get("candidate") or {}
     print(
-        f"[MGraph Compare] baseline={b.get('source_kind') or 'n/a'} (ranks={b.get('rank_count', 0)})  vs  "
+        f"[Execution Graph Compare] baseline={b.get('source_kind') or 'n/a'} (ranks={b.get('rank_count', 0)})  vs  "
         f"candidate={c.get('source_kind') or 'n/a'} (ranks={c.get('rank_count', 0)})"
     )
     print(f"\n=== Headline Metrics (ms) ===")
@@ -547,7 +547,7 @@ def cmd_report(args: argparse.Namespace) -> int:
             payload["title"] = f"{Path(base_target).name} vs {Path(cand_target).name}"
     else:
         if not args.trace:
-            print("Provide <trace|dir|cache.mgraph.json> or --compare BASE CAND", file=sys.stderr)
+            print("Provide <trace|dir|cache.execution_graph.json> or --compare BASE CAND", file=sys.stderr)
             return 2
         payload, saved_cache = _load_or_build_report_payload(
             args.trace,
@@ -568,7 +568,7 @@ def cmd_report(args: argparse.Namespace) -> int:
     out_path = report_html.write_html_report(payload, args.output, title=args.title)
     size_kb = out_path.stat().st_size / 1024.0
     cache_note = f" | cache={saved_cache}" if saved_cache else ""
-    print(f"[MGraph Report] wrote {out_path} ({size_kb:.1f} KB){cache_note}")
+    print(f"[Execution Graph Report] wrote {out_path} ({size_kb:.1f} KB){cache_note}")
     return 0
 
 
@@ -585,14 +585,14 @@ def cmd_export_trace(args: argparse.Namespace) -> int:
     )
     size_kb = out_path.stat().st_size / 1024.0
     print(
-        f"[MGraph Export-Trace] wrote {out_path} ({size_kb:.1f} KB) "
+        f"[Execution Graph Export-Trace] wrote {out_path} ({size_kb:.1f} KB) "
         f"events={counts}"
     )
     return 0
 
 
 def build_parser(ap: argparse.ArgumentParser | None = None) -> argparse.ArgumentParser:
-    ap = ap or argparse.ArgumentParser(prog="profiler_rsi mgraph")
+    ap = ap or argparse.ArgumentParser(prog="profiler_rsi execution-graph")
     sub = ap.add_subparsers(dest="cmd", required=True)
 
     p1 = sub.add_parser("analyze", help="Observation passes (critical path, overlap, host/sync/DMA stalls, hotspots)")
@@ -609,7 +609,7 @@ def build_parser(ap: argparse.ArgumentParser | None = None) -> argparse.Argument
     p1.add_argument("--json", action="store_true")
     p1.set_defaults(func=cmd_analyze)
 
-    p2 = sub.add_parser("diagnose", help="Root-cause straggler & fault localization (Alg. 3)")
+    p2 = sub.add_parser("diagnose", help="Root-cause straggler & fault localization")
     p2.add_argument("trace")
     p2.add_argument("--window", nargs=2, type=float, metavar=("LO_S", "HI_S"), default=None)
     p2.add_argument("--tau-ms", type=float, default=0.1)
@@ -618,7 +618,7 @@ def build_parser(ap: argparse.ArgumentParser | None = None) -> argparse.Argument
     p2.add_argument("--json", action="store_true")
     p2.set_defaults(func=cmd_diagnose)
 
-    p3 = sub.add_parser("simulate", help="Gap-preserving symmetric what-if replay (Alg. 4)")
+    p3 = sub.add_parser("simulate", help="Gap-preserving symmetric what-if replay")
     p3.add_argument("trace")
     p3.add_argument("--window", nargs=2, type=float, metavar=("LO_S", "HI_S"), default=None)
     p3.add_argument("--scale", action="append", metavar="KIND=FACTOR", help="Scale op kind duration by factor")
@@ -638,7 +638,7 @@ def build_parser(ap: argparse.ArgumentParser | None = None) -> argparse.Argument
     p3.add_argument("--json", action="store_true")
     p3.set_defaults(func=cmd_simulate)
 
-    p4 = sub.add_parser("compare", help="Compare two traces (baseline vs candidate) across MGraph metrics")
+    p4 = sub.add_parser("compare", help="Compare two traces (baseline vs candidate) across Execution Graph metrics")
     p4.add_argument("baseline", help="Baseline trace file or multi-rank directory")
     p4.add_argument("candidate", help="Candidate trace file or multi-rank directory")
     p4.add_argument("--window", nargs=2, type=float, metavar=("LO_S", "HI_S"), default=None)
@@ -648,20 +648,20 @@ def build_parser(ap: argparse.ArgumentParser | None = None) -> argparse.Argument
 
     p5 = sub.add_parser(
         "report",
-        help="Generate standalone offline HTML diagnosis/compare report (with <300KB .mgraph.json cache)",
+        help="Generate standalone offline HTML diagnosis/compare report (with <300KB .execution_graph.json cache)",
     )
-    p5.add_argument("trace", nargs="?", default=None, help="Trace file, multi-rank directory, or .mgraph.json cache")
-    p5.add_argument("-o", "--output", default="mgraph_report.html", help="Output HTML file path")
+    p5.add_argument("trace", nargs="?", default=None, help="Trace file, multi-rank directory, or .execution_graph.json cache")
+    p5.add_argument("-o", "--output", default="execution_graph_report.html", help="Output HTML file path")
     p5.add_argument(
         "--compare",
         nargs=2,
         metavar=("BASE", "CAND"),
         default=None,
-        help="Generate A/B comparison waterfall report from two traces or .mgraph.json caches",
+        help="Generate A/B comparison waterfall report from two traces or .execution_graph.json caches",
     )
     p5.add_argument("--window", nargs=2, type=float, metavar=("LO_S", "HI_S"), default=None)
     p5.add_argument("--title", default=None, help="Optional custom report title")
-    p5.add_argument("--no-diagnose", action="store_true", help="Skip Alg. 3 root-cause diagnosis")
+    p5.add_argument("--no-diagnose", action="store_true", help="Skip root-cause diagnosis")
     p5.add_argument("--tau-ms", type=float, default=0.1)
     p5.add_argument("--theta-ms", type=float, default=2.0)
     wf_grp = p5.add_mutually_exclusive_group()
@@ -671,7 +671,7 @@ def build_parser(ap: argparse.ArgumentParser | None = None) -> argparse.Argument
         help="Force running automatic what-if presets (enabled by default on 1-rank, opt-in on multi-rank)",
     )
     wf_grp.add_argument("--no-what-if", action="store_true", help="Skip automatic what-if presets")
-    p5.add_argument("--cache", default=None, help="Explicit summary.json / .mgraph.json cache file path")
+    p5.add_argument("--cache", default=None, help="Explicit summary.json / .execution_graph.json cache file path")
     p5.add_argument("--cache-dir", default=None, help="Override fallback cache root directory")
     p5.add_argument("--summary-only", action="store_true", help="Skip building timeline.sqlite R-Tree index")
     p5.add_argument("--no-cache", action="store_true", help="Do not read or write .rsi cache")
@@ -686,7 +686,7 @@ def build_parser(ap: argparse.ArgumentParser | None = None) -> argparse.Argument
     p7.add_argument("trace", help="Trace file or multi-rank directory")
     p7.add_argument("--window", nargs=2, type=float, metavar=("LO_S", "HI_S"), default=None)
     p7.add_argument("--title", default=None, help="Optional custom title")
-    p7.add_argument("--no-diagnose", action="store_true", help="Skip Alg. 3 root-cause diagnosis")
+    p7.add_argument("--no-diagnose", action="store_true", help="Skip root-cause diagnosis")
     p7.add_argument("--tau-ms", type=float, default=0.1)
     p7.add_argument("--theta-ms", type=float, default=2.0)
     wf_ing = p7.add_mutually_exclusive_group()
@@ -704,8 +704,8 @@ def build_parser(ap: argparse.ArgumentParser | None = None) -> argparse.Argument
         help="Export lightweight Perfetto/Chrome Trace overlay tracks (optionally merged with 1 windowed rank)",
     )
     p6.add_argument("trace", help="Trace file or multi-rank directory")
-    p6.add_argument("-o", "--output", default="mgraph_overlay.json.gz", help="Output .json or .json.gz trace path")
-    p6.add_argument("--diagnose", action="store_true", help="Include Alg. 3 root-cause track")
+    p6.add_argument("-o", "--output", default="execution_graph_overlay.json.gz", help="Output .json or .json.gz trace path")
+    p6.add_argument("--diagnose", action="store_true", help="Include root-cause track")
     p6.add_argument("--window", nargs=2, type=float, metavar=("LO_S", "HI_S"), default=None)
     p6.add_argument(
         "--merge-rank",

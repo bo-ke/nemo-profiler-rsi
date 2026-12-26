@@ -38,11 +38,11 @@ from starlette.staticfiles import StaticFiles
 
 from profiler_rsi import cache as top_cache
 from profiler_rsi import compare, tools
-from profiler_rsi.mgraph import cache as mgraph_cache
-from profiler_rsi.mgraph import cli as mgraph_cli
-from profiler_rsi.mgraph import export_trace as mgraph_export
-from profiler_rsi.mgraph import passes as mgraph_passes
-from profiler_rsi.mgraph import report_html as mgraph_report
+from profiler_rsi.execution_graph import cache as eg_cache
+from profiler_rsi.execution_graph import cli as eg_cli
+from profiler_rsi.execution_graph import export_trace as eg_export
+from profiler_rsi.execution_graph import passes as eg_passes
+from profiler_rsi.execution_graph import report_html as eg_report
 
 # Reverse-proxy tracelight under /tl/ on our own origin and strip its anti-framing headers.
 _HOP_BY_HOP = {
@@ -71,7 +71,7 @@ def _safe_target(base: Path, rel: str | None) -> Path | None:
     return None
 
 
-def _safe_download_filename(raw_name: str, suffix: str = "", default: str = "mgraph") -> str:
+def _safe_download_filename(raw_name: str, suffix: str = "", default: str = "execution_graph") -> str:
     """Sanitize a filename for safe ``Content-Disposition`` headers (no quotes/CR/LF/path)."""
     base = Path(str(raw_name or "")).name if str(raw_name or "") not in ("", ".", "..") else default
     cleaned = _SAFE_NAME_RE.sub("_", base).strip("._")
@@ -250,7 +250,7 @@ class JobManager:
 
         _update("starting", 2, f"Starting analysis for {rel_target}")
         try:
-            mgraph_cache.ingest_trace(
+            eg_cache.ingest_trace(
                 task["target_path"],
                 run_diagnose=True,
                 what_if_mode="on" if task["what_if"] else "auto",
@@ -322,7 +322,7 @@ def _resolve_target_any(st, rel_path: str | None = None, exp_id: str | None = No
                 return tp, str(d["trace"])
         # Fallback: exp_id itself may be a relative path
         tp = _safe_target(st.base, exp_id)
-        if tp is not None and (tp.exists() or mgraph_cache.find_existing_cache_path(tp, cache_root=st.cache_dir)[0] is not None):
+        if tp is not None and (tp.exists() or eg_cache.find_existing_cache_path(tp, cache_root=st.cache_dir)[0] is not None):
             return tp, exp_id
         return None, ""
     if not rel_path:
@@ -332,27 +332,27 @@ def _resolve_target_any(st, rel_path: str | None = None, exp_id: str | None = No
 
 
 def _resolve_raw_trace_from_target(target: Path) -> Path | None:
-    """If ``target`` is a cache file (``.mgraph.json`` or ``.rsi/summary.json``), locate its raw trace."""
-    if not mgraph_cache.has_cache_name(target):
+    """If ``target`` is a cache file (``.execution_graph.json`` or ``.rsi/summary.json``), locate its raw trace."""
+    if not eg_cache.has_cache_name(target):
         return target if target.exists() else None
-    if target.name == mgraph_cache.SUMMARY_NAME:
+    if target.name == eg_cache.SUMMARY_NAME:
         pdir = target.parent
-        if pdir.name == mgraph_cache.RSI_DIR_NAME:
+        if pdir.name == eg_cache.RSI_DIR_NAME:
             return pdir.parent if pdir.parent.is_dir() else None
         if pdir.name.startswith(".") and pdir.name.endswith(".rsi"):
             raw_name = pdir.name[1:-4]
             cand = pdir.parent / raw_name
             return cand if cand.exists() else None
-    if target.name == mgraph_cache.DIR_CACHE_NAME:
+    if target.name == eg_cache.DIR_CACHE_NAME:
         return target.parent if target.parent.is_dir() else None
-    if target.name.endswith(mgraph_cache.CACHE_SUFFIX):
-        raw_name = target.name[: -len(mgraph_cache.CACHE_SUFFIX)]
+    if target.name.endswith(eg_cache.CACHE_SUFFIX):
+        raw_name = target.name[: -len(eg_cache.CACHE_SUFFIX)]
         cand = target.with_name(raw_name)
         return cand if cand.exists() else None
     return None
 
 
-def _load_or_compute_mgraph(
+def _load_or_compute_execution_graph(
     target: Path,
     *,
     compute: bool,
@@ -385,11 +385,11 @@ def _load_or_compute_mgraph(
     raw_target = _resolve_raw_trace_from_target(target)
     if raw_target is None:
         # Only a standalone cache file exists; return it if readable
-        if mgraph_cache.is_cache_file(target):
-            return {"status": "ok", "cached": True, "stale": False, "payload": mgraph_cache.load_cache(target)}
+        if eg_cache.is_cache_file(target):
+            return {"status": "ok", "cached": True, "stale": False, "payload": eg_cache.load_cache(target)}
         raise FileNotFoundError(f"Raw trace not found for {target}")
 
-    res = mgraph_cache.ingest_trace(
+    res = eg_cache.ingest_trace(
         raw_target,
         run_diagnose=True,
         what_if_mode="on" if what_if else "auto",
@@ -679,10 +679,10 @@ async def api_timeline(request):
             tp, rel = _resolve_target_any(st, rel_path=None, exp_id=target_q)
         if tp is None:
             return ("not_found", None)
-        tidx = mgraph_cache.find_timeline_index_path(tp, cache_root=st.cache_dir)
+        tidx = eg_cache.find_timeline_index_path(tp, cache_root=st.cache_dir)
         if tidx is None:
             return ("no_index", rel)
-        from profiler_rsi.mgraph import timeline_index
+        from profiler_rsi.execution_graph import timeline_index
 
         return (
             "ok",
@@ -737,8 +737,8 @@ async def tl_proxy(request):
     )
 
 
-def _discover_mgraph_items(base: Path, manifest_path: str, cache_root: str | Path | None = None) -> list[dict[str, Any]]:
-    """Backward-compatible item list for ``/api/mgraph/list`` built atop unified discovery."""
+def _discover_execution_graph_items(base: Path, manifest_path: str, cache_root: str | Path | None = None) -> list[dict[str, Any]]:
+    """Backward-compatible item list for ``/api/execution-graph/list`` built atop unified discovery."""
     m = compare.load_manifest_safe(manifest_path)
     lib = compare.library(m, base, include_discovered=True, cache_root=cache_root)
     items: list[dict[str, Any]] = []
@@ -751,7 +751,7 @@ def _discover_mgraph_items(base: Path, manifest_path: str, cache_root: str | Pat
             "rel_path": rel,
             "label": rec.get("label") or rel,
             "exp_id": rec["id"] if rec.get("source_origin") == "manifest" else None,
-            "has_cache": bool(rec.get("has_mgraph")),
+            "has_cache": bool(rec.get("has_execution_graph")),
             "indexed": bool(rec.get("indexed")),
             "legacy_cache": bool(rec.get("legacy_cache")),
             "has_timeline_index": bool(rec.get("has_timeline_index")),
@@ -765,13 +765,13 @@ def _discover_mgraph_items(base: Path, manifest_path: str, cache_root: str | Pat
     return items
 
 
-async def api_mgraph_list(request):
+async def api_execution_graph_list(request):
     st = request.app.state
-    items = await run_in_threadpool(_discover_mgraph_items, st.base, st.manifest_path, st.cache_dir)
+    items = await run_in_threadpool(_discover_execution_graph_items, st.base, st.manifest_path, st.cache_dir)
     return JSONResponse({"root": str(st.base), "items": items})
 
 
-async def api_mgraph_data(request):
+async def api_execution_graph_data(request):
     st = request.app.state
     rel = request.query_params.get("path") or request.query_params.get("target")
     exp_id = request.query_params.get("exp")
@@ -779,12 +779,12 @@ async def api_mgraph_data(request):
     what_if = request.query_params.get("what_if") in ("1", "true", "yes")
     target, resolved_rel = await run_in_threadpool(_resolve_target_any, st, rel, exp_id)
     if target is None or (
-        not target.exists() and mgraph_cache.find_existing_cache_path(target, cache_root=st.cache_dir)[0] is None
+        not target.exists() and eg_cache.find_existing_cache_path(target, cache_root=st.cache_dir)[0] is None
     ):
         return JSONResponse({"error": f"trace not found: {resolved_rel or exp_id}"}, status_code=404)
     try:
         res = await run_in_threadpool(
-            _load_or_compute_mgraph, target, compute=compute, what_if=what_if, cache_root=st.cache_dir
+            _load_or_compute_execution_graph, target, compute=compute, what_if=what_if, cache_root=st.cache_dir
         )
     except Exception as e:
         return JSONResponse({"error": f"{type(e).__name__}: {e}"}, status_code=500)
@@ -792,7 +792,7 @@ async def api_mgraph_data(request):
     return JSONResponse(res)
 
 
-async def api_mgraph_compare(request):
+async def api_execution_graph_compare(request):
     st = request.app.state
     b_rel = request.query_params.get("base")
     c_rel = request.query_params.get("cand")
@@ -802,13 +802,13 @@ async def api_mgraph_compare(request):
     c_target, c_name = await run_in_threadpool(_resolve_target_any, st, c_rel, c_exp)
     if b_target is None or c_target is None:
         return JSONResponse({"error": "both base and cand trace paths are required"}, status_code=400)
-    b_exists = b_target.exists() or mgraph_cache.find_existing_cache_path(b_target, cache_root=st.cache_dir)[0] is not None
-    c_exists = c_target.exists() or mgraph_cache.find_existing_cache_path(c_target, cache_root=st.cache_dir)[0] is not None
+    b_exists = b_target.exists() or eg_cache.find_existing_cache_path(b_target, cache_root=st.cache_dir)[0] is not None
+    c_exists = c_target.exists() or eg_cache.find_existing_cache_path(c_target, cache_root=st.cache_dir)[0] is not None
     if not b_exists or not c_exists:
         return JSONResponse({"error": "base or cand trace not found"}, status_code=404)
     try:
-        b_res = await run_in_threadpool(_load_or_compute_mgraph, b_target, compute=False, what_if=False, cache_root=st.cache_dir)
-        c_res = await run_in_threadpool(_load_or_compute_mgraph, c_target, compute=False, what_if=False, cache_root=st.cache_dir)
+        b_res = await run_in_threadpool(_load_or_compute_execution_graph, b_target, compute=False, what_if=False, cache_root=st.cache_dir)
+        c_res = await run_in_threadpool(_load_or_compute_execution_graph, c_target, compute=False, what_if=False, cache_root=st.cache_dir)
     except Exception as e:
         return JSONResponse({"error": f"{type(e).__name__}: {e}"}, status_code=500)
     if b_res["status"] != "ok" or c_res["status"] != "ok":
@@ -820,7 +820,7 @@ async def api_mgraph_compare(request):
         })
     payload = dict(c_res["payload"])
     payload["compare"] = await run_in_threadpool(
-        mgraph_passes.compare_observations,
+        eg_passes.compare_observations,
         b_res["payload"].get("observe") or {},
         c_res["payload"].get("observe") or {},
     )
@@ -828,7 +828,7 @@ async def api_mgraph_compare(request):
     return JSONResponse({"status": "ok", "payload": payload})
 
 
-async def api_mgraph_report(request):
+async def api_execution_graph_report(request):
     st = request.app.state
     b_rel = request.query_params.get("base")
     b_exp = request.query_params.get("base_exp")
@@ -841,36 +841,36 @@ async def api_mgraph_report(request):
         if b_target is None or c_target is None:
             return PlainTextResponse("not found", status_code=404)
         try:
-            b_res = await run_in_threadpool(_load_or_compute_mgraph, b_target, compute=False, what_if=False, cache_root=st.cache_dir)
-            c_res = await run_in_threadpool(_load_or_compute_mgraph, c_target, compute=False, what_if=False, cache_root=st.cache_dir)
+            b_res = await run_in_threadpool(_load_or_compute_execution_graph, b_target, compute=False, what_if=False, cache_root=st.cache_dir)
+            c_res = await run_in_threadpool(_load_or_compute_execution_graph, c_target, compute=False, what_if=False, cache_root=st.cache_dir)
         except Exception as e:
             return PlainTextResponse(f"error loading caches: {e}", status_code=500)
         if b_res["status"] != "ok" or c_res["status"] != "ok":
             return PlainTextResponse("traces not analyzed yet; analyze both first", status_code=409)
         payload = dict(c_res["payload"])
         payload["compare"] = await run_in_threadpool(
-            mgraph_passes.compare_observations,
+            eg_passes.compare_observations,
             b_res["payload"].get("observe") or {},
             c_res["payload"].get("observe") or {},
         )
         title = f"{Path(b_name).name or 'base'} vs {Path(c_name).name or 'cand'}"
         payload["title"] = title
-        html_text = await run_in_threadpool(mgraph_report.render_html, payload, title=title)
+        html_text = await run_in_threadpool(eg_report.render_html, payload, title=title)
         fname = _safe_download_filename(f"{Path(b_name).name or 'base'}_vs_{Path(c_name).name or 'cand'}", "_report.html")
         return HTMLResponse(html_text, headers={"Content-Disposition": f'attachment; filename="{fname}"'})
 
     target, resolved_rel = await run_in_threadpool(_resolve_target_any, st, c_rel, c_exp)
     if target is None or (
-        not target.exists() and mgraph_cache.find_existing_cache_path(target, cache_root=st.cache_dir)[0] is None
+        not target.exists() and eg_cache.find_existing_cache_path(target, cache_root=st.cache_dir)[0] is None
     ):
         return PlainTextResponse("not found", status_code=404)
     try:
-        res = await run_in_threadpool(_load_or_compute_mgraph, target, compute=False, what_if=False, cache_root=st.cache_dir)
+        res = await run_in_threadpool(_load_or_compute_execution_graph, target, compute=False, what_if=False, cache_root=st.cache_dir)
     except Exception as e:
         return PlainTextResponse(f"error loading cache: {e}", status_code=500)
     if res["status"] != "ok":
         return PlainTextResponse("trace not analyzed yet; analyze first", status_code=409)
-    html_text = await run_in_threadpool(mgraph_report.render_html, res["payload"])
+    html_text = await run_in_threadpool(eg_report.render_html, res["payload"])
     fname = _safe_download_filename(resolved_rel, "_report.html")
     return HTMLResponse(
         html_text,
@@ -890,21 +890,21 @@ def _build_overlay_file(
     if raw_target is None:
         raise ValueError("Cannot export Perfetto overlay without raw trace file")
 
-    rsi_dir = mgraph_cache._resolve_writable_rsi_dir(raw_target, cache_root=cache_root)
+    rsi_dir = eg_cache._resolve_writable_rsi_dir(raw_target, cache_root=cache_root)
     win_tag = f".w{window_s[0]:.3f}_{window_s[1]:.3f}" if window_s is not None else ""
     diag_tag = "diag" if diagnose else "nodiag"
     out = rsi_dir / f"overlay.{diag_tag}{win_tag}.json.gz"
 
-    src_mtime_ns = int(mgraph_cache._source_fingerprint(raw_target).get("max_mtime_ns") or 0)
+    src_mtime_ns = int(eg_cache._source_fingerprint(raw_target).get("max_mtime_ns") or 0)
     if not force and out.is_file() and out.stat().st_size > 0 and out.stat().st_mtime_ns >= src_mtime_ns:
         return out
 
-    inst = mgraph_cli.load_auto(raw_target, window_s=window_s)
-    mgraph_export.write_perfetto_overlay(inst, out, run_diagnose=diagnose, window_s=window_s)
+    inst = eg_cli.load_auto(raw_target, window_s=window_s)
+    eg_export.write_perfetto_overlay(inst, out, run_diagnose=diagnose, window_s=window_s)
     return out
 
 
-async def api_mgraph_export_trace(request):
+async def api_execution_graph_export_trace(request):
     st = request.app.state
     rel = request.query_params.get("path") or request.query_params.get("target")
     exp_id = request.query_params.get("exp")
@@ -1026,11 +1026,11 @@ def build_app(
             Route("/api/jobs/analyze", api_jobs_analyze, methods=["POST"]),
             Route("/api/jobs/{job_id}", api_job_status, methods=["GET"]),
             Route("/api/jobs", api_jobs_list, methods=["GET"]),
-            Route("/api/mgraph/list", api_mgraph_list),
-            Route("/api/mgraph/data", api_mgraph_data),
-            Route("/api/mgraph/compare", api_mgraph_compare),
-            Route("/api/mgraph/report", api_mgraph_report),
-            Route("/api/mgraph/export-trace", api_mgraph_export_trace),
+            Route("/api/execution-graph/list", api_execution_graph_list),
+            Route("/api/execution-graph/data", api_execution_graph_data),
+            Route("/api/execution-graph/compare", api_execution_graph_compare),
+            Route("/api/execution-graph/report", api_execution_graph_report),
+            Route("/api/execution-graph/export-trace", api_execution_graph_export_trace),
             Route("/download", download),
             Route("/tl/{path:path}", tl_proxy, methods=["GET"]),
             Mount("/static", app=StaticFiles(directory=str(_STATIC)), name="static"),

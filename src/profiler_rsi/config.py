@@ -55,20 +55,20 @@ class RsiProfilingConfig(ProfilingConfig):
     nvtx_contract: bool = False
     """Enable structured ``rsi:*`` NVTX markers (phase/mod/comm/clock_anchor) via launch helpers."""
 
-    use_mgraph_tracker: bool = False
-    """Enable lightweight step-sampled MGraph ``StepTracker`` JSONL emission (orthogonal to nsys/torch)."""
+    use_execution_graph_tracker: bool = False
+    """Enable lightweight step-sampled Execution Graph ``StepTracker`` JSONL emission (orthogonal to nsys/torch)."""
 
-    mgraph_tracker_interval: int = 10
-    """Sampling step interval for ``StepTracker`` when ``use_mgraph_tracker=True`` (>= 1)."""
+    execution_graph_tracker_interval: int = 10
+    """Sampling step interval for ``StepTracker`` when ``use_execution_graph_tracker=True`` (>= 1)."""
 
-    mgraph_tracker_out_dir: str = ""
+    execution_graph_tracker_out_dir: str = ""
     """Optional explicit output dir for tracker JSONL; defaults to resolved ``nsys_out_dir[/nsys_run_tag]``."""
 
     def validate(self) -> None:
         from profiler_rsi.paths import resolve_out_dir
 
-        assert self.mgraph_tracker_interval >= 1, (
-            f"mgraph_tracker_interval must be >= 1, got {self.mgraph_tracker_interval}"
+        assert self.execution_graph_tracker_interval >= 1, (
+            f"execution_graph_tracker_interval must be >= 1, got {self.execution_graph_tracker_interval}"
         )
         if self.memory_snapshot_path.startswith("/nemo_run") or self.memory_snapshot_path == "snapshot.pickle":
             self.memory_snapshot_path = f"{resolve_out_dir(self.nsys_out_dir)}/snapshot.pickle"
@@ -78,8 +78,8 @@ class RsiProfilingConfig(ProfilingConfig):
         """Return the resolved workspace output directory for this profiling config."""
         from profiler_rsi.paths import run_output_dir
 
-        base = self.mgraph_tracker_out_dir or self.nsys_out_dir
-        tag = "" if self.mgraph_tracker_out_dir else self.nsys_run_tag
+        base = self.execution_graph_tracker_out_dir or self.nsys_out_dir
+        tag = "" if self.execution_graph_tracker_out_dir else self.nsys_run_tag
         return run_output_dir(base, tag, create=create)
 
     def configure_runtime(self) -> None:
@@ -100,7 +100,7 @@ class RsiProfilingConfig(ProfilingConfig):
         host: str | None = None,
     ):
         """Construct a ``StepTracker`` bound to this config (lazy import, zero overhead when disabled)."""
-        from profiler_rsi.mgraph.tracker import StepTracker
+        from profiler_rsi.execution_graph.tracker import StepTracker
 
         return StepTracker.from_config(
             self,

@@ -1,11 +1,11 @@
-"""Unified on-disk cache (``.rsi/summary.json`` + ``.rsi/timeline.sqlite``) for MGraph & profiler_rsi.
+"""Unified on-disk cache (``.rsi/summary.json`` + ``.rsi/timeline.sqlite``) for Execution Graph & profiler_rsi.
 
 Layout:
 - Multi-rank / session directory ``<dir>`` -> ``<dir>/.rsi/{summary.json, timeline.sqlite}``
 - Single trace file ``<dir>/<name>``       -> ``<dir>/.<name>.rsi/{summary.json, timeline.sqlite}``
 - Read-only / explicit ``--cache-dir``     -> ``<cache_dir>/<slug>_<hash>.rsi/{summary.json, timeline.sqlite}``
 
-Backward-compatible reader also loads legacy ``*.mgraph.json`` / ``.mgraph.json`` (``mgraph.v1``/``mgraph.v2``).
+Backward-compatible reader also loads legacy ``*.execution_graph.json`` / ``.execution_graph.json`` (``execution_graph.v1``/``execution_graph.v2``).
 Pure Python stdlib (zero external dependencies).
 """
 
@@ -20,13 +20,13 @@ import re
 import tempfile
 from typing import Any, Callable
 
-from profiler_rsi.mgraph.ir import ExecutionInstance
-from profiler_rsi.mgraph import passes, simulate
+from profiler_rsi.execution_graph.ir import ExecutionInstance
+from profiler_rsi.execution_graph import passes, simulate
 
 SCHEMA_VERSION = "rsi.v3"
-CACHE_REV = 4  # Monotonic cache content revision; bump whenever summary/mgraph_view/passes add fields
-MGRAPH_VERSION = "3.0"
-SUPPORTED_SCHEMA_VERSIONS = frozenset({"mgraph.v1", "mgraph.v2", "rsi.v3"})
+CACHE_REV = 5  # Monotonic cache content revision; bump whenever summary/execution_graph_view/passes add fields
+EXECUTION_GRAPH_VERSION = "3.0"
+SUPPORTED_SCHEMA_VERSIONS = frozenset({"execution_graph.v1", "execution_graph.v2", "rsi.v3"})
 REQUIRED_OBSERVE_KEYS = (
     "summary",
     "critical_path",
@@ -34,7 +34,7 @@ REQUIRED_OBSERVE_KEYS = (
     "timeline_buckets",
     "module_overlap",
     "overlap_swimlane",
-    "mgraph_view",
+    "execution_graph_view",
 )
 
 # Unified hidden cache directory layout
@@ -43,8 +43,8 @@ SUMMARY_NAME = "summary.json"
 TIMELINE_INDEX_NAME = "timeline.sqlite"
 
 # Legacy sidecar cache names (kept for read fallback & auxiliary filtering)
-CACHE_SUFFIX = ".mgraph.json"
-DIR_CACHE_NAME = ".mgraph.json"
+CACHE_SUFFIX = ".execution_graph.json"
+DIR_CACHE_NAME = ".execution_graph.json"
 
 _NON_TRACE_JSON_NAMES = frozenset({"run_meta.json", "manifest.json", "summary.json"})
 
@@ -73,10 +73,10 @@ def is_overlay_file(path: str | Path) -> bool:
     name = Path(path).name
     low = name.lower()
     return (
-        low.startswith(".mgraph-overlay")
-        or ".mgraph-overlay." in low
-        or low.endswith(".mgraph-overlay.json")
-        or low.endswith(".mgraph-overlay.json.gz")
+        low.startswith(".execution-graph-overlay")
+        or ".execution-graph-overlay." in low
+        or low.endswith(".execution-graph-overlay.json")
+        or low.endswith(".execution-graph-overlay.json.gz")
     )
 
 
@@ -105,7 +105,7 @@ def inplace_rsi_dir(trace_path: str | Path) -> Path:
     if has_cache_name(p):
         if p.name == SUMMARY_NAME:
             return p.parent
-        # Legacy .mgraph.json -> sibling .rsi dir
+        # Legacy .execution_graph.json -> sibling .rsi dir
         if p.name == DIR_CACHE_NAME:
             return p.parent / RSI_DIR_NAME
         raw_name = p.name[: -len(CACHE_SUFFIX)]
@@ -182,7 +182,7 @@ def find_existing_cache_path(
     if fb.is_file():
         return fb, False
 
-    # 4. Legacy .mgraph.json sidecar fallback
+    # 4. Legacy .execution_graph.json sidecar fallback
     leg = legacy_cache_path(p)
     if leg.is_file():
         return leg, True
@@ -260,12 +260,12 @@ def _source_kind_to_trace_kind(source_kind: str, trace_path: str | Path = "") ->
     if "chrome" in sk or "torch" in sk:
         return "torch_chrome"
     if "tracker" in sk or "jsonl" in sk:
-        return "mgraph_tracker"
+        return "execution_graph_tracker"
     low = str(trace_path).lower()
     if low.endswith(".nsys-rep") or low.endswith(".sqlite"):
         return "nsys"
     if low.endswith(".jsonl"):
-        return "mgraph_tracker"
+        return "execution_graph_tracker"
     if low.endswith(".json") or low.endswith(".json.gz"):
         return "torch_chrome"
     return "torch_chrome"
@@ -536,10 +536,10 @@ def build_cache_payload(
         top_k=top_k,
         include_path_ids=True,
         include_timeline=True,
-        include_mgraph_view=(not run_diagnose),
+        include_execution_graph_view=(not run_diagnose),
         num_bins=num_bins,
     )
-    # Extract ordered CP node IDs for mgraph_view enrichment, then strip from cached summary
+    # Extract ordered CP node IDs for execution_graph_view enrichment, then strip from cached summary
     cp = obs.get("critical_path")
     cp_path_list: list[str] = []
     if isinstance(cp, dict):
@@ -559,7 +559,7 @@ def build_cache_payload(
         diag = dict(raw_diag)
         if isinstance(diag.get("root_causes"), list):
             diag["root_causes"] = diag["root_causes"][:40]
-        obs["mgraph_view"] = passes.build_mgraph_view(
+        obs["execution_graph_view"] = passes.build_execution_graph_view(
             inst,
             obs,
             diag=diag,
@@ -585,7 +585,7 @@ def build_cache_payload(
     elif what_if_mode == "auto" and n_op_nodes > 15_000:
         what_if_skipped_reason = (
             f"Deferred What-If presets for large graph ({n_op_nodes:,} OpNodes; "
-            f"use interactive MGraph What-If slider or --what-if-presets)"
+            f"use interactive Execution Graph What-If slider or --what-if-presets)"
         )
     else:
         what_if_skipped_reason = "Disabled (--no-what-if)"
@@ -605,7 +605,7 @@ def build_cache_payload(
     return {
         "schema_version": SCHEMA_VERSION,
         "cache_rev": CACHE_REV,
-        "mgraph_version": MGRAPH_VERSION,
+        "execution_graph_version": EXECUTION_GRAPH_VERSION,
         "generated_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
         "title": title or run_meta.get("label") or tp.name or str(tp),
         "trace_kind": t_kind,
@@ -667,7 +667,7 @@ def load_cache(cache_path: str | Path) -> dict[str, Any]:
     data = json.loads(Path(cache_path).read_text(encoding="utf-8"))
     if not isinstance(data, dict) or data.get("schema_version") not in SUPPORTED_SCHEMA_VERSIONS:
         raise ValueError(
-            f"Unsupported or corrupt MGraph cache at {cache_path}: "
+            f"Unsupported or corrupt Execution Graph cache at {cache_path}: "
             f"expected schema_version in {sorted(SUPPORTED_SCHEMA_VERSIONS)!r}"
         )
     return data
@@ -774,7 +774,7 @@ def ingest_trace(
     title: str | None = None,
     progress_cb: Callable[[str, int, str], None] | None = None,
 ) -> dict[str, Any]:
-    """Unified ingest pipeline: load trace -> run MGraph passes -> build ``timeline.sqlite`` -> save ``summary.json``."""
+    """Unified ingest pipeline: load trace -> run Execution Graph passes -> build ``timeline.sqlite`` -> save ``summary.json``."""
     def _prog(stage: str, pct: int, msg: str) -> None:
         if progress_cb is not None:
             try:
@@ -830,12 +830,12 @@ def ingest_trace(
                     "cached": True,
                 }
 
-    from profiler_rsi.mgraph import cli as mgraph_cli
+    from profiler_rsi.execution_graph import cli as eg_cli
 
     _prog("load", 20, f"Loading trace {p.name}...")
-    inst = mgraph_cli.load_auto(p, merge_gap_us=merge_gap_us, window_s=window_s)
+    inst = eg_cli.load_auto(p, merge_gap_us=merge_gap_us, window_s=window_s)
 
-    _prog("observe", 55, "Running MGraph analysis & diagnosis...")
+    _prog("observe", 55, "Running Execution Graph analysis & diagnosis...")
     payload = build_cache_payload(
         inst,
         trace_path=p,
@@ -875,7 +875,7 @@ def ingest_trace(
 
                 _prog("timeline_index", 82, "Building SQLite R-Tree timeline index...")
                 try:
-                    from profiler_rsi.mgraph import timeline_index as tidx_mod
+                    from profiler_rsi.execution_graph import timeline_index as tidx_mod
 
                     tidx_mod.build_timeline_index(
                         inst,

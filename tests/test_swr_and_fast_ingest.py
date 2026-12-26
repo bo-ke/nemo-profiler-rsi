@@ -12,7 +12,7 @@ import time
 import unittest
 
 from profiler_rsi import agent_rsi, cache as top_cache, taxonomy
-from profiler_rsi.mgraph import cache as mgraph_cache
+from profiler_rsi.execution_graph import cache as eg_cache
 
 
 def _write_chrome_trace(path: Path, *, rank: int = 0, base_ns: int = 1_000_000_000_000) -> None:
@@ -61,12 +61,12 @@ class TestSwrAndFastIngest(unittest.TestCase):
             self.assertEqual(info["status"], "indexed")
             self.assertFalse(info["stale"])
             self.assertIsNone(info["stale_reason"])
-            self.assertEqual(info["cache_rev"], mgraph_cache.CACHE_REV)
+            self.assertEqual(info["cache_rev"], eg_cache.CACHE_REV)
 
             # 3. Downgrade cache_rev -> detected as stale with reason "cache_rev_outdated"
             sp = info["cache_path"]
             data = json.loads(sp.read_text(encoding="utf-8"))
-            data["cache_rev"] = mgraph_cache.CACHE_REV - 1
+            data["cache_rev"] = eg_cache.CACHE_REV - 1
             sp.write_text(json.dumps(data), encoding="utf-8")
 
             info_stale = top_cache.load_summary_nonblocking(tdir)
@@ -79,7 +79,7 @@ class TestSwrAndFastIngest(unittest.TestCase):
             self.assertEqual(rc_ref, agent_rsi.EXIT_OK)
             info_fresh = top_cache.load_summary_nonblocking(tdir)
             self.assertFalse(info_fresh["stale"])
-            self.assertEqual(info_fresh["cache_rev"], mgraph_cache.CACHE_REV)
+            self.assertEqual(info_fresh["cache_rev"], eg_cache.CACHE_REV)
 
             # 5. query works cleanly (and supports --ingest)
             rc_q = agent_rsi.main_query([str(tdir), "--json", "--limit", "5"])
@@ -103,7 +103,7 @@ class TestSwrAndFastIngest(unittest.TestCase):
             )
 
             # Pre-ingest, then downgrade cache_rev to simulate code upgrade (SWR trigger)
-            res = mgraph_cache.ingest_trace(tf, build_timeline=True)
+            res = eg_cache.ingest_trace(tf, build_timeline=True)
             sp = Path(res["summary_path"])
             data = json.loads(sp.read_text(encoding="utf-8"))
             data["cache_rev"] = 1
@@ -137,7 +137,7 @@ class TestSwrAndFastIngest(unittest.TestCase):
                 # Now cache is fresh with current CACHE_REV and no active_job!
                 r_exp2 = client.get("/api/exp/s1").json()
                 self.assertFalse(r_exp2["stale"])
-                self.assertEqual(r_exp2["cache_rev"], mgraph_cache.CACHE_REV)
+                self.assertEqual(r_exp2["cache_rev"], eg_cache.CACHE_REV)
                 self.assertIsNone(r_exp2["active_job"])
 
 

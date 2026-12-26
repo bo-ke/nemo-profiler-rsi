@@ -1,4 +1,4 @@
-"""Unit tests for profiler_rsi.mgraph (arXiv:2612.11421v1)."""
+"""Unit tests for profiler_rsi.execution_graph."""
 
 from __future__ import annotations
 
@@ -12,8 +12,8 @@ import unittest
 from pathlib import Path
 
 from profiler_rsi import cli as top_cli
-from profiler_rsi.mgraph import cli as mgraph_cli
-from profiler_rsi.mgraph import (
+from profiler_rsi.execution_graph import cli as eg_cli
+from profiler_rsi.execution_graph import (
     CommSemantics,
     Edge,
     EdgeKind,
@@ -54,7 +54,7 @@ def _make_ep4_instance(
     host_stall_rank0_combine_us: float = 0.0,
     off_path_extra_us: float = 0.0,
 ) -> ExecutionInstance:
-    """Build a 4-rank EP4 synthetic execution instance matching MGraph Figures 1 & 6.
+    """Build a 4-rank EP4 synthetic execution instance matching Execution Graph Figures 1 & 6.
 
     Each rank executes:
       attn_fwd (10ms) -> moe_dispatch_fwd (2ms, EP collective) -> expert_mlp_fwd (5ms + rank0 delta)
@@ -198,7 +198,7 @@ def _make_ep4_instance(
     return inst
 
 
-class TestMGraphCore(unittest.TestCase):
+class TestExecutionGraphCore(unittest.TestCase):
     def test_compile_pattern_reuse(self):
         topo = TopologySpec(world_size=64, tp=2, cp=4, pp=2, ep=8, etp=1, dp=4, num_microbatches=4, num_layers=8)
         cg = compile_topology(topo)
@@ -358,8 +358,8 @@ class TestMGraphCore(unittest.TestCase):
 
     def test_event_tracker_jsonl_roundtrip_and_cli(self):
         with tempfile.TemporaryDirectory() as td:
-            p0 = Path(td) / "mgraph_rank0_step1.jsonl"
-            p1 = Path(td) / "mgraph_rank1_step1.jsonl"
+            p0 = Path(td) / "execution_graph_rank0_step1.jsonl"
+            p1 = Path(td) / "execution_graph_rank1_step1.jsonl"
             for r, extra_mlp in ((0, 10_000.0), (1, 0.0)):
                 rows = [
                     {
@@ -400,15 +400,15 @@ class TestMGraphCore(unittest.TestCase):
                         "end_local_us": 17_000.0,
                     },
                 ]
-                Path(td, f"mgraph_rank{r}_step1.jsonl").write_text("\n".join(json.dumps(x) for x in rows) + "\n")
+                Path(td, f"execution_graph_rank{r}_step1.jsonl").write_text("\n".join(json.dumps(x) for x in rows) + "\n")
 
             inst = load_event_tracker_jsonl(td)
             corr = load_duration_correlation(inst, kind="expert_mlp_fwd")
             self.assertTrue(corr["applicable"])
             self.assertAlmostEqual(corr["r2"], 1.0, places=3)
-            self.assertEqual(top_cli.main(["mgraph", "analyze", td, "--json"]), 0)
-            self.assertEqual(top_cli.main(["mgraph", "diagnose", td, "--json"]), 0)
-            self.assertEqual(top_cli.main(["mgraph", "simulate", td, "--scale", "expert_mlp_fwd=0.5", "--json"]), 0)
+            self.assertEqual(top_cli.main(["execution-graph", "analyze", td, "--json"]), 0)
+            self.assertEqual(top_cli.main(["execution-graph", "diagnose", td, "--json"]), 0)
+            self.assertEqual(top_cli.main(["execution-graph", "simulate", td, "--scale", "expert_mlp_fwd=0.5", "--json"]), 0)
 
     def test_event_tracker_disabled_noop(self):
         tr = EventTracker(enabled=False)
@@ -675,7 +675,7 @@ class TestMGraphCore(unittest.TestCase):
             with gzip.open(p1, "wt") as f:
                 json.dump(t1, f)
 
-            from profiler_rsi.mgraph.cli import load_auto
+            from profiler_rsi.execution_graph.cli import load_auto
 
             inst = load_auto(td)
             self.assertEqual(inst.metadata["source_kind"], "chrome_trace_multi_rank")
@@ -1042,8 +1042,8 @@ class TestMGraphCore(unittest.TestCase):
             self.assertAlmostEqual(hs_win["top_cpu_stall_causes"][0]["stall_ms"], 10.0, places=2)
 
     def test_compare_observations_and_cli_compare(self):
-        from profiler_rsi.mgraph import compare_observations
-        from profiler_rsi.mgraph.cli import main as mgraph_cli_main
+        from profiler_rsi.execution_graph import compare_observations
+        from profiler_rsi.execution_graph.cli import main as eg_cli_main
         import io
         from contextlib import redirect_stdout
 
@@ -1066,7 +1066,7 @@ class TestMGraphCore(unittest.TestCase):
 
             buf = io.StringIO()
             with redirect_stdout(buf):
-                rc = mgraph_cli_main(["compare", str(p_base), str(p_cand), "--json"])
+                rc = eg_cli_main(["compare", str(p_base), str(p_cand), "--json"])
             self.assertEqual(rc, 0)
             rep = json.loads(buf.getvalue())
             self.assertAlmostEqual(rep["metrics"]["step_span_ms"]["base"], 20.0, places=2)
@@ -1077,9 +1077,9 @@ class TestMGraphCore(unittest.TestCase):
             # Also verify human-readable text output and graceful handling of missing/optional dicts
             buf_txt = io.StringIO()
             with redirect_stdout(buf_txt):
-                rc2 = mgraph_cli_main(["compare", str(p_base), str(p_cand)])
+                rc2 = eg_cli_main(["compare", str(p_base), str(p_cand)])
             self.assertEqual(rc2, 0)
-            self.assertIn("[MGraph Compare]", buf_txt.getvalue())
+            self.assertIn("[Execution Graph Compare]", buf_txt.getvalue())
 
             sparse_rep = compare_observations({"summary": {"step_span_ms": 100.0}}, {})
             self.assertIsNone(sparse_rep["metrics"]["step_span_ms"]["delta"])
@@ -1290,14 +1290,14 @@ class TestMGraphCore(unittest.TestCase):
         # Verify observe() & compare_observations() integration
         obs_full = observe(inst)
         self.assertIn("dma_window_analysis", obs_full)
-        from profiler_rsi.mgraph import compare_observations
+        from profiler_rsi.execution_graph import compare_observations
 
         cmp_rep = compare_observations(obs_full, obs_full)
         self.assertEqual(cmp_rep["metrics"]["bidir_dma_overlap_ms"]["delta"], 0.0)
         self.assertEqual(cmp_rep["metrics"]["d2h_hol_blocked_ms"]["delta"], 0.0)
 
     def test_kernel_hotspot_summary_invariants_and_window_clipping(self) -> None:
-        from profiler_rsi.mgraph import compare_observations, kernel_hotspot_summary
+        from profiler_rsi.execution_graph import compare_observations, kernel_hotspot_summary
 
         topo = TopologySpec(world_size=2)
         n_cp = OpNode("r0:op_cp", 0, "h0", 0, 0, 0, 0, "qsa_bwd", "QSA/Attn", start_us=0.0, end_us=10000.0, duration_us=10000.0)
@@ -1368,8 +1368,8 @@ class TestMGraphCore(unittest.TestCase):
     def test_scale_kernel_pattern_concurrent_union_and_boundaries(self) -> None:
         import io
         from contextlib import redirect_stdout
-        from profiler_rsi.mgraph import cli as mgraph_cli
-        from profiler_rsi.mgraph import scale_kernel_pattern
+        from profiler_rsi.execution_graph import cli as eg_cli
+        from profiler_rsi.execution_graph import scale_kernel_pattern
 
         # Validation errors
         for bad_factor in (-0.1, float("nan"), float("inf"), True):
@@ -1447,13 +1447,13 @@ class TestMGraphCore(unittest.TestCase):
             tp.write_text(json.dumps(trace_payload), encoding="utf-8")
             buf = io.StringIO()
             with redirect_stdout(buf):
-                rc = mgraph_cli.main(["simulate", str(tp), "--kernel-pattern", "_gqa_bwd_dkv", "--factor", "0.5", "--json"])
+                rc = eg_cli.main(["simulate", str(tp), "--kernel-pattern", "_gqa_bwd_dkv", "--factor", "0.5", "--json"])
             self.assertEqual(rc, 0)
             out_json = json.loads(buf.getvalue())
             self.assertAlmostEqual(out_json["saved_ms"], 2.0, places=3)
 
     def test_kernel_hotspot_event_uniqueness_and_cross_rank_cp_attribution(self) -> None:
-        from profiler_rsi.mgraph import kernel_hotspot_summary
+        from profiler_rsi.execution_graph import kernel_hotspot_summary
 
         # Cross-rank collective DAG: CP switches from rank 0 (pre=8ms) -> collective (2ms) -> rank 1 (post=6ms).
         # Rank 0 post (2ms) and Rank 1 pre (3ms) are off-CP, and an unlinked kernel (op_node_id=None) is off-CP.
@@ -1528,7 +1528,7 @@ class TestMGraphCore(unittest.TestCase):
             self.assertLessEqual(r["on_critical_path_ms"], r["total_ms"])
 
     def test_sync_bubble_analysis_true_bubble_concurrent_masking_and_threads(self) -> None:
-        from profiler_rsi.mgraph import load_chrome_trace, sync_bubble_analysis
+        from profiler_rsi.execution_graph import load_chrome_trace, sync_bubble_analysis
 
         # 1) End-to-end Chrome trace with true .item() cudaStreamSynchronize bubble + nested cpu_ops
         trace_true = {
@@ -1592,7 +1592,7 @@ class TestMGraphCore(unittest.TestCase):
             self.assertEqual(rep_bg["sync_drain_bubble_ms"], 0.0)
 
     def test_sync_bubble_analysis_multigpu_isolation_fail_closed_and_window(self) -> None:
-        from profiler_rsi.mgraph import compare_observations, sync_bubble_analysis
+        from profiler_rsi.execution_graph import compare_observations, sync_bubble_analysis
 
         topo = TopologySpec(world_size=1)
         inst = ExecutionInstance(
@@ -1657,7 +1657,7 @@ class TestMGraphCore(unittest.TestCase):
 
             buf = io.StringIO()
             with redirect_stdout(buf):
-                rc = mgraph_cli.main(["analyze", str(trace_path), "--window", "0.0005", "0.0015", "--json"])
+                rc = eg_cli.main(["analyze", str(trace_path), "--window", "0.0005", "0.0015", "--json"])
             self.assertEqual(rc, 0)
             rep = json.loads(buf.getvalue())
             self.assertEqual(rep["summary"]["window_s"], [0.0005, 0.0015])
@@ -1667,7 +1667,7 @@ class TestMGraphCore(unittest.TestCase):
             # compare with --window also succeeds cleanly
             buf_cmp = io.StringIO()
             with redirect_stdout(buf_cmp):
-                rc_cmp = mgraph_cli.main(["compare", str(trace_path), str(trace_path), "--window", "0.0005", "0.0015", "--json"])
+                rc_cmp = eg_cli.main(["compare", str(trace_path), str(trace_path), "--window", "0.0005", "0.0015", "--json"])
             self.assertEqual(rc_cmp, 0)
             cmp_rep = json.loads(buf_cmp.getvalue())
             self.assertEqual(cmp_rep["metrics"]["step_span_ms"]["delta"], 0.0)
@@ -1695,7 +1695,7 @@ class TestMGraphCore(unittest.TestCase):
 
             buf_sq = io.StringIO()
             with redirect_stdout(buf_sq):
-                rc_sq = mgraph_cli.main(["analyze", str(db_path), "--window", "1.0", "2.0", "--json"])
+                rc_sq = eg_cli.main(["analyze", str(db_path), "--window", "1.0", "2.0", "--json"])
             self.assertEqual(rc_sq, 0)
             rep_sq = json.loads(buf_sq.getvalue())
             self.assertEqual(rep_sq["summary"]["window_s"], [1.0, 2.0])
@@ -1704,7 +1704,7 @@ class TestMGraphCore(unittest.TestCase):
 
     def test_timeline_buckets_and_per_rank_summary_invariants(self):
         """Concurrent streams on same GPU must stay strictly bounded in [0, 1] per bin."""
-        from profiler_rsi.mgraph import passes as mpasses
+        from profiler_rsi.execution_graph import passes as mpasses
 
         with tempfile.TemporaryDirectory() as tmp:
             t0 = Path(tmp) / "rank-0.json"
@@ -1782,8 +1782,8 @@ class TestMGraphCore(unittest.TestCase):
             self.assertGreater(rc0["start_ms"], 0.0)
 
     def test_cache_report_html_and_compare_cli(self):
-        """mgraph report builds .mgraph.json cache, honors A3 auto what-if policy, and renders HTML."""
-        from profiler_rsi.mgraph import cache as mcache
+        """execution_graph report builds .execution_graph.json cache, honors A3 auto what-if policy, and renders HTML."""
+        from profiler_rsi.execution_graph import cache as mcache
 
         with tempfile.TemporaryDirectory() as tmp:
             tdir = Path(tmp) / "run_a"
@@ -1804,7 +1804,7 @@ class TestMGraphCore(unittest.TestCase):
             html_out = Path(tmp) / "single.html"
             buf = io.StringIO()
             with redirect_stdout(buf):
-                rc = mgraph_cli.main(["report", str(r0), "-o", str(html_out)])
+                rc = eg_cli.main(["report", str(r0), "-o", str(html_out)])
             self.assertEqual(rc, 0)
             self.assertTrue(html_out.is_file())
             cache_file = mcache.default_cache_path(r0)
@@ -1817,44 +1817,44 @@ class TestMGraphCore(unittest.TestCase):
             self.assertTrue(cached["what_if_meta"]["ran"])
             self.assertGreaterEqual(len(cached["what_if"]), 1)
 
-            # Verify HTML embeds MGraphCharts, base.css tokens, and valid JSON payload
+            # Verify HTML embeds ExecutionGraphCharts, base.css tokens, and valid JSON payload
             html_text = html_out.read_text(encoding="utf-8")
-            self.assertIn("window.MGraphCharts", html_text)
+            self.assertIn("window.ExecutionGraphCharts", html_text)
             self.assertIn("--surface:", html_text)
             self.assertIn("gqa_bwd_dkv_kernel", html_text)
 
-            # Re-render directly from .mgraph.json cache (fast path)
+            # Re-render directly from .execution_graph.json cache (fast path)
             html_from_cache = Path(tmp) / "from_cache.html"
             with redirect_stdout(io.StringIO()):
-                rc2 = mgraph_cli.main(["report", str(cache_file), "-o", str(html_from_cache)])
+                rc2 = eg_cli.main(["report", str(cache_file), "-o", str(html_from_cache)])
             self.assertEqual(rc2, 0)
             self.assertTrue(html_from_cache.is_file())
 
             # Compare mode HTML report
             html_cmp = Path(tmp) / "compare.html"
             with redirect_stdout(io.StringIO()):
-                rc3 = mgraph_cli.main(["report", "--compare", str(cache_file), str(cache_file), "-o", str(html_cmp)])
+                rc3 = eg_cli.main(["report", "--compare", str(cache_file), str(cache_file), "-o", str(html_cmp)])
             self.assertEqual(rc3, 0)
             cmp_text = html_cmp.read_text(encoding="utf-8")
             self.assertIn("COMPARE", cmp_text)
 
-            # Multi-rank auto what-if skips by default, and .mgraph.json in dir is ignored by load_auto
+            # Multi-rank auto what-if skips by default, and .execution_graph.json in dir is ignored by load_auto
             r1 = tdir / "rank-1.json"
             r1.write_text(r0.read_text(encoding="utf-8"), encoding="utf-8")
             html_multi = Path(tmp) / "multi.html"
             with redirect_stdout(io.StringIO()):
-                rc4 = mgraph_cli.main(["report", str(tdir), "-o", str(html_multi)])
+                rc4 = eg_cli.main(["report", str(tdir), "-o", str(html_multi)])
             self.assertEqual(rc4, 0)
             dir_cache = mcache.default_cache_path(tdir)
             self.assertTrue(dir_cache.is_file())
             mcached = mcache.load_cache(dir_cache)
             self.assertFalse(mcached["what_if_meta"]["ran"])
-            # load_auto on tdir must ignore .mgraph.json!
-            inst_reload = mgraph_cli.load_auto(tdir)
+            # load_auto on tdir must ignore .execution_graph.json!
+            inst_reload = eg_cli.load_auto(tdir)
             self.assertEqual(sorted({k.rank for k in inst_reload.kernels}), [0, 1])
 
     def test_perfetto_export_trace_overlay_and_merge_rank(self):
-        """mgraph export-trace emits 5 virtual overlay tracks and aligns --merge-rank raw events."""
+        """execution_graph export-trace emits 5 virtual overlay tracks and aligns --merge-rank raw events."""
         with tempfile.TemporaryDirectory() as tmp:
             tdir = Path(tmp) / "ranks"
             tdir.mkdir()
@@ -1874,7 +1874,7 @@ class TestMGraphCore(unittest.TestCase):
                 )
             overlay_gz = Path(tmp) / "overlay.json.gz"
             with redirect_stdout(io.StringIO()):
-                rc = mgraph_cli.main(
+                rc = eg_cli.main(
                     [
                         "export-trace",
                         str(tdir),
@@ -1894,20 +1894,20 @@ class TestMGraphCore(unittest.TestCase):
                 doc = json.load(f)
             evs = doc["traceEvents"]
             cats = {e.get("cat") for e in evs if e.get("ph") == "X"}
-            self.assertIn("mgraph.critical_path", cats)
-            self.assertIn("mgraph.comm_wait", cats)
-            self.assertIn("mgraph.comm_body", cats)
+            self.assertIn("exec_graph.critical_path", cats)
+            self.assertIn("exec_graph.comm_wait", cats)
+            self.assertIn("exec_graph.comm_body", cats)
             self.assertIn("kernel", cats)  # merged raw rank-0 events!
             # Raw rank-0 gemm originally at ts=10000us must be shifted to ts=0.0us matching overlay!
             raw_gemms = [e for e in evs if e.get("cat") == "kernel" and e.get("name") == "nvjet_gemm"]
             self.assertEqual(len(raw_gemms), 1)
             self.assertAlmostEqual(raw_gemms[0]["ts"], 0.0, places=2)
 
-    def test_view_mgraph_api_and_chrome_cache_adapter(self):
-        """cache.py & compare.py support Chrome/.mgraph.json non-blockingly, and view.py serves MGraph APIs."""
+    def test_view_execution_graph_api_and_chrome_cache_adapter(self):
+        """cache.py & compare.py support Chrome/.execution_graph.json non-blockingly, and view.py serves Execution Graph APIs."""
         from profiler_rsi import cache as top_cache
         from profiler_rsi import compare as top_compare
-        from profiler_rsi.mgraph import cache as mcache
+        from profiler_rsi.execution_graph import cache as mcache
 
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -1944,23 +1944,23 @@ class TestMGraphCore(unittest.TestCase):
                 encoding="utf-8",
             )
 
-            # 1. Before .mgraph.json cache exists, compare.library must NOT block or crash
+            # 1. Before .execution_graph.json cache exists, compare.library must NOT block or crash
             lib0 = top_compare.library(top_compare.load_manifest(manifest), root)
             self.assertEqual(len(lib0["strategies"]), 1)
-            self.assertTrue(lib0["strategies"][0]["analysis"]["mgraph_uncached"])
-            self.assertFalse(lib0["strategies"][0]["has_mgraph"])
+            self.assertTrue(lib0["strategies"][0]["analysis"]["execution_graph_uncached"])
+            self.assertFalse(lib0["strategies"][0]["has_execution_graph"])
 
-            # 2. Build .mgraph.json cache via top_cache.analyze_all and re-verify compare.library
+            # 2. Build .execution_graph.json cache via top_cache.analyze_all and re-verify compare.library
             an = top_cache.analyze_all(tr)
-            self.assertEqual(an["source_engine"], "mgraph")
+            self.assertEqual(an["source_engine"], "execution_graph")
             self.assertTrue(mcache.default_cache_path(tr).is_file())
             lib1 = top_compare.library(top_compare.load_manifest(manifest), root)
             rec = lib1["strategies"][0]
-            self.assertTrue(rec["has_mgraph"])
+            self.assertTrue(rec["has_execution_graph"])
             self.assertGreater(rec["analysis"]["launches"], 0)
             self.assertIn("budget", rec["analysis"])
 
-            # 3. Verify Starlette view.py MGraph endpoints when view extras are installed
+            # 3. Verify Starlette view.py Execution Graph endpoints when view extras are installed
             try:
                 from starlette.testclient import TestClient
                 from profiler_rsi import view as rsi_view
@@ -1969,29 +1969,29 @@ class TestMGraphCore(unittest.TestCase):
 
             app = rsi_view.build_app(root, "http://127.0.0.1:8351", "", manifest)
             client = TestClient(app)
-            r_list = client.get("/api/mgraph/list")
+            r_list = client.get("/api/execution-graph/list")
             self.assertEqual(r_list.status_code, 200)
             items = r_list.json()["items"]
             self.assertTrue(any(it["rel_path"] == "rank-0.json" and it["has_cache"] for it in items))
 
-            r_data = client.get("/api/mgraph/data", params={"path": "rank-0.json"})
+            r_data = client.get("/api/execution-graph/data", params={"path": "rank-0.json"})
             self.assertEqual(r_data.status_code, 200)
             d = r_data.json()
             self.assertEqual(d["status"], "ok")
             self.assertTrue(d["cached"])
             self.assertEqual(d["payload"]["schema_version"], mcache.SCHEMA_VERSION)
 
-            r_cmp = client.get("/api/mgraph/compare", params={"base": "rank-0.json", "cand": "rank-0.json"})
+            r_cmp = client.get("/api/execution-graph/compare", params={"base": "rank-0.json", "cand": "rank-0.json"})
             self.assertEqual(r_cmp.status_code, 200)
             self.assertEqual(r_cmp.json()["payload"]["compare"]["metrics"]["step_span_ms"]["delta"], 0.0)
 
-            r_rep = client.get("/api/mgraph/report", params={"path": "rank-0.json"})
+            r_rep = client.get("/api/execution-graph/report", params={"path": "rank-0.json"})
             self.assertEqual(r_rep.status_code, 200)
-            self.assertIn("window.MGraphCharts", r_rep.text)
+            self.assertIn("window.ExecutionGraphCharts", r_rep.text)
 
     def test_module_and_overlap_breakdown_exact_wall_conservation(self):
         """Wall-clock overlap partition must conserve 100% of span and attribute phases/modules."""
-        from profiler_rsi.mgraph import passes as mpasses
+        from profiler_rsi.execution_graph import passes as mpasses
 
         with tempfile.TemporaryDirectory() as tmp:
             p = Path(tmp) / "rank-0.json"
@@ -2053,7 +2053,7 @@ class TestMGraphCore(unittest.TestCase):
 
     def test_overlap_swimlane_multirank_barriers_and_states(self):
         """overlap_swimlane emits Compute/CommWait/CommBody/DMA lanes, overlap states, and barriers."""
-        from profiler_rsi.mgraph import passes as mpasses
+        from profiler_rsi.execution_graph import passes as mpasses
 
         with tempfile.TemporaryDirectory() as tmp:
             tdir = Path(tmp) / "swim"

@@ -2,10 +2,10 @@
 // profiler_rsi unified workbench SPA (Layer 4 — Cauldron / EDF design language).
 // Pure vanilla JS, zero npm/CDN/external URLs. Hash-routed over view.py JSON API:
 //   #/               -> Unified Experiment Library (manifest + auto-discovered)
-//   #/exp/{id}       -> Unified Single-Experiment Workbench (Nsight Swimlane + MGraph)
+//   #/exp/{id}       -> Unified Single-Experiment Workbench (Nsight Swimlane + Execution Graph)
 //   #/exp?target=... -> Direct-target Single-Experiment Workbench
 //   #/compare?...    -> Unified Cross-Experiment Comparison + Causal Waterfall
-//   #/mgraph?...     -> Legacy route auto-redirect
+//   #/execution-graph?...     -> Legacy route auto-redirect
 
 const $ = s => document.querySelector(s);
 const esc = s => String(s == null ? '' : s).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
@@ -96,8 +96,8 @@ function catHue(c) {
     const map = dark ? (META.palette.hue_dark || META.palette.hue) : META.palette.hue;
     if (map && map[c]) return map[c];
   }
-  if (window.MGraphCharts && typeof window.MGraphCharts.l1Color === 'function') {
-    return window.MGraphCharts.l1Color(c, dark);
+  if (window.ExecutionGraphCharts && typeof window.ExecutionGraphCharts.l1Color === 'function') {
+    return window.ExecutionGraphCharts.l1Color(c, dark);
   }
   return '#8a8a93';
 }
@@ -105,8 +105,8 @@ function catHue(c) {
 function kindShortLabel(kind) {
   const k = String(kind || '').toLowerCase();
   if (k === 'nsys' || k === 'nsys_sqlite' || k.includes('nsys')) return 'nsys';
-  if (k === 'mgraph_tracker' || k === 'tracker' || k.includes('tracker')) return 'tracker';
-  if (k === 'torch_chrome' || k === 'mgraph' || k === 'chrome_trace' || k.includes('torch') || k.includes('chrome')) return 'torch';
+  if (k === 'execution_graph_tracker' || k === 'tracker' || k.includes('tracker')) return 'tracker';
+  if (k === 'torch_chrome' || k === 'execution_graph' || k === 'chrome_trace' || k.includes('torch') || k.includes('chrome')) return 'torch';
   return '';
 }
 
@@ -135,7 +135,7 @@ function normalizeLibItem(raw, idx) {
   const target = raw.target != null ? raw.target : (raw.trace || '');
   const indexed = raw.indexed != null
     ? Boolean(raw.indexed)
-    : Boolean(raw.has_mgraph || (raw.has_trace && an && !an.mgraph_uncached && !an.error));
+    : Boolean(raw.has_execution_graph || (raw.has_trace && an && !an.execution_graph_uncached && !an.error));
   const stepMs = measured.total_ms != null ? measured.total_ms
     : (measured.step_span_ms != null ? measured.step_span_ms
       : (an.span_s != null ? Number(an.span_s) * 1000 : null));
@@ -235,11 +235,11 @@ async function startAnalyzeJob(target, opts, callbacks) {
   } catch (err) {
     // Graceful fallback if running against pre-JobManager backend
     if (err && err.status === 404) {
-      if (cb.onUpdate) cb.onUpdate({ status: 'running', stage: 'compute', progress_pct: 50, message: '同步计算 MGraph 缓存中…' });
+      if (cb.onUpdate) cb.onUpdate({ status: 'running', stage: 'compute', progress_pct: 50, message: '同步计算 Execution Graph 缓存中…' });
       try {
         const qs = new URLSearchParams({ path: target, compute: '1' });
         if (opts && opts.what_if) qs.set('what_if', '1');
-        const res = await api('/api/mgraph/data?' + qs.toString());
+        const res = await api('/api/execution-graph/data?' + qs.toString());
         ACTIVE_JOBS.delete(target);
         if (cb.onDone) cb.onDone(res);
       } catch (e2) {
@@ -294,7 +294,7 @@ function telemetry(extra) {
 }
 
 /* ── router ────────────────────────────────────────────────── */
-async function redirectLegacyMGraph(q, seq, signal) {
+async function redirectLegacyExecutionGraph(q, seq, signal) {
   const base = q.get('base') || '';
   const cand = q.get('cand') || '';
   const path = q.get('path') || '';
@@ -329,8 +329,8 @@ async function route() {
   const signal = ROUTE_ABORT ? ROUTE_ABORT.signal : undefined;
 
   const oldHost = $('#mg-host');
-  if (oldHost && window.MGraphCharts && typeof window.MGraphCharts.cleanup === 'function') {
-    window.MGraphCharts.cleanup(oldHost);
+  if (oldHost && window.ExecutionGraphCharts && typeof window.ExecutionGraphCharts.cleanup === 'function') {
+    window.ExecutionGraphCharts.cleanup(oldHost);
   }
   hideGlobalTip();
 
@@ -343,8 +343,8 @@ async function route() {
   try {
     META = await api('/api/meta', { signal });
     if (seq !== ROUTE_SEQ) return;
-    if (h.startsWith('#/mgraph')) {
-      await redirectLegacyMGraph(new URLSearchParams(h.split('?')[1] || ''), seq, signal);
+    if (h.startsWith('#/execution-graph')) {
+      await redirectLegacyExecutionGraph(new URLSearchParams(h.split('?')[1] || ''), seq, signal);
     } else if (h.startsWith('#/compare')) {
       document.title = '跨实验对比 · profiler_rsi';
       await renderCompare(new URLSearchParams(h.split('?')[1] || ''), seq, signal);
@@ -380,7 +380,7 @@ const LIB_COLS = [
   { key: 'indexed', lab: '状态', sort: s => (s.has_timeline_index ? 3 : (s.indexed ? 2 : (s.legacy_cache ? 1 : 0))), cls: 'num', title: '索引状态：已索引 / 旧缓存 / 未分析' },
 ];
 
-const REDUNDANT_STATUS_FLAGS = new Set(['待索引分析', '待 MGraph 分析', '无 trace', '旧缓存']);
+const REDUNDANT_STATUS_FLAGS = new Set(['待索引分析', '待 Execution Graph 分析', '无 trace', '旧缓存']);
 
 async function renderLibrary(seq, signal) {
   const d = await api('/api/library', { signal });
@@ -878,10 +878,10 @@ async function renderProfile(ref, seq, signal) {
     ? (resp.tracelight_url || '')
     : (tlAvail ? `/tl/?path=${encodeURIComponent(meta.target)}` : '');
 
-  // If legacy backend didn't bundle `summary`, fetch /api/mgraph/data non-blockingly
+  // If legacy backend didn't bundle `summary`, fetch /api/execution-graph/data non-blockingly
   if (!isUnified && meta.target && !summary) {
     try {
-      const mg = await api('/api/mgraph/data?path=' + encodeURIComponent(meta.target), { signal });
+      const mg = await api('/api/execution-graph/data?path=' + encodeURIComponent(meta.target), { signal });
       if (seq !== ROUTE_SEQ) return;
       if (mg && mg.status === 'ok' && mg.payload) summary = mg.payload;
     } catch (_) {}
@@ -891,9 +891,9 @@ async function renderProfile(ref, seq, signal) {
 
   const target = meta.target || ref.target || '';
   const indexed = Boolean(summary && summary.observe);
-  const isRawTrace = Boolean(target && !/\.mgraph\.json$/i.test(target) && !/summary\.json$/i.test(target));
-  const exportTraceUrl = isRawTrace ? `/api/mgraph/export-trace?path=${encodeURIComponent(target)}` : '';
-  const dlReportUrl = target ? `/api/mgraph/report?path=${encodeURIComponent(target)}` : '';
+  const isRawTrace = Boolean(target && !/\.execution_graph\.json$/i.test(target) && !/summary\.json$/i.test(target));
+  const exportTraceUrl = isRawTrace ? `/api/execution-graph/export-trace?path=${encodeURIComponent(target)}` : '';
+  const dlReportUrl = target ? `/api/execution-graph/report?path=${encodeURIComponent(target)}` : '';
 
   telemetry(
     `<span>experiment <b>${esc(meta.name)}</b></span>` +
@@ -945,7 +945,7 @@ async function renderProfile(ref, seq, signal) {
     }
     jobHost.innerHTML = `<div class=card>
       <div class=job-prog>
-        <div class=job-prog-row><b>自动建立 MGraph 与 R-Tree 时间线索引 · ${esc((st && st.stage) || '准备中')}</b><span>${Math.round(pct)}%</span></div>
+        <div class=job-prog-row><b>自动建立 Execution Graph 与 R-Tree 时间线索引 · ${esc((st && st.stage) || '准备中')}</b><span>${Math.round(pct)}%</span></div>
         <div class=bigmeter><i style="width:${pct}%"></i></div>
         <div class="meta dim">${esc((st && st.message) || target)}</div>
       </div></div>`;
@@ -1017,8 +1017,8 @@ async function renderProfile(ref, seq, signal) {
   }
 
   // Render unified Nsight Swimlane + high-signal tabbed analytical workspace (zero duplicate KPIs)
-  if (window.MGraphCharts) {
-    window.MGraphCharts.renderReport(mgHost, summary, {
+  if (window.ExecutionGraphCharts) {
+    window.ExecutionGraphCharts.renderReport(mgHost, summary, {
       target: target || ref.id,
       expId: ref.id || (meta && meta.id) || '',
       initialView: ref.initialView || null,
@@ -1245,10 +1245,10 @@ async function renderCompare(q, seq, signal) {
   };
 
   // Offline Compare HTML export link (respecting selected baseline `b`)
-  const cmpBase = (b && (b.has_mgraph || b.indexed) && (b.trace || b.target)) ? b : S.find(x => (x.has_mgraph || x.indexed) && (x.trace || x.target));
-  const cmpCand = cmpBase ? S.find(x => x.id !== cmpBase.id && (x.has_mgraph || x.indexed) && (x.trace || x.target) && (x.trace || x.target) !== (cmpBase.trace || cmpBase.target)) : null;
+  const cmpBase = (b && (b.has_execution_graph || b.indexed) && (b.trace || b.target)) ? b : S.find(x => (x.has_execution_graph || x.indexed) && (x.trace || x.target));
+  const cmpCand = cmpBase ? S.find(x => x.id !== cmpBase.id && (x.has_execution_graph || x.indexed) && (x.trace || x.target) && (x.trace || x.target) !== (cmpBase.trace || cmpBase.target)) : null;
   const cmpDlHref = (cmpBase && cmpCand)
-    ? `/api/mgraph/report?base=${encodeURIComponent(cmpBase.trace || cmpBase.target)}&cand=${encodeURIComponent(cmpCand.trace || cmpCand.target)}`
+    ? `/api/execution-graph/report?base=${encodeURIComponent(cmpBase.trace || cmpBase.target)}&cand=${encodeURIComponent(cmpCand.trace || cmpCand.target)}`
     : '';
 
   // Cross-format / rank-count caveat detection
@@ -1290,12 +1290,12 @@ async function renderCompare(q, seq, signal) {
     </div>`;
 
   // Render Block 2: Causal Step Waterfall
-  if (hasWf && window.MGraphCharts && typeof window.MGraphCharts.renderCausalWaterfall === 'function') {
+  if (hasWf && window.ExecutionGraphCharts && typeof window.ExecutionGraphCharts.renderCausalWaterfall === 'function') {
     const wfHost = $('#cmp-wf-host');
     const wfTabs = $('#cmp-wf-tabs');
     const renderOneWf = (wfObj, candObj) => {
       wfHost.innerHTML = '';
-      const node = window.MGraphCharts.renderCausalWaterfall(
+      const node = window.ExecutionGraphCharts.renderCausalWaterfall(
         wfObj,
         b.label || b.name || base,
         (candObj && (candObj.label || candObj.name || candObj.id)) || 'Candidate'
@@ -1357,7 +1357,7 @@ async function renderCompare(q, seq, signal) {
 document.addEventListener('mousemove', e => {
   const t = e.target, tip = $('#tip');
   if (!tip) return;
-  if (tip.dataset.owner === 'mgraph') {
+  if (tip.dataset.owner === 'execution_graph') {
     if (t && t.closest && (t.closest('#mg-host') || t.closest('#cmp-wf-host'))) return;
     hideGlobalTip();
   }

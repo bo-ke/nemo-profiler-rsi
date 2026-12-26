@@ -1,7 +1,7 @@
-"""Standalone offline single-file HTML report generator for MGraph (pure stdlib).
+"""Standalone offline single-file HTML report generator for Execution Graph (pure stdlib).
 
 Inlines ``viewer/static/base.css``, ``viewer/static/profiler.css``, and
-``viewer/static/mgraph_charts.js`` together with the compact ``mgraph.v1`` JSON payload so
+``viewer/static/execution_graph_charts.js`` together with the compact ``execution_graph.v1`` JSON payload so
 the resulting ``.html`` file opens instantaneously offline in any browser with zero CDN
 or backend server dependencies.
 """
@@ -17,7 +17,7 @@ import re
 import tempfile
 from typing import Any
 
-from profiler_rsi.mgraph.cache import SCHEMA_VERSION
+from profiler_rsi.execution_graph.cache import SCHEMA_VERSION
 
 _STATIC_DIR = Path(__file__).resolve().parent.parent / "viewer" / "static"
 
@@ -65,12 +65,12 @@ def render_html(payload: dict[str, Any], *, title: str | None = None) -> str:
     """Build a complete self-contained offline HTML report string from a cache payload."""
     base_css = _CLOSE_STYLE_RE.sub(r"<\\/\1", _read_static("base.css"))
     prof_css = _CLOSE_STYLE_RE.sub(r"<\\/\1", _read_static("profiler.css"))
-    charts_js = _CLOSE_SCRIPT_RE.sub(r"<\\/\1", _read_static("mgraph_charts.js"))
+    charts_js = _CLOSE_SCRIPT_RE.sub(r"<\\/\1", _read_static("execution_graph_charts.js"))
 
     src = payload.get("source") if isinstance(payload.get("source"), dict) else {}
     obs = payload.get("observe") if isinstance(payload.get("observe"), dict) else {}
     obs_sum = obs.get("summary") if isinstance(obs.get("summary"), dict) else {}
-    rep_title = title or payload.get("title") or obs_sum.get("trace_path") or "MGraph Report"
+    rep_title = title or payload.get("title") or obs_sum.get("trace_path") or "Execution Graph Report"
     raw_ranks = src.get("ranks") or obs_sum.get("ranks") or []
     ranks = raw_ranks if isinstance(raw_ranks, list) else []
     src_kind = src.get("kind") or obs_sum.get("source_kind") or "trace"
@@ -95,7 +95,7 @@ def render_html(payload: dict[str, Any], *, title: str | None = None) -> str:
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="theme-color" content="#0d7a5f">
   <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 20 20'%3E%3Crect x='2' y='2' width='6' height='6' rx='1.5' fill='%230d7a5f'/%3E%3Crect x='12' y='2' width='6' height='6' rx='1.5' fill='%230d7a5f'/%3E%3Crect x='7' y='12' width='6' height='6' rx='1.5' fill='%23d97706'/%3E%3C/svg%3E">
-  <title>MGraph — {html.escape(str(rep_title))}</title>
+  <title>Execution Graph — {html.escape(str(rep_title))}</title>
   <script>
   (function () {{
     try {{
@@ -118,7 +118,7 @@ def render_html(payload: dict[str, Any], *, title: str | None = None) -> str:
       <rect x="7" y="12" width="6" height="6" rx="1.5" fill="var(--s2)"/>
       <path d="M5 8v2.5L10 12M15 8v2.5L10 12" stroke="var(--ink-3)" stroke-width="1.4"/>
     </svg>
-    <h1>MGraph Profiler Report</h1>
+    <h1>Execution Graph Profiler Report</h1>
     <span class="srctag decl">{badge}</span>
     <span class="meta trunc" style="max-width:46vw" title="{html.escape(src_path_str)}">{html.escape(str(rep_title))}</span>
     <span class="sep"></span>
@@ -132,9 +132,9 @@ def render_html(payload: dict[str, Any], *, title: str | None = None) -> str:
     <span><b>generated</b> {html.escape(str(gen_at))}</span>
   </div>
   <main id="app"></main>
-  <div class="mg-footer">Generated offline by profiler_rsi mgraph (schema {html.escape(schema_ver)}) · zero external dependencies</div>
+  <div class="mg-footer">Generated offline by profiler_rsi execution-graph (schema {html.escape(schema_ver)}) · zero external dependencies</div>
   <div id="tip" class="tip" hidden></div>
-  <script id="mgraph-data" type="application/json">{data_json}</script>
+  <script id="execution-graph-data" type="application/json">{data_json}</script>
   <script>
 {charts_js}
   </script>
@@ -149,8 +149,8 @@ def render_html(payload: dict[str, Any], *, title: str | None = None) -> str:
       root.setAttribute("data-theme", next);
       try {{ localStorage.setItem("profiler_rsi_theme", next); }} catch (_) {{}}
     }});
-    var payload = JSON.parse(document.getElementById("mgraph-data").textContent);
-    window.MGraphCharts.renderReport(document.getElementById("app"), payload, {{ standalone: true }});
+    var payload = JSON.parse(document.getElementById("execution-graph-data").textContent);
+    window.ExecutionGraphCharts.renderReport(document.getElementById("app"), payload, {{ standalone: true }});
   }})();
   </script>
 </body>

@@ -1,4 +1,4 @@
-"""profiler_rsi: unified profiling capture, MGraph analysis & visualization workbench.
+"""profiler_rsi: unified profiling capture, Execution Graph analysis & visualization workbench.
 
 Top-level exports are resolved lazily via ``__getattr__`` so importing ``profiler_rsi``
 from the pre-torch shim never pulls in ``torch`` or ``megatron.bridge``.
@@ -45,7 +45,7 @@ def __getattr__(name):
 
         return RsiProfilingConfig
     if name in ("EventTracker", "StepTracker"):
-        from profiler_rsi.mgraph import tracker
+        from profiler_rsi.execution_graph import tracker
 
         return getattr(tracker, name)
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")

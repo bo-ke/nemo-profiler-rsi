@@ -189,7 +189,7 @@ table.matrix thead th.row { z-index: 2; }
 .topnav a.active { background: var(--surface); color: var(--ink);
   box-shadow: var(--shadow, 0 1px 2px rgba(0,0,0,.06)); font-weight: 600; }
 
-/* ── MGraph embedded visual views (Cauldron / EDF aligned) ───── */
+/* ── Execution Graph embedded visual views (Cauldron / EDF aligned) ───── */
 .mg-bar { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 10px; }
 .mg-bar select { max-width: min(360px, 85vw); }
 .mg-seg-tabs { display: inline-flex; gap: 2px; padding: 2px;
@@ -466,7 +466,7 @@ button.mg-phase-pill.clickable:hover { border-color: var(--nv-green, #76b900); c
   .mg-brow-whatif .mg-bval { text-align: left; }
 }
 
-/* ── MGraph Folded Execution DAG & Alg.3 Causal Chain View ───── */
+/* ── Execution Graph Folded Execution DAG & Causal Chain View ───── */
 .mg-graph-wrap { position: relative; width: 100%; background: #0c0d0f;
   border: 1px solid #232731; border-top: 2px solid var(--nv-green, #76b900);
   border-radius: 6px; overflow: hidden;
@@ -539,7 +539,7 @@ button.mg-phase-pill.clickable:hover { border-color: var(--nv-green, #76b900); c
   border-bottom: 1px solid #1f232c; background: #101216; }
 .mg-graph-wrap.mg-nsight-light .mg-cc-note { color: #52525b; border-bottom-color: #e4e3dc; background: #fafaf7; }
 
-/* ── Two-Layer MGraph IR Inspector (OperationIR <-> KernelIR) ─ */
+/* ── Two-Layer Execution Graph IR Inspector (OperationIR <-> KernelIR) ─ */
 .mg-ir-panel { margin-top: 8px; padding-top: 8px; border-top: 1px solid #232731;
   display: grid; grid-template-columns: 1fr 1fr; gap: 10px 14px; }
 .mg-inspector.light .mg-ir-panel { border-top-color: #e4e3dc; }

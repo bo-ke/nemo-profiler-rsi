@@ -8,9 +8,9 @@ import time
 import unittest
 
 from profiler_rsi import taxonomy
-from profiler_rsi.mgraph.ir import CommSemantics, ExecutionInstance, KernelEvent, OpNode, TopologySpec
-from profiler_rsi.mgraph.passes import overlap_swimlane
-from profiler_rsi.mgraph.timeline_index import (
+from profiler_rsi.execution_graph.ir import CommSemantics, ExecutionInstance, KernelEvent, OpNode, TopologySpec
+from profiler_rsi.execution_graph.passes import overlap_swimlane
+from profiler_rsi.execution_graph.timeline_index import (
     LANE_DMA_OTHER,
     _build_overlap_states,
     _coalesce_comm_blocks,

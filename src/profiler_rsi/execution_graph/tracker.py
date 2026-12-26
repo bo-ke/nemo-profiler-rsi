@@ -1,8 +1,8 @@
-"""Lightweight opt-in EventTracker & StepTracker for MGraph runtime collection (Section 4.1).
+"""Lightweight opt-in EventTracker & StepTracker for Execution Graph runtime collection.
 
 Pure stdlib at import time (lazy ``torch`` import only when GPU sampling is active).
-Integrates cleanly with ``RsiProfilingConfig`` (``use_mgraph_tracker``, ``emit_run_meta``,
-``nvtx_contract``, ``mgraph_tracker_interval``), ``run_meta.json``, and step-windowed
+Integrates cleanly with ``RsiProfilingConfig`` (``use_execution_graph_tracker``, ``emit_run_meta``,
+``nvtx_contract``, ``execution_graph_tracker_interval``), ``run_meta.json``, and step-windowed
 JSONL emission.
 
 Design invariants:
@@ -26,13 +26,13 @@ import tempfile
 import time
 from typing import Any, Iterator, Sequence
 
-from profiler_rsi.mgraph.ir import CommSemantics
+from profiler_rsi.execution_graph.ir import CommSemantics
 
 logger = logging.getLogger(__name__)
 
 
 class EventTracker:
-    """Step-sampled GPU event tracker emitting compact per-rank JSONL for MGraph."""
+    """Step-sampled GPU event tracker emitting compact per-rank JSONL for Execution Graph."""
 
     def __init__(
         self,
@@ -66,7 +66,7 @@ class EventTracker:
     def _warn_once(self, msg: str, exc: Exception) -> None:
         if not self._warned:
             self._warned = True
-            logger.warning("[profiler_rsi.mgraph.EventTracker] %s: %s (fail-open)", msg, exc)
+            logger.warning("[profiler_rsi.execution_graph.EventTracker] %s: %s (fail-open)", msg, exc)
 
     def should_sample(self, step: int) -> bool:
         if not self.enabled:
@@ -91,7 +91,7 @@ class EventTracker:
                 self._step_start_evt = torch.cuda.Event(enable_timing=True)
                 self._step_end_evt = torch.cuda.Event(enable_timing=True)
             self._step_start_evt.record()
-            # Anchor host wall clock right after recording step-start (Section 2.2.1).
+            # Anchor host wall clock right after recording step-start.
             self._h_start_us = time.time() * 1e6
             self._active_step = step
             return True
@@ -234,7 +234,7 @@ class EventTracker:
 
             if self.out_dir is None:
                 return None
-            out_path = self.out_dir / f"mgraph_rank{self.rank}_step{step}.jsonl"
+            out_path = self.out_dir / f"execution_graph_rank{self.rank}_step{step}.jsonl"
             return self._write_jsonl_atomic(out_path, lines)
         except Exception as exc:
             self._warn_once("end_step failed", exc)
@@ -270,7 +270,7 @@ class StepTracker(EventTracker):
         run_id: str | None = None,
         label: str | None = None,
         sub: str | None = None,
-        trace_kind: str = "mgraph_tracker",
+        trace_kind: str = "execution_graph_tracker",
         emit_run_meta: bool = True,
         nvtx_contract: bool = False,
     ) -> None:
@@ -324,9 +324,9 @@ class StepTracker(EventTracker):
 
         from profiler_rsi.paths import run_output_dir
 
-        enabled = bool(_get("use_mgraph_tracker", False))
-        interval = max(1, int(_get("mgraph_tracker_interval", 10) or 10))
-        explicit_dir = str(_get("mgraph_tracker_out_dir", "") or "")
+        enabled = bool(_get("use_execution_graph_tracker", False))
+        interval = max(1, int(_get("execution_graph_tracker_interval", 10) or 10))
+        explicit_dir = str(_get("execution_graph_tracker_out_dir", "") or "")
         nsys_out = _get("nsys_out_dir", None)
         run_tag = str(_get("nsys_run_tag", "") or "")
         out_dir = (
@@ -338,7 +338,7 @@ class StepTracker(EventTracker):
         step_e = _get("profile_step_end", None)
         use_nsys = bool(_get("use_nsys_profiler", False))
         use_torch = bool(_get("use_pytorch_profiler", False))
-        trace_kind = "nsys" if use_nsys else ("torch_chrome" if use_torch else "mgraph_tracker")
+        trace_kind = "nsys" if use_nsys else ("torch_chrome" if use_torch else "execution_graph_tracker")
         step_window = (
             (int(step_s), int(step_e))
             if (step_s is not None and step_e is not None and int(step_e) > int(step_s))

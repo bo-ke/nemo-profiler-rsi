@@ -16,7 +16,7 @@ profiler_rsi query <base_trace_or_dir> --window 132 232 --lane comm --json
 profiler_rsi query <base_trace_or_dir> --window 1500 1700 --lane compute --summary --json
 
 # Step 3: Verify projected savings before coding (optional What-If counterfactual replay)
-profiler_rsi mgraph simulate <base_trace_or_dir> --kernel-pattern '_gqa_bwd_dkv' --factor 0.70 --json
+profiler_rsi execution-graph simulate <base_trace_or_dir> --kernel-pattern '_gqa_bwd_dkv' --factor 0.70 --json
 
 # Step 4: Implement optimization -> re-profile -> index candidate -> run keep/discard diff
 profiler_rsi ingest <cand_trace_or_dir>
@@ -55,7 +55,7 @@ Emits **`schema_version = "rsi.brief.v1"`** (guaranteed valid JSON within `--max
   "schema_version": "rsi.brief.v1",
   "meta": {
     "target": "<path>",
-    "trace_kind": "torch_chrome | nsys | mgraph_tracker",
+    "trace_kind": "torch_chrome | nsys | execution_graph_tracker",
     "n_ranks": 8,
     "step_span_ms": 21860.46,
     "clock_alignment_mode": "base_time_ns | nvtx_clock_anchor | single_rank | unaligned",
@@ -146,10 +146,10 @@ Emits **`schema_version = "rsi.brief.v1"`** (guaranteed valid JSON within `--max
 
 **Conservation identity**: `pure_compute_ms + overlap_ms + exposed_comm_ms + exposed_dma_ms + idle_ms == step_ms` (100% wall-clock conserved, per-rank mean). `comm_wait_ms + comm_body_ms` decomposes total comm union, and `host_sync_stall_ms <= idle_ms` is the host/sync-attributed share of GPU idle.
 
-**MGraph Dependency Skeleton (`graph_skeleton`, `< 1.5 KB`)**: Summarizes the folded `mgraph_view.v1` execution DAG directly inside `brief` (auto-trimmed cleanly under tight `--max-chars`):
+**Execution Graph Dependency Skeleton (`graph_skeleton`, `< 1.5 KB`)**: Summarizes the folded `execution_graph_view.v1` execution DAG directly inside `brief` (auto-trimmed cleanly under tight `--max-chars`):
 - `critical_nodes`: top 6 folded semantic nodes on global critical path `P` (`cp_ms` is global critical-path contribution, never divided by `n_ranks`; `per_rank_ms` is strictly per-rank).
 - `critical_edges`: top 6 collective / sync-DMA / serial bottleneck edges.
-- `top_causal_chain`: 1-line Alg. 3 root-cause propagation chain (or critical-path backbone on single-rank / unaligned traces). Also rendered as `## MGraph Dependency Skeleton` in `brief --md`.
+- `top_causal_chain`: 1-line Root-cause propagation chain (or critical-path backbone on single-rank / unaligned traces). Also rendered as `## Execution Graph Dependency Skeleton` in `brief --md`.
 
 ### 3.3 `profiler_rsi query <target> [--window LO HI] [--rank R] [--lane all|compute|comm|h2d|d2h|dma|sync|nvtx] [--op REGEX] [--category L1] [--min-dur-ms F] [--limit 30] [--summary] [--ingest | --no-ingest] [--json | --md]`
 Emits **`schema_version = "rsi.query.v1"`** directly over `.rsi/timeline.sqlite` R-Tree in `<50 ms` for windowed queries:
@@ -192,6 +192,6 @@ Both the Web UI (`profiler_rsi view`) and Agent-RSI CLI share an identical step-
    - If `caveats[]` flags high GPU idle (`>=50%`), verify active compute windows via `profiler_rsi query --window` before optimizing init/teardown artifacts.
 2. **Ground every target in observed data**:
    - Select targets from `opportunities[]` / `top_kernels[]` / `comm_pgs[]` and inspect the exact `next_probe_cmd` before modifying code.
-   - Treat `estimated_save_ms` as an analytical upper bound unless `evidence.what_if` is present; confirm critical-path impact with `profiler_rsi mgraph simulate` when unsure.
+   - Treat `estimated_save_ms` as an analytical upper bound unless `evidence.what_if` is present; confirm critical-path impact with `profiler_rsi execution-graph simulate` when unsure.
 3. **Enforce gate + regression check on every iteration**:
    - Only keep a candidate change when `diff.verdict.passes_gate == true` **and** `diff.regressions[]` contains no unexplained sync/DMA/comm regression **and** `diff.caveats[]` does not invalidate comparability (e.g., different rank counts or step counts).

@@ -23,7 +23,7 @@ from profiler_rsi import compare as top_compare
 from profiler_rsi import launch as rsi_launch
 from profiler_rsi import paths as rsi_paths
 from profiler_rsi import taxonomy
-from profiler_rsi.mgraph import (
+from profiler_rsi.execution_graph import (
     ExecutionInstance,
     KernelEvent,
     OpNode,
@@ -39,11 +39,11 @@ from profiler_rsi.mgraph import (
     overlap_swimlane,
     query_timeline_window,
 )
-from profiler_rsi.mgraph import cache as mgraph_cache
-from profiler_rsi.mgraph import cli as mgraph_cli
-from profiler_rsi.mgraph import export_trace as mgraph_export
-from profiler_rsi.mgraph import report_html as mgraph_report
-from profiler_rsi.mgraph.tracker import StepTracker
+from profiler_rsi.execution_graph import cache as eg_cache
+from profiler_rsi.execution_graph import cli as eg_cli
+from profiler_rsi.execution_graph import export_trace as eg_export
+from profiler_rsi.execution_graph import report_html as eg_report
+from profiler_rsi.execution_graph.tracker import StepTracker
 
 
 def _create_nsys_sqlite(
@@ -346,7 +346,7 @@ class TestUnifiedV3Contracts(unittest.TestCase):
             )
 
             # 1. Default unified ingest builds .rsi/summary.json (rsi.v3) + .rsi/timeline.sqlite
-            res = mgraph_cache.ingest_trace(run_dir)
+            res = eg_cache.ingest_trace(run_dir)
             self.assertFalse(res["cached"])
             self.assertEqual(res["summary_path"], run_dir / ".rsi" / "summary.json")
             self.assertEqual(res["timeline_path"], run_dir / ".rsi" / "timeline.sqlite")
@@ -369,19 +369,19 @@ class TestUnifiedV3Contracts(unittest.TestCase):
 
             # 2. --summary-only opt-out via explicit cache_root
             alt_cache = root / "alt_cache"
-            res_so = mgraph_cache.ingest_trace(tr, build_timeline=False, cache_root=alt_cache)
+            res_so = eg_cache.ingest_trace(tr, build_timeline=False, cache_root=alt_cache)
             self.assertFalse(res_so["payload"]["has_timeline_index"])
             self.assertIsNone(res_so["timeline_path"])
             self.assertTrue(str(res_so["summary_path"]).startswith(str(alt_cache)))
-            found_cp, is_leg = mgraph_cache.find_existing_cache_path(tr, cache_root=alt_cache)
+            found_cp, is_leg = eg_cache.find_existing_cache_path(tr, cache_root=alt_cache)
             self.assertEqual(found_cp, res_so["summary_path"])
             self.assertFalse(is_leg)
 
-            # 3. Legacy .mgraph.json read fallback via load_summary_nonblocking
+            # 3. Legacy .execution_graph.json read fallback via load_summary_nonblocking
             leg_tr = _write_chrome_trace(root / "legacy_only.json.gz")
-            leg_cache = mgraph_cache.legacy_cache_path(leg_tr)
+            leg_cache = eg_cache.legacy_cache_path(leg_tr)
             leg_pl = dict(pl)
-            leg_pl["schema_version"] = "mgraph.v1"
+            leg_pl["schema_version"] = "execution_graph.v1"
             leg_cache.write_text(json.dumps(leg_pl), encoding="utf-8")
             st_leg = top_cache.load_summary_nonblocking(leg_tr)
             self.assertEqual(st_leg["status"], "legacy")
@@ -422,17 +422,17 @@ class TestUnifiedV3Contracts(unittest.TestCase):
                 ],
             },
         )
-        doc, _counts = mgraph_export.build_perfetto_overlay(inst, run_diagnose=False)
+        doc, _counts = eg_export.build_perfetto_overlay(inst, run_diagnose=False)
         evs = doc["traceEvents"]
 
         # Regression 1 & 3: device_sync uses `dur_ms` (3.05ms = 3050us) and is NOT double-shifted by t_base_us=10000us!
-        dev_syncs = [e for e in evs if e.get("cat") == "mgraph.device_sync"]
+        dev_syncs = [e for e in evs if e.get("cat") == "exec_graph.device_sync"]
         self.assertEqual(len(dev_syncs), 1)
         self.assertAlmostEqual(dev_syncs[0]["ts"], 11_950.0, places=1)
         self.assertAlmostEqual(dev_syncs[0]["dur"], 3_050.0, places=1)
 
         # Regression 2 & 3: dma_hol uses `hol_blocked_ms` (1.5ms = 1500us) and is NOT double-shifted!
-        hols = [e for e in evs if e.get("cat") == "mgraph.dma_hol"]
+        hols = [e for e in evs if e.get("cat") == "exec_graph.dma_hol"]
         self.assertEqual(len(hols), 1)
         self.assertAlmostEqual(hols[0]["ts"], 15_000.0, places=1)
         self.assertAlmostEqual(hols[0]["dur"], 1_500.0, places=1)
@@ -647,21 +647,21 @@ class TestUnifiedV3ViewAPI(unittest.TestCase):
                 self.assertGreater(base_strat["analysis"]["top_kernels"][0]["time_pct"], 1.0)
                 self.assertGreater(base_strat["measured"]["main_stream_pct"], 1.0)
 
-                # 8. /api/mgraph/report single & compare HTML (zero perfetto.dev, sanitized Content-Disposition)
-                r_html = client.get("/api/mgraph/report", params={"path": "chrome_base.json.gz"})
+                # 8. /api/execution-graph/report single & compare HTML (zero perfetto.dev, sanitized Content-Disposition)
+                r_html = client.get("/api/execution-graph/report", params={"path": "chrome_base.json.gz"})
                 self.assertEqual(r_html.status_code, 200)
                 self.assertNotIn("perfetto.dev", r_html.text)
                 self.assertIn("standalone: true", r_html.text)
                 self.assertIn("attachment; filename=", r_html.headers.get("content-disposition", ""))
 
-                r_cmp_html = client.get("/api/mgraph/report", params={"base": "chrome_base.json.gz", "cand": "chrome_cand.json.gz"})
+                r_cmp_html = client.get("/api/execution-graph/report", params={"base": "chrome_base.json.gz", "cand": "chrome_cand.json.gz"})
                 self.assertEqual(r_cmp_html.status_code, 200)
                 self.assertIn("COMPARE", r_cmp_html.text)
                 self.assertNotIn("perfetto.dev", r_cmp_html.text)
 
-                # 9. /api/mgraph/export-trace diagnose=0 vs diagnose=1 separation + path traversal protection
-                r_ov0 = client.get("/api/mgraph/export-trace", params={"path": "chrome_base.json.gz", "diagnose": "0"})
-                r_ov1 = client.get("/api/mgraph/export-trace", params={"path": "chrome_base.json.gz", "diagnose": "1"})
+                # 9. /api/execution-graph/export-trace diagnose=0 vs diagnose=1 separation + path traversal protection
+                r_ov0 = client.get("/api/execution-graph/export-trace", params={"path": "chrome_base.json.gz", "diagnose": "0"})
+                r_ov1 = client.get("/api/execution-graph/export-trace", params={"path": "chrome_base.json.gz", "diagnose": "1"})
                 self.assertEqual(r_ov0.status_code, 200)
                 self.assertEqual(r_ov1.status_code, 200)
                 d0 = json.loads(gzip.decompress(r_ov0.content).decode("utf-8"))
@@ -672,8 +672,8 @@ class TestUnifiedV3ViewAPI(unittest.TestCase):
                 # Security: path traversal & absolute paths must be rejected (404)
                 for bad in ("../etc/passwd", "/etc/passwd", "a\x00b"):
                     self.assertIn(client.get("/api/timeline", params={"target": bad, "lo_ms": 0, "hi_ms": 10}).status_code, (400, 404))
-                    self.assertIn(client.get("/api/mgraph/report", params={"path": bad}).status_code, (400, 404))
-                    self.assertIn(client.get("/api/mgraph/export-trace", params={"path": bad}).status_code, (400, 404))
+                    self.assertIn(client.get("/api/execution-graph/report", params={"path": bad}).status_code, (400, 404))
+                    self.assertIn(client.get("/api/execution-graph/export-trace", params={"path": bad}).status_code, (400, 404))
 
 
 if __name__ == "__main__":

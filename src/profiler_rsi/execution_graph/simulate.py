@@ -1,4 +1,4 @@
-"""Copy-on-write transformations, gap-preserving replay, and symmetric what-if simulation (Section 3.4).
+"""Copy-on-write transformations, gap-preserving replay, and symmetric what-if simulation.
 
 Implements:
 - ``replay(inst)``: Algorithm 4 gap-preserving replay over split collective rendezvous nodes
@@ -19,9 +19,9 @@ import re
 import statistics
 from typing import Any, Callable, Iterable
 
-from profiler_rsi.mgraph.align import split_collective_rendezvous
-from profiler_rsi.mgraph.ir import ExecutionInstance, OpNode
-from profiler_rsi.mgraph import passes
+from profiler_rsi.execution_graph.align import split_collective_rendezvous
+from profiler_rsi.execution_graph.ir import ExecutionInstance, OpNode
+from profiler_rsi.execution_graph import passes
 
 
 TransformFn = Callable[[ExecutionInstance], ExecutionInstance]
@@ -188,7 +188,7 @@ def replay(
             replayed.metadata["replay_self_consistency_drift_pct"] = round(drift_pct, 6)
             if drift_pct > max_drift_pct:
                 raise RuntimeError(
-                    f"MGraph replay self-consistency check failed: "
+                    f"Execution Graph replay self-consistency check failed: "
                     f"|T_end(Replay(X)) - T_end(X)| = {drift_pct:.4f}% > {max_drift_pct:.4f}% "
                     f"(orig={orig_end/1e3:.3f}ms, replay={rep_end/1e3:.3f}ms)"
                 )
@@ -258,7 +258,7 @@ def symmetric_experiment(
     return res
 
 
-# ---------- Built-in copy-on-write transformation factories (Section 3.4) ----------
+# ---------- Built-in copy-on-write transformation factories ----------
 
 def _as_kind_set(kind_or_kinds: str | Iterable[str]) -> set[str]:
     if isinstance(kind_or_kinds, str):

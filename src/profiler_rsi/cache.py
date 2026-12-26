@@ -5,7 +5,7 @@ directories) ingest into the single hidden ``.rsi/`` directory:
   - ``summary.json`` (``schema_version = "rsi.v3"``, compact ``<220 KB``)
   - ``timeline.sqlite`` (pure-stdlib SQLite R-Tree index for ``<50 ms`` window queries)
 
-Legacy ``.mgraph.json`` and ``.rsi-analysis.json`` sidecars remain readable via
+Legacy ``.execution_graph.json`` and ``.rsi-analysis.json`` sidecars remain readable via
 ``load_summary_nonblocking()`` so existing traces never break.
 """
 
@@ -15,15 +15,15 @@ import json
 from pathlib import Path
 from typing import Any
 
-from profiler_rsi.mgraph import cache as mgraph_cache
+from profiler_rsi.execution_graph import cache as eg_cache
 
 
-def _is_chrome_or_mgraph(trace: Path) -> bool:
-    """Return True if ``trace`` is a PyTorch Chrome trace, EventTracker JSONL, or MGraph cache."""
-    if mgraph_cache.is_cache_file(trace):
+def _is_chrome_or_execution_graph(trace: Path) -> bool:
+    """Return True if ``trace`` is a PyTorch Chrome trace, EventTracker JSONL, or Execution Graph cache."""
+    if eg_cache.is_cache_file(trace):
         return True
     if trace.is_file():
-        if mgraph_cache.is_overlay_file(trace) or trace.name.lower().endswith(".rsi-analysis.json"):
+        if eg_cache.is_overlay_file(trace) or trace.name.lower().endswith(".rsi-analysis.json"):
             return False
         nm = trace.name.lower()
         return nm.endswith(".json") or nm.endswith(".json.gz") or nm.endswith(".jsonl")
@@ -34,12 +34,12 @@ def _is_chrome_or_mgraph(trace: Path) -> bool:
         )
         if has_nsys:
             return False
-        if (trace / mgraph_cache.RSI_DIR_NAME / mgraph_cache.SUMMARY_NAME).is_file():
+        if (trace / eg_cache.RSI_DIR_NAME / eg_cache.SUMMARY_NAME).is_file():
             return True
-        if (trace / mgraph_cache.DIR_CACHE_NAME).is_file():
+        if (trace / eg_cache.DIR_CACHE_NAME).is_file():
             return True
         return any(
-            mgraph_cache.is_raw_chrome_trace_file(f)
+            eg_cache.is_raw_chrome_trace_file(f)
             or (f.is_file() and not f.name.startswith(".") and f.name.lower().endswith(".jsonl"))
             for f in trace.iterdir()
         )
@@ -48,7 +48,7 @@ def _is_chrome_or_mgraph(trace: Path) -> bool:
 
 def _compat_to_legacy_shape(payload: dict[str, Any], trace_name: str = "") -> dict[str, Any]:
     """Expose unified ``analysis_compat`` alongside legacy ``overlap/kernels/streams`` keys."""
-    ac = mgraph_cache.ensure_analysis_compat(payload)
+    ac = eg_cache.ensure_analysis_compat(payload)
     obs = payload.get("observe") if isinstance(payload.get("observe"), dict) else {}
     summ = obs.get("summary") if isinstance(obs.get("summary"), dict) else {}
     kh = obs.get("kernel_hotspots") if isinstance(obs.get("kernel_hotspots"), dict) else {}
@@ -126,7 +126,7 @@ def _compat_to_legacy_shape(payload: dict[str, Any], trace_name: str = "") -> di
     return {
         "trace": trace_name or str(payload.get("title") or ""),
         "session": n_ranks > 1,
-        "source_engine": "mgraph",
+        "source_engine": "execution_graph",
         "trace_kind": payload.get("trace_kind"),
         "schema_version": payload.get("schema_version"),
         "has_timeline_index": bool(payload.get("has_timeline_index")),
@@ -153,7 +153,7 @@ def _compat_to_legacy_shape(payload: dict[str, Any], trace_name: str = "") -> di
 
 def cache_path(trace: Path, *, cache_root: str | Path | None = None) -> Path:
     """Return unified ``.rsi/summary.json`` path for ``trace``."""
-    return mgraph_cache.default_cache_path(trace, cache_root=cache_root)
+    return eg_cache.default_cache_path(trace, cache_root=cache_root)
 
 
 def legacy_rsi_analysis_path(trace: Path) -> Path:
@@ -167,13 +167,13 @@ def is_fresh(trace, *, cache_root: str | Path | None = None) -> bool:
     trace = Path(trace)
     if not trace.exists():
         return False
-    if mgraph_cache.has_cache_name(trace):
+    if eg_cache.has_cache_name(trace):
         return trace.is_file()
-    cp = mgraph_cache.default_cache_path(trace, cache_root=cache_root)
-    if mgraph_cache.is_cache_fresh(cp, trace) is not None:
+    cp = eg_cache.default_cache_path(trace, cache_root=cache_root)
+    if eg_cache.is_cache_fresh(cp, trace) is not None:
         return True
-    fb = mgraph_cache.fallback_rsi_dir(trace, cache_root=cache_root) / mgraph_cache.SUMMARY_NAME
-    return mgraph_cache.is_cache_fresh(fb, trace) is not None
+    fb = eg_cache.fallback_rsi_dir(trace, cache_root=cache_root) / eg_cache.SUMMARY_NAME
+    return eg_cache.is_cache_fresh(fb, trace) is not None
 
 
 def load_summary_nonblocking(
@@ -189,15 +189,15 @@ def load_summary_nonblocking(
          "cache_path": Path|None, "has_timeline_index": bool, "stale": bool, "error": str|None}``
     """
     p = Path(trace)
-    tidx = mgraph_cache.find_timeline_index_path(p, cache_root=cache_root)
-    cpath, is_legacy = mgraph_cache.find_existing_cache_path(p, cache_root=cache_root)
+    tidx = eg_cache.find_timeline_index_path(p, cache_root=cache_root)
+    cpath, is_legacy = eg_cache.find_existing_cache_path(p, cache_root=cache_root)
     if cpath is not None:
         try:
-            payload = mgraph_cache.load_cache(cpath)
+            payload = eg_cache.load_cache(cpath)
             if is_legacy:
                 is_fresh_v3, stale_reason = False, "legacy_cache"
             else:
-                is_fresh_v3, stale_reason, _ = mgraph_cache.cache_freshness_status(
+                is_fresh_v3, stale_reason, _ = eg_cache.cache_freshness_status(
                     cpath,
                     p,
                     payload=payload,
@@ -231,7 +231,7 @@ def load_summary_nonblocking(
             }
 
     # Fallback: legacy .rsi-analysis.json sidecar (for pre-migration nsys traces)
-    if not mgraph_cache.has_cache_name(p):
+    if not eg_cache.has_cache_name(p):
         side = legacy_rsi_analysis_path(p)
         if side.is_file():
             try:
@@ -286,7 +286,7 @@ def analyze_all(
 ) -> dict[str, Any]:
     """Unified ingest entry point for any trace/session directory (writes ``.rsi/``)."""
     p = Path(trace)
-    res = mgraph_cache.ingest_trace(
+    res = eg_cache.ingest_trace(
         p,
         force=force,
         build_timeline=not summary_only,

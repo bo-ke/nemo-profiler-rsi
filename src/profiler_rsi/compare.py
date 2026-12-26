@@ -2,7 +2,7 @@
 
 Merges curated *manifest* entries (JSON, read+write) with auto-discovered traces under
 ``base_dir`` (``.nsys-rep``, ``.sqlite``, ``.json[.gz]``, ``.jsonl``, multi-rank dirs, and
-``.rsi/summary.json`` / legacy ``.mgraph.json`` caches).
+``.rsi/summary.json`` / legacy ``.execution_graph.json`` caches).
 
 All read paths are strictly **non-blocking** (never run ``nsys export`` or parse raw traces
 synchronously): unindexed traces return ``indexed: False`` so ``profiler_rsi view`` stays
@@ -20,8 +20,8 @@ import tempfile
 from typing import Any
 
 from profiler_rsi import cache
-from profiler_rsi.mgraph import cache as mgraph_cache
-from profiler_rsi.mgraph import passes as mgraph_passes
+from profiler_rsi.execution_graph import cache as eg_cache
+from profiler_rsi.execution_graph import passes as eg_passes
 
 _FALLBACK_L1_CATEGORIES = [
     {"key": "attn", "label_en": "Attention", "label_zh": "注意力", "color_light": "#1d5fa7", "color_dark": "#4c89d1"},
@@ -183,12 +183,12 @@ def _norm_rel(base_dir: Path, target: Path) -> str:
 
 
 def _trace_kind(trace, base_dir: Path, payload: dict[str, Any] | None = None) -> str:
-    if isinstance(payload, dict) and payload.get("trace_kind") in ("nsys", "torch_chrome", "mgraph_tracker"):
+    if isinstance(payload, dict) and payload.get("trace_kind") in ("nsys", "torch_chrome", "execution_graph_tracker"):
         return str(payload["trace_kind"])
     if isinstance(payload, dict):
         sk = str(((payload.get("observe") or {}).get("summary") or {}).get("source_kind") or "")
         if sk:
-            return mgraph_cache._source_kind_to_trace_kind(sk, trace or "")
+            return eg_cache._source_kind_to_trace_kind(sk, trace or "")
     if not trace:
         return "none"
     tp = _safe_trace_path(base_dir, trace)
@@ -198,7 +198,7 @@ def _trace_kind(trace, base_dir: Path, payload: dict[str, Any] | None = None) ->
     if low.endswith(".nsys-rep") or low.endswith(".sqlite"):
         return "nsys"
     if low.endswith(".jsonl"):
-        return "mgraph_tracker"
+        return "execution_graph_tracker"
     if low.endswith(".json") or low.endswith(".json.gz"):
         return "torch_chrome"
     if tp.is_dir():
@@ -207,8 +207,8 @@ def _trace_kind(trace, base_dir: Path, payload: dict[str, Any] | None = None) ->
         except OSError:
             return "none"
         if any(f.is_file() and not f.name.startswith(".") and f.name.lower().endswith(".jsonl") for f in entries):
-            return "mgraph_tracker"
-        if any(mgraph_cache.is_raw_chrome_trace_file(f) for f in entries):
+            return "execution_graph_tracker"
+        if any(eg_cache.is_raw_chrome_trace_file(f) for f in entries):
             return "torch_chrome"
         if any(f.is_file() and not f.name.startswith(".") and (f.name.lower().endswith(".nsys-rep") or f.name.lower().endswith(".sqlite")) for f in entries):
             return "nsys"
@@ -250,7 +250,7 @@ def discover_traces(
         if rel in seen_rel:
             return
         seen_rel.add(rel)
-        rm = mgraph_cache.load_run_meta(target)
+        rm = eg_cache.load_run_meta(target)
         cfg = rm.get("config") or rm.get("model_config") or rm.get("topology") or {}
         if not isinstance(cfg, dict):
             cfg = {}
@@ -277,15 +277,15 @@ def discover_traces(
         except OSError:
             return
 
-        has_dir_cache = (cur / mgraph_cache.RSI_DIR_NAME / mgraph_cache.SUMMARY_NAME).is_file() or (
-            cur / mgraph_cache.DIR_CACHE_NAME
+        has_dir_cache = (cur / eg_cache.RSI_DIR_NAME / eg_cache.SUMMARY_NAME).is_file() or (
+            cur / eg_cache.DIR_CACHE_NAME
         ).is_file()
-        raw_chrome = [e for e in entries if not e.is_symlink() and mgraph_cache.is_raw_chrome_trace_file(e)]
+        raw_chrome = [e for e in entries if not e.is_symlink() and eg_cache.is_raw_chrome_trace_file(e)]
         raw_nsys = [e for e in entries if e.is_file() and not e.is_symlink() and not e.name.startswith(".") and e.name.lower().endswith(".nsys-rep")]
         raw_sqlite = [
             e for e in entries
             if e.is_file() and not e.is_symlink() and not e.name.startswith(".")
-            and e.name != mgraph_cache.TIMELINE_INDEX_NAME and e.name.lower().endswith(".sqlite")
+            and e.name != eg_cache.TIMELINE_INDEX_NAME and e.name.lower().endswith(".sqlite")
         ]
         raw_jsonl = [e for e in entries if e.is_file() and not e.is_symlink() and not e.name.startswith(".") and e.name.lower().endswith(".jsonl")]
 
@@ -311,10 +311,10 @@ def discover_traces(
                 continue
             if not e.is_file():
                 continue
-            if mgraph_cache.is_overlay_file(e) or e.name.lower().endswith(".rsi-analysis.json"):
+            if eg_cache.is_overlay_file(e) or e.name.lower().endswith(".rsi-analysis.json"):
                 continue
-            if mgraph_cache.is_legacy_cache_file(e) and e.name != mgraph_cache.DIR_CACHE_NAME:
-                raw_name = e.name[: -len(mgraph_cache.CACHE_SUFFIX)]
+            if eg_cache.is_legacy_cache_file(e) and e.name != eg_cache.DIR_CACHE_NAME:
+                raw_name = e.name[: -len(eg_cache.CACHE_SUFFIX)]
                 raw_p = e.with_name(raw_name)
                 target = raw_p if raw_p.is_file() else e
                 _add(target, target.name)
@@ -332,7 +332,7 @@ def discover_traces(
                 if not is_multi_dir:
                     _add(e, e.name)
             elif low.endswith(".json.gz") or low.endswith(".jsonl"):
-                if mgraph_cache.is_overlay_file(e):
+                if eg_cache.is_overlay_file(e):
                     continue
                 if not is_multi_dir or e.name in ("rank-0.json.gz", "rank0.json.gz"):
                     _add(e, e.name)
@@ -350,7 +350,7 @@ def _extract_measured(
     zh_by_key = {c["key"]: c["label_zh"] for c in cats_meta}
 
     if isinstance(payload, dict):
-        ac = mgraph_cache.ensure_analysis_compat(payload)
+        ac = eg_cache.ensure_analysis_compat(payload)
         obs = payload.get("observe") if isinstance(payload.get("observe"), dict) else {}
         summ = obs.get("summary") if isinstance(obs.get("summary"), dict) else {}
         kh = obs.get("kernel_hotspots") if isinstance(obs.get("kernel_hotspots"), dict) else {}
@@ -628,7 +628,7 @@ def _merge_one(
     """Merge a strategy/discovered entry with its non-blocking cached summary -> one unified record."""
     trace = s.get("trace")
     tp = _safe_trace_path(base_dir, trace) if trace else None
-    run_meta = s.get("_run_meta") if isinstance(s.get("_run_meta"), dict) else (mgraph_cache.load_run_meta(tp) if tp is not None and tp.exists() else {})
+    run_meta = s.get("_run_meta") if isinstance(s.get("_run_meta"), dict) else (eg_cache.load_run_meta(tp) if tp is not None and tp.exists() else {})
 
     cfg = dict(run_meta.get("config") or run_meta.get("model_config") or {})
     if isinstance(s.get("config"), dict):
@@ -650,7 +650,7 @@ def _merge_one(
     indexed = st == "indexed"
     legacy_cache = st == "legacy"
     has_tidx = bool(status_info.get("has_timeline_index"))
-    has_mgraph = payload is not None
+    has_execution_graph = payload is not None
 
     rec: dict[str, Any] = {
         "id": s["id"],
@@ -670,7 +670,7 @@ def _merge_one(
         "cache_rev": int(status_info.get("cache_rev") or 0),
         "has_timeline_index": has_tidx,
         "has_trace": False,
-        "has_mgraph": has_mgraph,
+        "has_execution_graph": has_execution_graph,
         "run_meta": run_meta,
         "config": cfg,
         "declared": declared,
@@ -686,7 +686,7 @@ def _merge_one(
     if st == "unindexed":
         rec["has_trace"] = True
         rec["flags"].append("待索引分析")
-        rec["analysis"] = {"mgraph_uncached": True}
+        rec["analysis"] = {"execution_graph_uncached": True}
         return rec
     if st == "error":
         rec["has_trace"] = bool(tp is not None and tp.exists())
@@ -756,7 +756,7 @@ def _frame(manifest: dict[str, Any], records: list[dict[str, Any]]) -> dict[str,
 
 
 def _compute_causal_waterfall(base_rec: dict[str, Any], cand_rec: dict[str, Any]) -> dict[str, Any] | None:
-    """Compute MGraph step-span causal delta waterfall between ``base_rec`` and ``cand_rec``."""
+    """Compute Execution Graph step-span causal delta waterfall between ``base_rec`` and ``cand_rec``."""
     bm = base_rec.get("measured")
     cm = cand_rec.get("measured")
     if not isinstance(bm, dict) or not isinstance(cm, dict):
@@ -894,9 +894,9 @@ def build_comparison(
     base_rec = next((r for r in records if r["id"] == chosen_base_id), records[0] if records else None)
 
     waterfalls: dict[str, dict[str, Any]] = {}
-    mgraph_compares: dict[str, dict[str, Any]] = {}
+    execution_graph_compares: dict[str, dict[str, Any]] = {}
     primary_waterfall = None
-    primary_mgraph_compare = None
+    primary_execution_graph_compare = None
     if base_rec is not None:
         base_pl = base_rec.get("_payload")
         for r in records:
@@ -909,21 +909,21 @@ def build_comparison(
                     primary_waterfall = wf
             cand_pl = r.get("_payload")
             if isinstance(base_pl, dict) and isinstance(cand_pl, dict):
-                mc = mgraph_passes.compare_observations(
+                mc = eg_passes.compare_observations(
                     base_pl.get("observe") or {},
                     cand_pl.get("observe") or {},
                 )
-                mgraph_compares[r["id"]] = mc
-                if primary_mgraph_compare is None:
-                    primary_mgraph_compare = mc
+                execution_graph_compares[r["id"]] = mc
+                if primary_execution_graph_compare is None:
+                    primary_execution_graph_compare = mc
         frame["category_diffs"] = _compute_category_diffs(base_rec, records)
     else:
         frame["category_diffs"] = []
 
     frame["causal_waterfall"] = primary_waterfall
     frame["causal_waterfalls"] = waterfalls
-    frame["mgraph_compare"] = primary_mgraph_compare
-    frame["mgraph_compares"] = mgraph_compares
+    frame["execution_graph_compare"] = primary_execution_graph_compare
+    frame["execution_graph_compares"] = execution_graph_compares
 
     # Strip heavy internal _payload before returning JSON
     for r in records:
@@ -973,7 +973,7 @@ def exp(
                     if s.get("trace") == norm:
                         found = s
                         break
-                if found is None and (tp.exists() or mgraph_cache.find_existing_cache_path(tp, cache_root=cache_root)[0] is not None):
+                if found is None and (tp.exists() or eg_cache.find_existing_cache_path(tp, cache_root=cache_root)[0] is not None):
                     found = {
                         "id": exp_id,
                         "label": tp.name or norm,
@@ -991,7 +991,7 @@ def exp(
                 if s.get("trace") == norm:
                     found = s
                     break
-            if found is None and (tp.exists() or mgraph_cache.find_existing_cache_path(tp, cache_root=cache_root)[0] is not None):
+            if found is None and (tp.exists() or eg_cache.find_existing_cache_path(tp, cache_root=cache_root)[0] is not None):
                 found = {
                     "id": _make_discovered_id(norm),
                     "label": tp.name or norm,

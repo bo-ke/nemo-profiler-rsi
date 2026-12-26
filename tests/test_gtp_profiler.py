@@ -8,7 +8,7 @@ from pathlib import Path
 import pytest
 
 from profiler_rsi import taxonomy
-from profiler_rsi.mgraph import align, ir, passes, simulate
+from profiler_rsi.execution_graph import align, ir, passes, simulate
 
 
 def test_align_normalize_pg_domain_exact_megatron_names():

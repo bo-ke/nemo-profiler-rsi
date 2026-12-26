@@ -1,6 +1,6 @@
-"""Lightweight MGraph profiler prototype (arXiv:2612.11421v1) for ``profiler_rsi``."""
+"""Lightweight Execution Graph profiler prototype for ``profiler_rsi``."""
 
-from profiler_rsi.mgraph.align import (
+from profiler_rsi.execution_graph.align import (
     apply_shared_clock,
     attribute_kernels_by_submission_order,
     calibrate_shared_clock,
@@ -13,7 +13,7 @@ from profiler_rsi.mgraph.align import (
     load_nsys_sqlites,
     split_collective_rendezvous,
 )
-from profiler_rsi.mgraph.ir import (
+from profiler_rsi.execution_graph.ir import (
     CommSemantics,
     CompiledGraph,
     Edge,
@@ -28,7 +28,7 @@ from profiler_rsi.mgraph.ir import (
     compile_topology,
     default_moe_layer_ops,
 )
-from profiler_rsi.mgraph.cache import (
+from profiler_rsi.execution_graph.cache import (
     REQUIRED_OBSERVE_KEYS,
     SCHEMA_VERSION,
     SUPPORTED_SCHEMA_VERSIONS,
@@ -43,13 +43,13 @@ from profiler_rsi.mgraph.cache import (
     run_what_if_presets,
     save_cache,
 )
-from profiler_rsi.mgraph.export_trace import (
+from profiler_rsi.execution_graph.export_trace import (
     build_perfetto_overlay,
     write_perfetto_overlay,
 )
-from profiler_rsi.mgraph.passes import (
+from profiler_rsi.execution_graph.passes import (
     build_analysis_compat,
-    build_mgraph_view,
+    build_execution_graph_view,
     comm_overlap,
     compare_observations,
     critical_path,
@@ -67,16 +67,16 @@ from profiler_rsi.mgraph.passes import (
     sync_bubble_analysis,
     timeline_buckets,
 )
-from profiler_rsi.mgraph.timeline_index import (
+from profiler_rsi.execution_graph.timeline_index import (
     TIMELINE_INDEX_SCHEMA,
     build_timeline_index,
     query_timeline_window,
 )
-from profiler_rsi.mgraph.report_html import (
+from profiler_rsi.execution_graph.report_html import (
     render_html,
     write_html_report,
 )
-from profiler_rsi.mgraph.simulate import (
+from profiler_rsi.execution_graph.simulate import (
     equalize_group,
     hide_comm_or_memcpy,
     replay,
@@ -84,7 +84,7 @@ from profiler_rsi.mgraph.simulate import (
     scale_op_kind,
     symmetric_experiment,
 )
-from profiler_rsi.mgraph.tracker import EventTracker
+from profiler_rsi.execution_graph.tracker import EventTracker
 
 __all__ = [
     "CommSemantics",
@@ -107,7 +107,7 @@ __all__ = [
     "attribute_kernels_by_submission_order",
     "build_analysis_compat",
     "build_cache_payload",
-    "build_mgraph_view",
+    "build_execution_graph_view",
     "build_perfetto_overlay",
     "build_timeline_index",
     "calibrate_shared_clock",

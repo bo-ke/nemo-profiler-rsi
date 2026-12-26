@@ -1,5 +1,5 @@
-/* MGraph interactive SVG charts & report renderer (pure vanilla JS, zero CDN/build).
-   Shared by standalone offline HTML reports (mgraph/report_html.py) and profiler_rsi view.
+/* Execution Graph interactive SVG charts & report renderer (pure vanilla JS, zero CDN/build).
+   Shared by standalone offline HTML reports (execution_graph/report_html.py) and profiler_rsi view.
    Uses base.css design tokens so light/dark themes and CVD-safe palette come for free. */
 (function (global) {
   "use strict";
@@ -255,7 +255,7 @@
 
   function showTip(ev, html) {
     const tip = getTip();
-    tip.dataset.owner = "mgraph";
+    tip.dataset.owner = "execution_graph";
     tip.innerHTML = html;
     tip.hidden = false;
     tip.style.display = "block";
@@ -1176,7 +1176,7 @@
     };
   }
 
-  // ---------- MGraph Folded Execution DAG & Alg.3 Causal Chain Helpers ----------
+  // ---------- Execution Graph Folded Execution DAG & Causal Chain Helpers ----------
   const MG_PHASE_ORDER = ["forward", "backward", "grad_sync", "optimizer", "step"];
   const MG_PHASE_LABELS = {
     forward: "Forward",
@@ -1252,7 +1252,7 @@
     return null;
   }
 
-  function synthesizeMGraphView(obs, diag, sw) {
+  function synthesizeExecutionGraphView(obs, diag, sw) {
     const s = (obs && obs.summary) || {};
     const cp = (obs && obs.critical_path) || {};
     const mo = (obs && obs.module_overlap) || {};
@@ -1646,16 +1646,16 @@
       });
     }
 
-    // 6. Causal chain fallback (Alg. 3 root causes or CP backbone)
+    // 6. Causal chain fallback (root causes or CP backbone)
     const ccNodes = [];
     const ccEdges = [];
     const usableRoots = rootCauses.filter((r) => r && finiteNum(r.start_ms, 0) <= spanMs * 0.98).slice(0, 3);
     let ccMode = "critical_path_backbone";
-    let ccNote = "Client-side fallback graph synthesized from cached summary (re-ingest trace for exact MGraph IR edges).";
+    let ccNote = "Client-side fallback graph synthesized from cached summary (re-ingest trace for exact Execution Graph IR edges).";
 
     if (usableRoots.length) {
-      ccMode = "alg3_root_cause";
-      ccNote = `Alg. 3 慢卡因果链 (fallback 视图 · ${diag.root_cause_count || usableRoots.length} root causes)`;
+      ccMode = "root_cause_propagation";
+      ccNote = `慢卡因果链 (fallback 视图 · ${diag.root_cause_count || usableRoots.length} root causes)`;
       const r0 = usableRoots[0];
       const r0Start = finiteNum(r0.start_ms, 0);
       ccNodes.push({
@@ -1764,7 +1764,7 @@
     }
 
     return {
-      schema: "mgraph_view.v1",
+      schema: "execution_graph_view.v1",
       _synthesized: true,
       stats: {
         raw_op_nodes: finiteNum(s.op_nodes, 0),
@@ -1789,11 +1789,11 @@
     };
   }
 
-  function resolveMGraphView(obs, diag, sw) {
-    const raw = obs && obs.mgraph_view;
+  function resolveExecutionGraphView(obs, diag, sw) {
+    const raw = obs && obs.execution_graph_view;
     if (raw && Array.isArray(raw.nodes) && raw.nodes.length > 0) {
       return {
-        schema: raw.schema || "mgraph_view.v1",
+        schema: raw.schema || "execution_graph_view.v1",
         _synthesized: false,
         stats: raw.stats || {},
         phases: Array.isArray(raw.phases) ? raw.phases : [],
@@ -1802,7 +1802,7 @@
         causal_chain: raw.causal_chain || { available: false, mode: "critical_path_backbone", note: "", nodes: [], edges: [] },
       };
     }
-    return synthesizeMGraphView(obs, diag, sw);
+    return synthesizeExecutionGraphView(obs, diag, sw);
   }
 
   function detectUrlGraphMode() {
@@ -1863,7 +1863,7 @@
     let graphWhatIfScale = 0.5;
     let mgViewCache = null;
     function getMgView() {
-      if (!mgViewCache) mgViewCache = resolveMGraphView(obs, options.diag || null, sw);
+      if (!mgViewCache) mgViewCache = resolveExecutionGraphView(obs, options.diag || null, sw);
       return mgViewCache;
     }
     let curRank = (initialView && initialView.rank != null && ranks.includes(String(initialView.rank)))
@@ -1914,10 +1914,10 @@
 
     const card = el("section", { class: "card" });
 
-    // Mode switch: [ 单卡多流 | 多卡同步 | 因果图 MGraph ]
+    // Mode switch: [ 单卡多流 | 多卡同步 | 执行因果图 ]
     const btnSingle = el("button", { class: mode === "single" ? "active" : "", text: "单卡多流 (NVTX/CUDA/NCCL/DMA)" });
     const btnMulti = el("button", { class: mode === "multi" ? "active" : "", text: `多卡同步 (${ranks.length} Ranks + Rendezvous)` });
-    const btnGraph = el("button", { class: mode === "graph" ? "active" : "", text: "因果图 MGraph", title: "折叠执行流 DAG 与 Alg.3 关键路径/慢卡因果链" });
+    const btnGraph = el("button", { class: mode === "graph" ? "active" : "", text: "执行因果图", title: "折叠执行流 DAG 与关键路径/慢卡因果链" });
     const modeTabs = el("div", { class: "mg-seg-tabs" }, ranks.length > 1 ? [btnSingle, btnMulti, btnGraph] : [btnSingle, btnGraph]);
 
     const rankSel = el("select");
@@ -1962,7 +1962,7 @@
             mode,
             spot: lockedCat || undefined,
           });
-      copyToClipboard(url, btnCopyLink, onToast, mode === "graph" ? "已复制 MGraph 视图深链接" : "已复制泳道深链接");
+      copyToClipboard(url, btnCopyLink, onToast, mode === "graph" ? "已复制 Execution Graph 视图深链接" : "已复制泳道深链接");
     });
     btnCopyProbe.addEventListener("click", () => {
       if (mode === "graph" && graphSelected) {
@@ -1986,7 +1986,7 @@
     const headChildren = [
       el("h2", null, [
         el("span", { class: "mg-nsight-tag" }, [el("i"), "NSIGHT"]),
-        "多流计算 · 通信 · MGraph 因果时间线",
+        "多流计算 · 通信 · Execution Graph 因果时间线",
       ]),
       el("span", { class: "grow" }),
       headHint,
@@ -2224,16 +2224,16 @@
     const inspectorStrip = el("div", { class: "mg-inspector empty" + (nsDark ? "" : " light") });
     card.appendChild(inspectorStrip);
 
-    // ── MGraph Folded Execution DAG & Alg.3 Causal Chain Container (3rd Mode Tab) ──
+    // ── Execution Graph Folded Execution DAG & Causal Chain Container (3rd Mode Tab) ──
     const btnSubDag = el("button", { class: "active", text: "执行流 IR 架构图" });
-    const btnSubCausal = el("button", { text: "慢卡因果链 (Alg.3)" });
+    const btnSubCausal = el("button", { text: "慢卡因果链" });
     const graphSubTabs = el("div", { class: "mg-graph-subtabs" }, [btnSubDag, btnSubCausal]);
     const allEdgesChk = el("input", { type: "checkbox" });
     const allEdgesLbl = el("label", { class: "mg-graph-cpchk", title: "默认只常显 Collective / Sync 瓶颈边，悬停或点击节点时再亮出该节点的全部流序边；勾选可常显全部流序边" }, [allEdgesChk, "全部流序边"]);
     const showMinorChk = el("input", { type: "checkbox" });
     const showMinorLbl = el("label", { class: "mg-graph-cpchk", title: "展开占比 < 1.2% 的次要计算/DMA 碎片节点" }, [showMinorChk, "展开次要算子"]);
     const cpOnlyChk = el("input", { type: "checkbox" });
-    const cpOnlyLbl = el("label", { class: "mg-graph-cpchk", title: "聚焦关键路径占比 ≥ 5% 的主热点、跨卡通信与 Alg.3 根因节点，其余淡化" }, [cpOnlyChk, "聚焦主热点"]);
+    const cpOnlyLbl = el("label", { class: "mg-graph-cpchk", title: "聚焦关键路径占比 ≥ 5% 的主热点、跨卡通信与根因节点，其余淡化" }, [cpOnlyChk, "聚焦主热点"]);
     const graphSummarySpan = el("span", { class: "mg-graph-summary" });
     const graphBar = el("div", { class: "mg-graph-bar" }, [
       graphSubTabs,
@@ -2462,7 +2462,7 @@
       });
       const irJsonPre = el("pre", { class: "mg-ir-json", hidden: "" });
       irJsonPre.hidden = true;
-      const btnIrJson = el("button", { class: "mg-copy-btn", text: "IR JSON", title: "展开/收起当前对象的底层 MGraph IR 结构 JSON" });
+      const btnIrJson = el("button", { class: "mg-copy-btn", text: "IR JSON", title: "展开/收起当前对象的底层 Execution Graph IR 结构 JSON" });
       btnIrJson.addEventListener("click", () => {
         const nextHidden = !irJsonPre.hidden;
         irJsonPre.hidden = nextHidden;
@@ -2478,7 +2478,7 @@
               }
             : (sel.kind === "edge"
               ? { ir_layer: "OperationIR Edge", edge: d }
-              : { ir_layer: "OperationIR Raw OpNode Instance (Alg.3 / CP)", op_node: d });
+              : { ir_layer: "OperationIR Raw OpNode Instance (Root-Cause / CP)", op_node: d });
           irJsonPre.textContent = JSON.stringify(snap, null, 2);
         }
       });
@@ -2544,7 +2544,7 @@
       ]);
       graphInspector.appendChild(wiRow);
 
-      // Two-Layer MGraph IR Inspector: OperationIR adjacency walk + OperationIR(1):KernelIR(N) breakdown
+      // Two-Layer Execution Graph IR Inspector: OperationIR adjacency walk + OperationIR(1):KernelIR(N) breakdown
       const irPanel = el("div", { class: "mg-ir-panel" });
       const nodeMap = new Map((mg.nodes || []).map((n) => [n.id, n]));
       const allEdges = mg.edges || [];
@@ -2942,7 +2942,7 @@
         width: svgW,
         height: svgH,
         role: "img",
-        "aria-label": "MGraph Folded Execution Flow IR Matrix",
+        "aria-label": "Execution Graph Folded Execution Flow IR Matrix",
       });
 
       // Marker defs
@@ -3520,7 +3520,7 @@
           html += `<br>Calls/rk: ${callsRk.toLocaleString()} · Skew: <b>${sk.toFixed(2)}×</b>`;
           if (n.ir_meta) html += `<br>IR: <b>${(n.ir_meta.op_nodes || 0).toLocaleString()}</b> OpNodes · <b>${(n.ir_meta.kernels || 0).toLocaleString()}</b> KernelIR`;
           if (n.pg) html += `<br>PG: ${esc(n.pg)}`;
-          if (n.is_root_cause) html += `<br><b style="color:#d95353">Alg.3 Root Cause (+${fmtDurAdaptive(n.root_evidence_ms)})</b>`;
+          if (n.is_root_cause) html += `<br><b style="color:#d95353">Root Cause (+${fmtDurAdaptive(n.root_evidence_ms)})</b>`;
           if (n.top_raw_name) html += `<br>Top Kernel: <code>${esc(String(n.top_raw_name).slice(0, 76))}</code>`;
           html += `<br><span style="opacity:.75">悬停高亮全部上下游 IR 边 · 点击检视两层 IR &amp; What-If</span>`;
           return html;
@@ -3604,7 +3604,7 @@
       const ccEdges = Array.isArray(cc.edges) ? cc.edges : [];
 
       if (!ccNodes.length) {
-        return el("div", { class: "hint", style: "padding:20px 14px", text: "当前 trace 无可用关键路径或 Alg.3 因果链节点。" });
+        return el("div", { class: "hint", style: "padding:20px 14px", text: "当前 trace 无可用关键路径或因果链节点。" });
       }
 
       const nodeById = new Map(ccNodes.map((n) => [n.id, n]));
@@ -3753,7 +3753,7 @@
         width: svgW,
         height: svgH,
         role: "img",
-        "aria-label": "MGraph Alg.3 Causal Stories",
+        "aria-label": "Execution Graph Causal Stories",
       });
 
       const defs = svgEl("defs");
@@ -4056,10 +4056,10 @@
       const cc = mg.causal_chain || {};
       if (graphSubView === "causal" && cc.note) {
         graphNoteBar.hidden = false;
-        graphNoteBar.textContent = `${cc.mode === "alg3_root_cause" ? "[Alg.3 Root-Cause Chain] " : "[Critical Path Backbone] "}${cc.note}`;
+        graphNoteBar.textContent = `${cc.mode === "root_cause_propagation" ? "[Root-Cause Chain] " : "[Critical Path Backbone] "}${cc.note}`;
       } else if (mg._synthesized && graphSubView === "dag") {
         graphNoteBar.hidden = false;
-        graphNoteBar.textContent = "提示：当前缓存尚未包含 mgraph_view.v1 精确图数据，已基于 module/comm/hotspot 自动合成客户端折叠 DAG；重新 ingest 后自动升级为真实 IR 依赖边。";
+        graphNoteBar.textContent = "提示：当前缓存尚未包含 execution_graph_view.v1 精确图数据，已基于 module/comm/hotspot 自动合成客户端折叠 DAG；重新 ingest 后自动升级为真实 IR 依赖边。";
       } else {
         graphNoteBar.hidden = true;
       }
@@ -6905,7 +6905,7 @@
       const hi = Math.min(spanMs / 1000, cSec + winHalf).toFixed(2);
       const srcPath = (sourceInfo && sourceInfo.path) || "<trace_dir>";
       const rankFlag = rnk != null ? ` --merge-rank ${esc(rnk)}` : " --merge-rank 0";
-      zoomHint.innerHTML = `<span class="meta">Perfetto microsecond zoom command:</span> <code>profiler_rsi mgraph export-trace "${esc(srcPath)}" --window ${lo} ${hi}${rankFlag} -o zoom_${lo}_${hi}s.json.gz</code>`;
+      zoomHint.innerHTML = `<span class="meta">Perfetto microsecond zoom command:</span> <code>profiler_rsi execution-graph export-trace "${esc(srcPath)}" --window ${lo} ${hi}${rankFlag} -o zoom_${lo}_${hi}s.json.gz</code>`;
     }
 
     function drawStrip() {
@@ -7063,7 +7063,7 @@
     const card = el("section", { class: "card" });
     card.appendChild(
       el("div", { class: "head" }, [
-        el("h2", { text: "5. Root-Cause Straggler & 2×2 Fault Localization (Alg. 3)" }),
+        el("h2", { text: "5. Root-Cause Straggler & 2×2 Fault Localization" }),
         el("span", { class: "grow" }),
         el("span", {
           class: "meta",
@@ -7250,7 +7250,7 @@
     const card = el("section", { class: "card" });
     card.appendChild(
       el("div", { class: "head" }, [
-        el("h2", { text: "6. What-If Simulation Ranking (Alg. 4 Gap-Preserving Replay)" }),
+        el("h2", { text: "6. What-If Simulation Ranking (Gap-Preserving Replay)" }),
         el("span", { class: "grow" }),
         el("span", { class: "meta", text: whatIfRows && whatIfRows.length ? `${whatIfRows.length} presets evaluated` : "not run" }),
       ])
@@ -7265,7 +7265,7 @@
           el("div", {
             class: "meta",
             style: "margin-top:6px",
-            html: `Run with presets: <code>profiler_rsi mgraph report "${esc(src)}" --what-if-presets -o report.html</code>`,
+            html: `Run with presets: <code>profiler_rsi execution-graph report "${esc(src)}" --what-if-presets -o report.html</code>`,
           }),
         ])
       );
@@ -7603,7 +7603,7 @@
       });
     }
 
-    // 3. Biggest Sync / DeviceSync / DMA / Host Stall / Alg.3 Root Cause (ALL normalized to per-rank ms/rk!)
+    // 3. Biggest Sync / DeviceSync / DMA / Host Stall / Root Cause (ALL normalized to per-rank ms/rk!)
     const stallCands = [];
     const devSerialPerRk = perRankMetric(ds, "serialized_async_per_rank_ms", "serialized_async_ms", nRanks);
     const devBlocking = Number(ds.blocking_sync_count || 0);
@@ -7687,7 +7687,7 @@
       stallCands.push({
         scoreMs: Number(rc.evidence_ms || 0) * 1.1,
         sev: "crit",
-        html: `Alg.3 慢卡根因 <b>${esc(rc.op || rc.node_id)}</b> (Rank ${esc(rc.rank)}) · 证据 <b>${fmtMs(rc.evidence_ms, 1)}</b> (${esc(rc.dominant_signal)})`,
+        html: `慢卡根因 <b>${esc(rc.op || rc.node_id)}</b> (Rank ${esc(rc.rank)}) · 证据 <b>${fmtMs(rc.evidence_ms, 1)}</b> (${esc(rc.dominant_signal)})`,
         onJump: swimApi && rc.start_ms != null ? () => {
           const t = Number(rc.start_ms);
           swimApi.jumpTo(t - 60, t + 120, { mode: "multi", rank: rc.rank });
@@ -8390,7 +8390,7 @@
     return card;
   }
 
-  // ---------- 8D. Collapsed Drawer 1: Causal Critical Path, Alg.3 Root Causes & Sync/DMA Serialization ----------
+  // ---------- 8D. Collapsed Drawer 1: Causal Critical Path, Root Causes & Sync/DMA Serialization ----------
   function renderDeepDiagnosticsDrawer(obs, diag, swimApi) {
     const cp = obs.critical_path || {};
     const hs = obs.host_submission_stalls || {};
@@ -8435,12 +8435,12 @@
     cpBox.appendChild(el("div", { class: "scroll", style: "max-height:220px" }, [cpTbl]));
     wrap.appendChild(cpBox);
 
-    // Box 2: Alg.3 Straggler Root Causes (clickable -> Swimlane)
+    // Box 2: Straggler Root Causes (clickable -> Swimlane)
     const rcBox = el("div", { class: "mg-diag-box" });
     const roots = (diag && Array.isArray(diag.root_causes)) ? diag.root_causes.slice(0, 15) : [];
     rcBox.appendChild(
       el("h4", null, [
-        el("span", { text: "慢卡因果回溯 (Alg. 3)" }),
+        el("span", { text: "慢卡因果回溯" }),
         el("span", { class: "meta", text: diag ? `roots=${diag.root_cause_count || 0} · blocking=${diag.blocking_count || 0}` : "未运行" }),
       ])
     );
@@ -8562,7 +8562,7 @@
 
     const card = el("section", { class: "card" }, [wrap]);
     return wrapFold(
-      "因果关键路径、慢卡回溯 (Alg. 3) 与 Sync / DMA 阻塞明细",
+      "因果关键路径、慢卡回溯 与 Sync / DMA 阻塞明细",
       `|P|=${fmtMs(cp.path_length_ms, 1)} · roots=${diag ? (diag.root_cause_count || 0) : 0} · drain=${fmtMs(syncDrainPerRk, 1)}/rk · devSync=${fmtMs(devSerialPerRk, 1)}/rk`,
       card,
       false
@@ -8576,7 +8576,7 @@
       const reason = (whatIfMeta && whatIfMeta.skipped_reason) || "未运行 What-If 预设仿真。";
       const src = (sourceInfo && sourceInfo.path) || "<trace_dir>";
       inner.appendChild(
-        el("div", { class: "meta", html: `${esc(reason)} · CLI: <code>profiler_rsi mgraph report "${esc(src)}" --what-if-presets -o report.html</code>` })
+        el("div", { class: "meta", html: `${esc(reason)} · CLI: <code>profiler_rsi execution-graph report "${esc(src)}" --what-if-presets -o report.html</code>` })
       );
     } else {
       const tbl = el("table");
@@ -8604,7 +8604,7 @@
       inner.appendChild(el("div", { class: "scroll", style: "max-height:260px" }, [tbl]));
     }
     return wrapFold(
-      "What-If 仿真收益排行 (Alg. 4 保间隙重放)",
+      "What-If 仿真收益排行 (保间隙重放)",
       whatIfRows && whatIfRows.length ? `${whatIfRows.length} presets · top=${fmtSigned(-(whatIfRows[0].saved_ms || 0), "ms", 1)}` : "按需运行",
       inner,
       false
@@ -8622,7 +8622,7 @@
     if (typeof window !== "undefined" && window.addEventListener) {
       const onScrollHide = () => {
         const tip = document.getElementById("tip");
-        if (tip && tip.dataset && tip.dataset.owner === "mgraph") hideTip();
+        if (tip && tip.dataset && tip.dataset.owner === "execution_graph") hideTip();
       };
       window.addEventListener("scroll", onScrollHide, true);
       registerCleanup(() => window.removeEventListener("scroll", onScrollHide, true));
@@ -8668,7 +8668,7 @@
     }
   }
 
-  global.MGraphCharts = {
+  global.ExecutionGraphCharts = {
     renderReport,
     renderCausalWaterfall,
     cleanup,

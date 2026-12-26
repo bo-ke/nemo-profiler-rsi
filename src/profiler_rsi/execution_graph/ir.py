@@ -1,4 +1,4 @@
-"""MGraph multi-level execution dependency IR (arXiv:2612.11421v1, Section 2.1).
+"""Execution Graph multi-level execution dependency IR.
 
 Pure Python stdlib data structures for:
 - ``TopologySpec`` & ``OpSpec`` (declarative static specification)
@@ -18,7 +18,7 @@ from typing import Any, Iterable
 
 
 class CommSemantics(str, Enum):
-    """Four communication-interval semantics from MGraph Section 2.1.2."""
+    """Four communication-interval semantics for communication-interval modeling."""
 
     LOCAL_COMPUTE = "local_compute"
     COMPOSITE_COMM = "composite_comm"
@@ -33,7 +33,7 @@ class CommSemantics(str, Enum):
 
 
 class EdgeKind(str, Enum):
-    """Typed directed dependency edges (Section 2.1.2), ordered by priority."""
+    """Typed directed dependency edges, ordered by priority."""
 
     DATAFLOW = "dataflow"
     CROSS_STREAM_WAIT = "cross_stream_wait"
@@ -51,7 +51,7 @@ _EDGE_PRIORITY = {
 
 @dataclass(frozen=True)
 class TopologySpec:
-    """Static parallelism and pipeline schedule specification (Section 2.1.3)."""
+    """Static parallelism and pipeline schedule specification."""
 
     world_size: int = 1
     tp: int = 1
@@ -141,7 +141,7 @@ class TopologySpec:
 
 @dataclass(frozen=True)
 class OpSpec:
-    """Declarative operation specification for OperationIR lowering (Section 2.1.3)."""
+    """Declarative operation specification for OperationIR lowering."""
 
     name: str
     kind: str
@@ -154,7 +154,7 @@ class OpSpec:
 
 @dataclass
 class PipelineUnit:
-    """PipelineIR scheduling unit (Section 2.1.1 / Algorithm 1)."""
+    """PipelineIR scheduling unit."""
 
     unit_id: str
     rank: int
@@ -205,7 +205,7 @@ class OpNode:
     barrier_wait_us: float | None = None
     comm_body_us: float | None = None
 
-    # Workload / hardware / kernel layer attachments (Section 2.2.2)
+    # Workload / hardware / kernel layer attachments
     workload: float | None = None
     gpu_clock_mhz: float | None = None
     kernel_ids: list[int] = field(default_factory=list)
@@ -261,7 +261,7 @@ class Edge:
 
 @dataclass
 class KernelEvent:
-    """KernelIR low-level GPU activity with host launch correlation (Section 2.1.1 / 2.2.2)."""
+    """KernelIR low-level GPU activity with host launch correlation."""
 
     kernel_id: int
     rank: int
@@ -285,7 +285,7 @@ class KernelEvent:
 
 @dataclass(frozen=True)
 class RankPattern:
-    """Reusable per-PP-stage operation structure shared by symmetric replicas (Section 2.1.3)."""
+    """Reusable per-PP-stage operation structure shared by symmetric replicas."""
 
     pp_stage: int
     unit_templates: tuple[dict[str, Any], ...]
@@ -413,7 +413,7 @@ class CompiledGraph:
 
 @dataclass
 class ExecutionInstance:
-    """Immutable-by-convention bound execution snapshot for one sampled step (Section 2.3)."""
+    """Immutable-by-convention bound execution snapshot for one sampled step."""
 
     topology: TopologySpec
     units: list[PipelineUnit] = field(default_factory=list)
@@ -506,7 +506,7 @@ class ExecutionInstance:
         return max(0.0, self.step_end_us() - self.step_start_us())
 
     def clone(self) -> "ExecutionInstance":
-        """Copy-on-write clone for transformation and simulation passes (Section 2.3)."""
+        """Copy-on-write clone for transformation and simulation passes."""
         return ExecutionInstance(
             topology=self.topology,
             units=[
@@ -557,7 +557,7 @@ def compile_topology(
     op_catalog: list[OpSpec] | None = None,
     include_optimizer: bool = True,
 ) -> CompiledGraph:
-    """Compile an all-rank execution dependency graph with per-PP-stage pattern reuse (Section 2.1.3)."""
+    """Compile an all-rank execution dependency graph with per-PP-stage pattern reuse."""
     topo.validate()
     catalog = default_moe_layer_ops(topo) if op_catalog is None else list(op_catalog)
     fwd_ops = [o for o in catalog if o.pass_dir == "fwd"]

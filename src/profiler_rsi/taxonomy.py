@@ -127,7 +127,7 @@ def l1_to_en(key: str) -> str:
 
 
 def l1_from_category(category: str) -> str:
-    """Map any legacy / mgraph category string onto a canonical L1 key."""
+    """Map any legacy / execution_graph category string onto a canonical L1 key."""
     if not category:
         return "other"
     if category in L1_BY_KEY:
@@ -137,7 +137,7 @@ def l1_from_category(category: str) -> str:
 
 @lru_cache(maxsize=8192)
 def classify_kernel_detailed(name: str, cat: str = "") -> tuple[str, str, bool, bool, str | None]:
-    """Return ``(mgraph_category, l1_key, is_comm, is_memcpy, memcpy_dir)`` for a GPU activity."""
+    """Return ``(execution_graph_category, l1_key, is_comm, is_memcpy, memcpy_dir)`` for a GPU activity."""
     low = (name or "").lower()
     cat_low = (cat or "").lower()
 
